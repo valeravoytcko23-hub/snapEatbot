@@ -663,6 +663,18 @@ def _record_ai_error(provider_label: str, model_name: str, err_msg: str, mode: s
         }
 
 
+MAX_FLOOD_TRACKED_USERS = 10000
+MAX_BROADCAST_JOBS = 100
+
+
+def _prune_broadcast_jobs():
+    while len(_broadcast_jobs) > MAX_BROADCAST_JOBS:
+        oldest_key = next(iter(_broadcast_jobs.keys()), None)
+        if oldest_key is None:
+            break
+        _broadcast_jobs.pop(oldest_key, None)
+
+
 def check_flood(uid: int, bucket: str = "ai") -> bool:
     if not uid or uid in ADMIN_IDS:
         return True
@@ -670,11 +682,21 @@ def check_flood(uid: int, bucket: str = "ai") -> bool:
     k = uid * 10 + (1 if bucket == "support" else 0)
     with _ai_health_lock:
         arr = [t for t in _user_flood_hits.get(k, []) if now - t <= FLOOD_WINDOW_SEC]
-        if len(arr) >= FLOOD_MAX_HITS:
+        if arr:
             _user_flood_hits[k] = arr
+        else:
+            _user_flood_hits.pop(k, None)
+        if len(arr) >= FLOOD_MAX_HITS:
             return False
         arr.append(now)
         _user_flood_hits[k] = arr
+        if len(_user_flood_hits) > MAX_FLOOD_TRACKED_USERS:
+            stale_keys = [
+                key for key, ts_list in _user_flood_hits.items()
+                if not ts_list or (now - ts_list[-1]) > FLOOD_WINDOW_SEC
+            ]
+            for key in stale_keys[: len(_user_flood_hits) - MAX_FLOOD_TRACKED_USERS]:
+                _user_flood_hits.pop(key, None)
         return True
 
 
@@ -1109,7 +1131,7 @@ async def _call_relay_ask(
     model: str | None = None,
     temp: float = 0.2,
     json_mode: bool = True,
-    timeout_sec: float = 70.0,
+    timeout_sec: float = 85.0,
 ) -> str:
     endpoint = _normalize_relay_ask_url(AI_RELAY_URL)
     if not endpoint:
@@ -1174,7 +1196,6 @@ async def _call_relay_ask(
             answer = (data.get("answer") or "").strip()
             if not answer:
                 raise RuntimeError("AI Relay вернул пустой ответ")
-            _extract_json_obj(answer)
             resp_model = str(data.get("model") or used_model)
             _record_ai_success("AI Relay", resp_model, "vision" if img_b64 else "text")
             return answer
@@ -1370,7 +1391,7 @@ async def _call_gemini_raw(
 
     if has_relay:
         try:
-            return await _call_relay_chain(system_prompt, parts, temp=temp, timeout_sec=max(timeout_sec, 70.0))
+            return await _call_relay_chain(system_prompt, parts, temp=temp, timeout_sec=max(timeout_sec, 85.0))
         except Exception as re_err:
             err_txt = f"AI Relay: {_err(re_err)}"
             if not primary_err:
@@ -1691,24 +1712,28 @@ def _local_food_fallback(text: str) -> list[dict]:
             ).model_dump()
         ]
 
-    total_g = (
-        grams_override
-        if (grams_override and 10 <= grams_override <= 5000)
-        else sum(float(e["default_g"]) for e, _ in matched[:3])
-    )
     top_pairs = matched[:3]
-    per_g = round(total_g / len(top_pairs), 1)
-    return [
-        Item(
-            name=entry["name"],
-            grams=per_g,
-            kcal=entry["kcal_100"] * (per_g / 100.0),
-            p=entry["p_100"] * (per_g / 100.0),
-            f=entry["f_100"] * (per_g / 100.0),
-            c=entry["c_100"] * (per_g / 100.0),
-        ).model_dump()
-        for entry, _kw in top_pairs
-    ]
+    default_sum = sum(max(1.0, float(e.get("default_g") or 100.0)) for e, _ in top_pairs)
+    scale = (
+        (grams_override / default_sum)
+        if (grams_override and 10 <= grams_override <= 5000 and default_sum > 0)
+        else 1.0
+    )
+    items = []
+    for entry, _kw in top_pairs:
+        g = round(max(5.0, min(5000.0, float(entry.get("default_g") or 100.0) * scale)), 1)
+        ratio = g / 100.0
+        items.append(
+            Item(
+                name=entry["name"],
+                grams=g,
+                kcal=entry["kcal_100"] * ratio,
+                p=entry["p_100"] * ratio,
+                f=entry["f_100"] * ratio,
+                c=entry["c_100"] * ratio,
+            ).model_dump()
+        )
+    return items
 
 
 async def ask_ai(text: str, image: str, label_mode: bool = False):
@@ -1984,6 +2009,7 @@ def ai_status(u):
         "trial_exhausted": (not pro) and (trial_remaining <= 0) and (extra_credits <= 0),
         "used": trial_used if not pro else used_today,
         "used_today": used_today,
+        "free_monthly_limit": FREE_MONTHLY_LIMIT,
         "free_daily_limit": FREE_MONTHLY_LIMIT,
         "daily_limit": daily_limit,
         "remaining_daily_today": remaining_daily_today,
@@ -2631,8 +2657,13 @@ async def on_voice_msg(m: Message):
 @dp.message(F.photo)
 async def on_photo_msg(m: Message):
     ph = m.photo[-1]
-    file_info = await bot.get_file(ph.file_id)
-    buf = await bot.download_file(file_info.file_path)
+    try:
+        file_info = await bot.get_file(ph.file_id)
+        buf = await bot.download_file(file_info.file_path)
+    except Exception as e:
+        log.warning("Failed to download photo from Telegram: %s", _err(e))
+        await m.answer("⚠️ Не удалось скачать фото. Попробуйте отправить его ещё раз.")
+        return
     img_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
     if not img_bytes or len(img_bytes) > MAX_IMAGE_BYTES:
         await m.answer("⚠️ Фото слишком большое или повреждено (максимум 3 МБ).")
@@ -3919,6 +3950,7 @@ async def admin_broadcast(r: AdminBroadcastReq, init_data: str = "", x_init_data
         "error": "",
     }
     _broadcast_jobs[job_id] = job
+    _prune_broadcast_jobs()
     asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message))
     return {"ok": True, "job_id": job_id, "job": job, "sent": 0, "failed": 0}
 
@@ -4457,14 +4489,26 @@ async def health():
     }
 
 
+def _resolve_static_file(*candidates: str) -> Path:
+    base_dir = Path(__file__).resolve().parent
+    for name in candidates:
+        p1 = STATIC_DIR / name
+        if p1.is_file():
+            return p1
+        p2 = base_dir / name
+        if p2.is_file():
+            return p2
+    return STATIC_DIR / candidates[0]
+
+
 @app.get("/")
 async def index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(_resolve_static_file("index.html", "index_3.html", "index2.html"), headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/admin")
 async def admin_page():
-    return FileResponse(STATIC_DIR / "admin.html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(_resolve_static_file("admin.html", "admin_3.html", "admin_2.html", "admin2.html"), headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
