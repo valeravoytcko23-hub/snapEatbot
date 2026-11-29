@@ -3,41 +3,33 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# C extensions
-*.so
-
-# Virtual environments & packaging
+# Virtual environments
 .env
 .env.*
 !.env.example
-.venv/
 venv/
-ENV/
+.venv/
 env/
-build/
-dist/
+ENV/
 *.egg-info/
-.installed.cfg
-*.egg
+dist/
+build/
 
-# Testing & linters / type checkers
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
-htmlcov/
+# Logs, backups, local DBs & archives
+*.log
+*.sqlite
+*.sqlite3
+*.db
+snapeat_backups/
+*.zip
+*.tar
+*.tar.gz
 
-# Editors & OS files
-.vscode/
-.idea/
-*.swp
-*.swo
+# Termux / editors / OS junk
 .DS_Store
 Thumbs.db
-
-# Runtime logs, backups & local temp artifacts
-*.log
-/tmp/
-snapeat_backups/
-*.csv
-*.bak
+.idea/
+.vscode/
+*.swp
+*.swo
+.termux_cache/
