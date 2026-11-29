@@ -924,14 +924,29 @@ def suggest(rem, mode="", seed=0):
 
 
 PROMPT_FOOD = (
-    "Определи блюда/продукты или КБЖУ с этикетки на всю порцию (p/f/c в г). "
-    'Ответ — только JSON: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}. '
-    'Если данных нет — {"items":[]}. Названия на русском.'
+    "Ты нутрициолог-аналитик. Распознай ВСЕ блюда и продукты из текста или по фото "
+    "(включая каждый компонент на тарелке отдельно) либо считай таблицу пищевой ценности с этикетки. "
+    "Правила расчёта: "
+    "1) Указывай реальный вес порции в граммах (`grams`). Если на этикетке КБЖУ даны на 100 г и известен вес упаковки/порции, пересчитай пропорционально весу; если вес порции не указан, ставь `grams: 100`. "
+    "2) КБЖУ (`kcal`, `p`, `f`, `c` в граммах) указывай строго на указанный в `grams` вес, а не на 100 г (если `grams` != 100). "
+    "3) Проверь энергетический баланс: `kcal` должно соответствовать `p*4 + f*9 + c*4` (допуск ±15%). "
+    'Ответ — строго JSON без markdown: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}. '
+    'Если еды или данных нет — {"items":[]}. Названия на русском.'
+)
+
+PROMPT_FOOD_LABEL = (
+    "Ты эксперт по чтению этикеток и таблиц пищевой ценности. Считай с фото состав/таблицу КБЖУ. "
+    "Если на этикетке указаны значения на 100 г, а в запросе или на упаковке указан вес порции/упаковки — пересчитай КБЖУ строго на этот вес (`grams`). "
+    "Если вес порции не указан — верни значения на 100 г (`grams: 100`). "
+    "Проверь согласованность калорий с БЖУ (`p*4 + f*9 + c*4`). "
+    'Ответ — строго JSON без markdown: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}. '
+    'Если этикетка нечитаема — {"items":[]}. Названия на русском.'
 )
 
 PROMPT_MEALPLAN = (
-    "Составь сбалансированное меню из простых продуктов с граммовками под целевые КБЖУ и пожелания. "
-    'Ответ — только JSON: {"meals":[{"meal":"breakfast|lunch|dinner|snack","title":"...","items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}],"tip":"..."}. '
+    "Составь сбалансированное меню из простых доступных продуктов с точными граммовками под целевые КБЖУ и пожелания. "
+    "Проверь, чтобы сумма КБЖУ всех блюд совпадала с дневной целью, а калории каждого блюда соответствовали БЖУ. "
+    'Ответ — строго JSON без markdown: {"meals":[{"meal":"breakfast|lunch|dinner|snack","title":"...","items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}],"tip":"..."}. '
     "Названия на русском."
 )
 
@@ -1057,6 +1072,34 @@ def _extract_json_obj(raw: str) -> dict:
     raise ValueError("JSON object not found")
 
 
+def scale_item_by_grams(item: dict, new_grams: float) -> dict:
+    """Точный пересчёт КБЖУ пропорционально изменению веса в граммах."""
+    old_g = float(item.get("grams") or 0)
+    target_g = round(min(5000.0, max(1.0, float(new_grams or 0))), 1)
+    if old_g <= 0:
+        out = dict(item)
+        out["grams"] = target_g
+        return out
+    ratio = target_g / old_g
+    p = round(float(item.get("p") or 0) * ratio, 1)
+    f = round(float(item.get("f") or 0) * ratio, 1)
+    c = round(float(item.get("c") or 0) * ratio, 1)
+    raw_kcal = float(item.get("kcal") or 0) * ratio
+    macro_kcal = p * 4.0 + f * 9.0 + c * 4.0
+    if raw_kcal <= 0 and macro_kcal > 0:
+        raw_kcal = macro_kcal
+    elif macro_kcal > 0 and abs(raw_kcal - macro_kcal) > max(35.0, macro_kcal * 0.25):
+        raw_kcal = macro_kcal
+    return Item(
+        name=str(item.get("name") or "Продукт"),
+        grams=target_g,
+        kcal=round(min(5000.0, raw_kcal), 1),
+        p=min(500.0, p),
+        f=min(500.0, f),
+        c=min(1000.0, c),
+    ).model_dump()
+
+
 def _normalize_ai_item(raw_item: dict, fallback_name: str = "") -> dict | None:
     if not isinstance(raw_item, dict):
         return None
@@ -1081,8 +1124,19 @@ def _normalize_ai_item(raw_item: dict, fallback_name: str = "") -> dict | None:
     f = min(500.0, max(0.0, _num_from_val(raw_item.get("f") if "f" in raw_item else raw_item.get("fat"), 0.0)))
     c = min(1000.0, max(0.0, _num_from_val(raw_item.get("c") if "c" in raw_item else raw_item.get("carbs"), 0.0)))
     kcal = _num_from_val(raw_item.get("kcal") if "kcal" in raw_item else raw_item.get("calories"), 0.0)
-    if kcal <= 0 and (p > 0 or f > 0 or c > 0):
-        kcal = p * 4.0 + f * 9.0 + c * 4.0
+
+    if any(k in raw_item for k in ("kcal_100", "p_100", "f_100", "c_100")) and grams != 100.0:
+        ratio = grams / 100.0
+        p = min(500.0, max(0.0, _num_from_val(raw_item.get("p_100"), p / ratio) * ratio))
+        f = min(500.0, max(0.0, _num_from_val(raw_item.get("f_100"), f / ratio) * ratio))
+        c = min(1000.0, max(0.0, _num_from_val(raw_item.get("c_100"), c / ratio) * ratio))
+        kcal = _num_from_val(raw_item.get("kcal_100"), kcal / ratio) * ratio
+
+    macro_kcal = p * 4.0 + f * 9.0 + c * 4.0
+    if kcal <= 0 and macro_kcal > 0:
+        kcal = macro_kcal
+    elif macro_kcal > 0 and abs(kcal - macro_kcal) > max(40.0, macro_kcal * 0.30):
+        kcal = macro_kcal
     kcal = min(5000.0, max(0.0, kcal))
 
     return Item(name=name, grams=grams, kcal=kcal, p=p, f=f, c=c).model_dump()
@@ -1171,18 +1225,17 @@ async def _call_relay_ask(
             headers["Authorization"] = f"Bearer {RELAY_SECRET}"
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
-    per_try_timeout = min(max(timeout_sec, 45.0), 75.0)
-    async with httpx.AsyncClient(timeout=per_try_timeout) as cl:
-        for attempt in range(3):
+    async with httpx.AsyncClient(timeout=timeout_sec) as cl:
+        for attempt in range(2):
             try:
                 r = await cl.post(endpoint, headers=headers, json=payload)
             except Exception as e:
-                if attempt == 2:
+                if attempt == 1:
                     raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await asyncio.sleep(0.8)
                 continue
-            if r.status_code in (502, 503, 504) and attempt < 2:
-                await asyncio.sleep(1.5 * (attempt + 1))
+            if r.status_code in (502, 503, 504) and attempt == 0:
+                await asyncio.sleep(1.0)
                 continue
             if r.status_code >= 400:
                 err_snippet = _err(r.text[:240])
@@ -1787,14 +1840,15 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
             },
         }
         try:
-            raw = await _call_gemini_raw(PROMPT_FOOD, parts, schema, temp=0.2)
+            sys_prompt = PROMPT_FOOD_LABEL if label_mode else PROMPT_FOOD
+            raw = await _call_gemini_raw(sys_prompt, parts, schema, temp=0.2)
         except HTTPException as he:
             if prepared_img and (_free_fallback_targets() or OPENAI_API_KEY):
                 try:
                     if _free_fallback_targets():
-                        raw = await _call_free_fallback(PROMPT_FOOD, parts, temp=0.2)
+                        raw = await _call_free_fallback(sys_prompt, parts, temp=0.2)
                     else:
-                        raw = await _call_openai_fallback(PROMPT_FOOD, parts, temp=0.2)
+                        raw = await _call_openai_fallback(sys_prompt, parts, temp=0.2)
                 except Exception as ve:
                     await adb_log("ERROR", "ai_vision_fallback_err", _err(ve))
                     raise he
@@ -3270,15 +3324,8 @@ async def edit_entry(eid: int, r: EditReq, init_data: str = "", x_init_data: str
     if not rows:
         raise HTTPException(404, "Запись не найдена")
     e = rows[0]
-    old_g = float(e.get("grams") or 0)
-    if old_g > 0:
-        k = r.grams / old_g
-        new_kcal = round(e["kcal"] * k, 1)
-        new_p = round(e["p"] * k, 1)
-        new_f = round(e["f"] * k, 1)
-        new_c = round(e["c"] * k, 1)
-    else:
-        new_kcal, new_p, new_f, new_c = e["kcal"], e["p"], e["f"], e["c"]
+    scaled = scale_item_by_grams(e, r.grams)
+    new_kcal, new_p, new_f, new_c = scaled["kcal"], scaled["p"], scaled["f"], scaled["c"]
     await arun(
         "UPDATE entries SET grams=?,kcal=?,p=?,f=?,c=? WHERE id=? AND uid=?",
         (round(r.grams, 1), new_kcal, new_p, new_f, new_c, eid, tu["id"]),
@@ -3685,11 +3732,25 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
             "COUNT(*) FILTER (WHERE created_at >= ?) AS new_24h, "
             "COUNT(*) FILTER (WHERE created_at >= ?) AS new_7d, "
             "COUNT(*) FILTER (WHERE last_seen >= ?) AS active_24h, "
+            "COUNT(*) FILTER (WHERE last_seen >= ?) AS active_7d, "
+            "COUNT(*) FILTER (WHERE COALESCE(last_seen, 0) < ?) AS inactive_7d, "
+            "COUNT(*) FILTER (WHERE COALESCE(last_seen, 0) < ?) AS inactive_30d, "
             "COALESCE(SUM(ai_n) FILTER (WHERE ai_day = ?), 0) AS ai_today, "
             "COALESCE(SUM(pro_month_used) FILTER (WHERE pro_month = ?), 0) + "
             "COALESCE(SUM(trial_used) FILTER (WHERE trial_month = ?), 0) AS ai_month "
             "FROM users",
-            (now_ts, now_ts - 86400, now_ts - 7 * 86400, now_ts - 86400, today_str, cur_month, cur_month),
+            (
+                now_ts,
+                now_ts - 86400,
+                now_ts - 7 * 86400,
+                now_ts - 86400,
+                now_ts - 7 * 86400,
+                now_ts - 7 * 86400,
+                now_ts - 30 * 86400,
+                today_str,
+                cur_month,
+                cur_month,
+            ),
         )
     )[0]
 
@@ -3736,7 +3797,7 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
         })
 
     res = {
-        **{k: int(u_agg[k] or 0) for k in ("total_users", "active_pro", "new_24h", "new_7d", "active_24h", "ai_today", "ai_month")},
+        **{k: int(u_agg[k] or 0) for k in ("total_users", "active_pro", "new_24h", "new_7d", "active_24h", "active_7d", "inactive_7d", "inactive_30d", "ai_today", "ai_month")},
         "total_payments": int(p_agg["total_payments"] or 0),
         "total_rub": float(p_agg["total_rub"] or 0),
         "total_stars": int(p_agg["total_stars"] or 0),
@@ -3770,6 +3831,18 @@ async def admin_users(
         params.append(now_ts)
     elif filter == "credits":
         where.append("(COALESCE(extra_ai_credits,0) > 0 OR COALESCE(mealplan_credits,0) > 0)")
+    elif filter == "active_24h":
+        where.append("COALESCE(last_seen, 0) >= ?")
+        params.append(now_ts - 86400)
+    elif filter == "active_7d":
+        where.append("COALESCE(last_seen, 0) >= ?")
+        params.append(now_ts - 7 * 86400)
+    elif filter == "inactive_7d":
+        where.append("COALESCE(last_seen, 0) < ?")
+        params.append(now_ts - 7 * 86400)
+    elif filter == "inactive_30d":
+        where.append("COALESCE(last_seen, 0) < ?")
+        params.append(now_ts - 30 * 86400)
 
     raw_q = (q or "").strip()
     if raw_q:
