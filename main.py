@@ -1171,17 +1171,18 @@ async def _call_relay_ask(
             headers["Authorization"] = f"Bearer {RELAY_SECRET}"
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
-    async with httpx.AsyncClient(timeout=timeout_sec) as cl:
-        for attempt in range(2):
+    per_try_timeout = min(max(timeout_sec, 45.0), 75.0)
+    async with httpx.AsyncClient(timeout=per_try_timeout) as cl:
+        for attempt in range(3):
             try:
                 r = await cl.post(endpoint, headers=headers, json=payload)
             except Exception as e:
-                if attempt == 1:
+                if attempt == 2:
                     raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(1.5 * (attempt + 1))
                 continue
-            if r.status_code in (502, 503, 504) and attempt == 0:
-                await asyncio.sleep(1.0)
+            if r.status_code in (502, 503, 504) and attempt < 2:
+                await asyncio.sleep(1.5 * (attempt + 1))
                 continue
             if r.status_code >= 400:
                 err_snippet = _err(r.text[:240])
