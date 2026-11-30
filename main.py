@@ -3581,7 +3581,7 @@ async def create_invoice(r: InvoiceReq, init_data: str = "", x_init_data: str = 
 
 class YooKassaCreateReq(BaseModel):
     item_id: TariffId
-    payment_method: Literal["sbp", "bank_card"] = "sbp"
+    payment_method: Optional[Literal["sbp", "bank_card"]] = None
 
 
 @app.post("/api/billing/yookassa/create")
@@ -3591,17 +3591,28 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     if not _yookassa_configured():
         raise HTTPException(
             503,
-            f"Оплата через ЮKassa скоро подключится после активации ключей. Пока можно оплатить звёздами или написать {SUPPORT_HANDLE}.",
+            "Оплата через ЮKassa временно недоступна (не заданы YOOKASSA_SHOP_ID / YOOKASSA_SECRET_KEY). Используйте оплату Telegram Stars.",
         )
     it = CATALOG[r.item_id]
     rub_amount = float(it["price_rub"])
-    body = {
+    return_url = (
+        os.getenv("YOOKASSA_RETURN_URL")
+        or (f"{BASE_URL}/?yookassa_return=1" if BASE_URL else YOOKASSA_RETURN_URL)
+    ).strip()
+    base_body: dict[str, Any] = {
         "amount": {"value": f"{rub_amount:.2f}", "currency": "RUB"},
-        "confirmation": {"type": "redirect", "return_url": YOOKASSA_RETURN_URL},
-        "payment_method_data": {"type": r.payment_method},
+        "confirmation": {"type": "redirect", "return_url": return_url},
+        "capture": True,
         "description": f"SnapEat: {it['title']} ({int(rub_amount)} ₽)",
-        "metadata": {"user_id": str(tu["id"]), "item_id": r.item_id, "payment_method": r.payment_method},
+        "metadata": {
+            "user_id": str(tu["id"]),
+            "item_id": r.item_id,
+            "payment_method": r.payment_method or "any",
+        },
     }
+    body = dict(base_body)
+    if r.payment_method:
+        body["payment_method_data"] = {"type": r.payment_method}
     try:
         async with httpx.AsyncClient(timeout=20) as cl:
             resp = await cl.post(
@@ -3610,6 +3621,14 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
                 auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
                 headers={"Idempotence-Key": str(uuid.uuid4())},
             )
+            if resp.status_code == 400 and "payment_method_data" in body:
+                log.warning("YooKassa rejected payment_method_data=%s, retrying without method lock", r.payment_method)
+                resp = await cl.post(
+                    f"{YOOKASSA_API_BASE}/payments",
+                    json=base_body,
+                    auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
+                    headers={"Idempotence-Key": str(uuid.uuid4())},
+                )
     except Exception as e:
         log.error("YooKassa create payment network error: %s", _err(e))
         await adb_log("ERROR", "yookassa_create_net_err", _err(e), tu["id"])
@@ -3632,7 +3651,7 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         "confirmation_url": confirmation_url,
         "item_id": r.item_id,
         "amount_rub": rub_amount,
-        "payment_method": r.payment_method,
+        "payment_method": r.payment_method or "any",
     }
 
 
