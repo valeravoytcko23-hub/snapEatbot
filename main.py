@@ -7,6 +7,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -587,6 +588,19 @@ def init_db():
     )
     run("CREATE INDEX IF NOT EXISTS ix_promo_redemptions_uid ON promo_redemptions(uid, redeemed_at DESC)")
 
+    run(
+        """CREATE TABLE IF NOT EXISTS pending_chat_food(
+        token TEXT PRIMARY KEY,
+        uid BIGINT NOT NULL,
+        day TEXT NOT NULL,
+        meal TEXT NOT NULL DEFAULT 'snack',
+        src TEXT NOT NULL DEFAULT 'bot_chat',
+        items_json TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+    )"""
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_pending_chat_food_exp ON pending_chat_food(expires_at)")
+
 
 def ensure_db_ready(retries: int = 5, delay: float = 1.0):
     last_err = None
@@ -743,10 +757,11 @@ def prune_old_logs():
         log.warning("prune_old_logs failed: %s", _err(e))
 
 
-def get_user(uid, name="", ref_by=None, username=""):
+def get_user(uid, name="", ref_by=None, username="", return_ref_rewarded: bool = False):
     safe_name = _sanitize_name(name, "")
     clean_un = _normalize_username(username)
     now_ts = int(time.time())
+    ref_rewarded_to = None
     existing = run("SELECT * FROM users WHERE id=?", (uid,))
     if not existing:
         valid_ref = None
@@ -765,6 +780,7 @@ def get_user(uid, name="", ref_by=None, username=""):
                     "ref_count=COALESCE(ref_count,0)+1 WHERE id=?",
                     (valid_ref,),
                 )
+                ref_rewarded_to = valid_ref
     else:
         u0 = existing[0]
         updates = []
@@ -781,7 +797,10 @@ def get_user(uid, name="", ref_by=None, username=""):
         if updates:
             params.append(uid)
             run(f"UPDATE users SET {', '.join(updates)} WHERE id=?", tuple(params))
-    return run("SELECT * FROM users WHERE id=?", (uid,))[0]
+    u_res = run("SELECT * FROM users WHERE id=?", (uid,))[0]
+    if return_ref_rewarded:
+        return u_res, ref_rewarded_to
+    return u_res
 
 
 def auth(init: str) -> dict:
@@ -1090,15 +1109,13 @@ def scale_item_by_grams(item: dict, new_grams: float) -> dict:
     macro_kcal = p * 4.0 + f * 9.0 + c * 4.0
     if raw_kcal <= 0 and macro_kcal > 0:
         raw_kcal = macro_kcal
-    elif macro_kcal > 0 and abs(raw_kcal - macro_kcal) > max(35.0, macro_kcal * 0.25):
-        raw_kcal = macro_kcal
     return Item(
         name=str(item.get("name") or "Продукт"),
         grams=target_g,
-        kcal=round(min(5000.0, raw_kcal), 1),
-        p=min(500.0, p),
-        f=min(500.0, f),
-        c=min(1000.0, c),
+        kcal=round(min(5000.0, max(0.0, raw_kcal)), 1),
+        p=min(500.0, max(0.0, p)),
+        f=min(500.0, max(0.0, f)),
+        c=min(1000.0, max(0.0, c)),
     ).model_dump()
 
 
@@ -1801,12 +1818,6 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
     if cached is not None:
         return [dict(x) for x in cached]
 
-    if not prepared_img and not label_mode and norm_q:
-        local_hit = _local_food_fallback(text)
-        if local_hit:
-            _cache_set(cache_key, local_hit)
-            return [dict(x) for x in local_hit]
-
     async def _compute():
         parts = []
         if prepared_img:
@@ -1844,23 +1855,13 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
         try:
             sys_prompt = PROMPT_FOOD_LABEL if label_mode else PROMPT_FOOD
             raw = await _call_gemini_raw(sys_prompt, parts, schema, temp=0.2)
-        except HTTPException as he:
-            if prepared_img and (_free_fallback_targets() or OPENAI_API_KEY):
-                try:
-                    if _free_fallback_targets():
-                        raw = await _call_free_fallback(sys_prompt, parts, temp=0.2)
-                    else:
-                        raw = await _call_openai_fallback(sys_prompt, parts, temp=0.2)
-                except Exception as ve:
-                    await adb_log("ERROR", "ai_vision_fallback_err", _err(ve))
-                    raise he
-            else:
-                local_items = _local_food_fallback(text) if not prepared_img else []
-                if local_items:
-                    log.info("Using local nutrition fallback for query: %s", _err(text[:100]))
-                    _cache_set(cache_key, local_items)
-                    return local_items
-                raise
+        except HTTPException:
+            local_items = _local_food_fallback(text) if not prepared_img else []
+            if local_items:
+                log.info("Using local nutrition fallback for query: %s", _err(text[:100]))
+                _cache_set(cache_key, local_items)
+                return local_items
+            raise
 
         try:
             obj = _extract_json_obj(raw)
@@ -2079,6 +2080,7 @@ def ai_status(u):
         "free_mealplan_used": free_mp_used,
         "free_mealplan_remaining": free_mp_remaining,
         "pro_until": int(u.get("pro_until") or 0),
+        "pro_days_left": max(0, math.ceil((int(u.get("pro_until") or 0) - now_ts) / 86400.0)) if pro else 0,
         "support_handle": SUPPORT_HANDLE,
         "support_url": SUPPORT_URL,
     }
@@ -2124,8 +2126,8 @@ def consume_ai_quota(uid: int) -> tuple[str, str]:
 
             if extra > 0:
                 cur.execute(
-                    _pg_sql("UPDATE users SET extra_ai_credits=?, ai_day=?, ai_n=? WHERE id=?"),
-                    (extra - 1, today_str, a_n + 1, uid),
+                    _pg_sql("UPDATE users SET extra_ai_credits=? WHERE id=?"),
+                    (extra - 1, uid),
                 )
                 return "extra", cur_month
 
@@ -2157,10 +2159,6 @@ def refund_ai_quota(uid: int, source: str, period_month: str):
                 cur.execute(
                     _pg_sql("UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+1 WHERE id=?"),
                     (uid,),
-                )
-                cur.execute(
-                    _pg_sql("UPDATE users SET ai_n=GREATEST(COALESCE(ai_n,0)-1,0) WHERE id=? AND ai_day=?"),
-                    (uid, today_str),
                 )
 
     _run_in_conn(_op)
@@ -2266,6 +2264,76 @@ def _prune_pending_chat_food(now_ts: float | None = None):
         oldest = sorted(_pending_chat_food.items(), key=lambda kv: float(kv[1].get("exp") or 0))[:300]
         for k, _ in oldest:
             _pending_chat_food.pop(k, None)
+
+
+DB_CLEANUP_INTERVAL_SEC = int(os.getenv("DB_CLEANUP_INTERVAL_SEC", "21600"))
+PENDING_FOOD_TTL_SEC = int(os.getenv("PENDING_FOOD_TTL_SEC", "1800"))
+BOT_LOGS_RETENTION_DAYS = int(os.getenv("BOT_LOGS_RETENTION_DAYS", "30"))
+SUPPORT_CLOSED_RETENTION_DAYS = int(os.getenv("SUPPORT_CLOSED_RETENTION_DAYS", "90"))
+PENDING_PAYMENTS_RETENTION_DAYS = int(os.getenv("PENDING_PAYMENTS_RETENTION_DAYS", "14"))
+
+
+async def save_pending_chat_food_db(token: str, uid: int, day: str, meal: str, src: str, items: list) -> None:
+    exp_ts = int(time.time()) + PENDING_FOOD_TTL_SEC
+    await arun(
+        "INSERT INTO pending_chat_food(token, uid, day, meal, src, items_json, expires_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(token) DO UPDATE SET "
+        "uid = EXCLUDED.uid, day = EXCLUDED.day, meal = EXCLUDED.meal, "
+        "src = EXCLUDED.src, items_json = EXCLUDED.items_json, expires_at = EXCLUDED.expires_at",
+        (token, uid, day, meal, src, json.dumps(items, ensure_ascii=False), exp_ts),
+    )
+
+
+async def pop_pending_chat_food_db(token: str, uid: int) -> dict | None:
+    now_ts = int(time.time())
+    rows = await arun(
+        "DELETE FROM pending_chat_food WHERE token = ? AND uid = ? AND expires_at >= ? "
+        "RETURNING uid, day, meal, src, items_json, expires_at",
+        (token, uid, now_ts),
+    )
+    if not rows:
+        return None
+    rec = dict(rows[0])
+    try:
+        rec["items"] = json.loads(rec.pop("items_json") or "[]")
+    except Exception:
+        rec["items"] = []
+    rec["exp"] = rec.get("expires_at") or 0
+    return rec
+
+
+async def cleanup_stale_db_records() -> dict:
+    now_ts = int(time.time())
+    stats = {
+        "pending_chat_food": await arun_rc(
+            "DELETE FROM pending_chat_food WHERE expires_at < ?",
+            (now_ts,),
+        ),
+        "bot_logs": await arun_rc(
+            "DELETE FROM bot_logs WHERE id IN ("
+            "SELECT id FROM bot_logs WHERE ts < ? ORDER BY ts ASC LIMIT 2000)",
+            (now_ts - BOT_LOGS_RETENTION_DAYS * 86400,),
+        ),
+        "support_requests": await arun_rc(
+            "DELETE FROM support_requests WHERE status IN ('closed', 'resolved', 'rejected') AND updated_at < ?",
+            (now_ts - SUPPORT_CLOSED_RETENTION_DAYS * 86400,),
+        ),
+        "pending_payments": await arun_rc(
+            "DELETE FROM payments WHERE status IN ('pending', 'canceled') AND ts < ?",
+            (now_ts - PENDING_PAYMENTS_RETENTION_DAYS * 86400,),
+        ),
+    }
+    return stats
+
+
+async def db_cleanup_loop():
+    while True:
+        try:
+            await cleanup_stale_db_records()
+        except Exception as e:
+            log.warning("db_cleanup_loop error: %s", _err(e))
+        await asyncio.sleep(DB_CLEANUP_INTERVAL_SEC)
 
 
 def _guess_meal_by_hour(hour: int) -> str:
@@ -2400,7 +2468,10 @@ def credit_payment(
                 row = cur.fetchone()
                 cur_until = int((row["pro_until"] if row else 0) or 0)
                 until = int(max(time.time(), cur_until) + it["days"] * 86400)
-                cur.execute(_pg_sql("UPDATE users SET pro_until=? WHERE id=?"), (until, uid))
+                cur.execute(
+                    _pg_sql("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?"),
+                    (until, uid),
+                )
             return True
 
     ok = bool(_run_in_conn(_op))
@@ -2434,9 +2505,22 @@ async def on_start(m: Message):
             ref_id = int(parts[1][4:])
         except ValueError:
             pass
-    await asyncio.to_thread(
-        get_user, m.from_user.id, m.from_user.full_name, ref_id, m.from_user.username or ""
+    _, rewarded_ref_id = await asyncio.to_thread(
+        get_user, m.from_user.id, m.from_user.full_name, ref_id, m.from_user.username or "", True
     )
+    if rewarded_ref_id:
+        ref_u_rows = await arun("SELECT extra_ai_credits FROM users WHERE id=?", (rewarded_ref_id,))
+        ref_bal = int((ref_u_rows[0] or {}).get("extra_ai_credits") or 5) if ref_u_rows else 5
+        who_lbl = f"@{html.escape(m.from_user.username)}" if m.from_user.username else html.escape(m.from_user.full_name or "Новый пользователь")
+        try:
+            await bot.send_message(
+                rewarded_ref_id,
+                f"🎉 По вашей реферальной ссылке перешёл пользователь ({who_lbl})!\n"
+                f"🎁 Вам начислено <b>+5 ИИ-запросов</b>. Текущий баланс: <b>{ref_bal}</b>.",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            log.warning("Failed to send referral reward notification to %s: %s", rewarded_ref_id, _err(e))
     rows_kb = []
     if BASE_URL:
         rows_kb.append([InlineKeyboardButton(text="🥗 Открыть дневник", web_app=WebAppInfo(url=BASE_URL))])
@@ -2455,6 +2539,7 @@ async def on_start(m: Message):
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
 
 📸 Фотографируй еду или этикетки, пиши текстом, отправляй голос или фото прямо сюда — я посчитаю КБЖУ и предложу добавить в дневник.
+🔒 Все ваши данные строго конфиденциальны: фотографии и записи еды никуда не передаются и остаются только у вас.
 Бесплатный пробный лимит — <b>{FREE_MONTHLY_LIMIT} ИИ-запросов в месяц</b> и <b>{FREE_MEALPLAN_LIMIT} бесплатный рацион</b>.{chan_line}
 💬 Вопросы и оплата: {SUPPORT_HANDLE}{bonus_txt}""",
         parse_mode="HTML",
@@ -2507,6 +2592,50 @@ async def on_pre_checkout(q: PreCheckoutQuery):
         await q.answer(ok=False, error_message="Не удалось проверить заказ. Откройте оплату в приложении заново.")
 
 
+async def _notify_payment_admins_and_user(
+    uid: int, item_id: str, provider: str, stars: int = 0, amount_rub: float = 0.0, notify_user: bool = False
+):
+    it = CATALOG.get(item_id)
+    if not it:
+        return
+    u = await asyncio.to_thread(get_user, uid)
+    uname = f"@{u.get('username')}" if u.get("username") else html.escape(u.get("name") or f"ID {uid}")
+    if amount_rub > 0 and stars > 0:
+        price_str = f"{int(round(amount_rub))} ₽ / {stars} ⭐"
+    elif amount_rub > 0:
+        price_str = f"{int(round(amount_rub))} ₽"
+    elif stars > 0:
+        price_str = f"{stars} ⭐"
+    else:
+        price_str = "0 ₽"
+
+    if ADMIN_IDS:
+        admin_text = (
+            f"💳 <b>Новая оплата!</b>\n"
+            f"👤 Покупатель: {uname} (ID <code>{uid}</code>)\n"
+            f"🛍 Куплено: <b>{html.escape(it['title'])}</b>\n"
+            f"💰 Сумма: <b>{price_str}</b> ({html.escape(provider)})"
+        )
+        for aid in ADMIN_IDS:
+            try:
+                await bot.send_message(aid, admin_text, parse_mode="HTML")
+            except Exception as e:
+                log.warning("Failed to notify admin %s about payment: %s", aid, _err(e))
+
+    if notify_user:
+        if it["kind"] == "pack":
+            u_msg = f"✅ Оплата ({price_str}) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). Баланс: {u['extra_ai_credits']}."
+        elif it["kind"] == "mealplan":
+            u_msg = f"✅ Оплата ({price_str}) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Откройте вкладку «Рацион» в приложении."
+        else:
+            dt_str = datetime.fromtimestamp(int(u.get("pro_until") or 0), tz=timezone.utc).strftime("%d.%m.%Y")
+            u_msg = f"👑 Оплата ({price_str}) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Подписка активна до {dt_str}."
+        try:
+            await bot.send_message(uid, u_msg, parse_mode="HTML")
+        except Exception as e:
+            log.warning("Failed to notify user %s about payment: %s", uid, _err(e))
+
+
 @dp.message(F.successful_payment)
 async def on_paid(m: Message):
     sp = m.successful_payment
@@ -2522,15 +2651,16 @@ async def on_paid(m: Message):
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
     if it["kind"] == "pack":
-        text = f"⭐ Начислено +{it['credits']} ИИ-запросов. На балансе: {u['extra_ai_credits']}."
+        text = f"⭐ Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). На балансе: {u['extra_ai_credits']}."
     elif it["kind"] == "mealplan":
-        text = "🥗 Оплачен персональный ИИ-рацион! Открой вкладку «Рацион» в приложении, чтобы сгенерировать меню."
+        text = f"🥗 Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Открой вкладку «Рацион» в приложении, чтобы сгенерировать меню."
     else:
-        text = f"👑 SnapEat Pro активен до {datetime.fromtimestamp(u['pro_until'], tz=timezone.utc):%d.%m.%Y}. Спасибо!"
+        text = f"👑 Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. SnapEat Pro активен до {datetime.fromtimestamp(u['pro_until'], tz=timezone.utc):%d.%m.%Y}. Спасибо!"
     try:
-        await m.answer(text)
+        await m.answer(text, parse_mode="HTML")
     except Exception as e:
         log.warning("payment credited, but notify failed: %s", _err(e))
+    await _notify_payment_admins_and_user(uid, item, "Telegram Stars", stars=sp.total_amount, amount_rub=0.0, notify_user=False)
 
 
 @dp.message(Command("grantpro"))
@@ -2627,20 +2757,20 @@ async def _handle_chat_food_query(
         return
 
     if not items:
+        await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer("Не удалось распознать блюда. Уточните состав или вес.")
         return
 
     token = uuid.uuid4().hex[:10]
     local_dt = datetime.now(timezone.utc) + timedelta(minutes=int(u.get("tz_offset") or 180))
-    _prune_pending_chat_food()
-    _pending_chat_food[token] = {
-        "uid": uid,
-        "day": local_dt.date().isoformat(),
-        "meal": _guess_meal_by_hour(local_dt.hour),
-        "src": "photo" if image_data_url else "bot_chat",
-        "items": items,
-        "exp": time.time() + 1800,
-    }
+    await save_pending_chat_food_db(
+        token=token,
+        uid=uid,
+        day=local_dt.date().isoformat(),
+        meal=_guess_meal_by_hour(local_dt.hour),
+        src="photo" if image_data_url else "bot_chat",
+        items=items,
+    )
 
     tot_k = round(sum(x["kcal"] for x in items), 1)
     tot_p = round(sum(x["p"] for x in items), 1)
@@ -2666,9 +2796,8 @@ async def _handle_chat_food_query(
 @dp.callback_query(F.data.startswith("addfood:"))
 async def on_addfood_cb(cb: CallbackQuery):
     token = cb.data.split(":", 1)[1]
-    _prune_pending_chat_food()
-    rec = _pending_chat_food.get(token)
-    if not rec or rec.get("uid") != cb.from_user.id or time.time() > rec.get("exp", 0):
+    rec = await pop_pending_chat_food_db(token, cb.from_user.id)
+    if not rec or not rec.get("items"):
         await cb.answer("Предложение устарело", show_alert=True)
         return
     for i, it in enumerate(rec["items"]):
@@ -2683,12 +2812,11 @@ async def on_addfood_cb(cb: CallbackQuery):
                 it["p"],
                 it["f"],
                 it["c"],
-                "bot_chat",
+                rec.get("src") or "bot_chat",
                 int(time.time() * 1000) + i,
                 rec["meal"],
             ),
         )
-    _pending_chat_food.pop(token, None)
     await cb.answer("Добавлено в дневник!")
     try:
         await cb.message.edit_reply_markup(reply_markup=None)
@@ -2798,7 +2926,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
     pro_until = int(u.get("pro_until") or 0)
     if pro_until > 0:
         days_left = (pro_until - now_s) / 86400.0
-        if 0 < days_left <= 3.0 and not int(u.get("pro_exp_warn_3d") or 0):
+        if 1.0 < days_left <= 3.0 and not int(u.get("pro_exp_warn_3d") or 0):
             await arun("UPDATE users SET pro_exp_warn_3d=1 WHERE id=?", (uid,))
             try:
                 await bot.send_message(
@@ -2809,12 +2937,12 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
                 )
             except Exception:
                 pass
-        elif pro_until <= now_s and not int(u.get("pro_exp_warn_0d") or 0):
-            await arun("UPDATE users SET pro_exp_warn_0d=1, pro_exp_warn_3d=0 WHERE id=?", (uid,))
+        elif 0 < days_left <= 1.0 and not int(u.get("pro_exp_warn_0d") or 0):
+            await arun("UPDATE users SET pro_exp_warn_0d=1, pro_exp_warn_3d=1 WHERE id=?", (uid,))
             try:
                 await bot.send_message(
                     uid,
-                    "🔔 Подписка <b>SnapEat Pro</b> сегодня завершилась. Откройте приложение, чтобы продлить её.",
+                    "🔔 Сегодня последний день действия подписки <b>SnapEat Pro</b>! Откройте приложение, чтобы продлить её без перерыва.",
                     parse_mode="HTML",
                     reply_markup=kb,
                 )
@@ -2946,10 +3074,15 @@ async def lifespan(app):
         except Exception as e:
             log.error("webhook setup failed: %s", _err(e))
     task = asyncio.create_task(reminder_loop())
-    yield
-    task.cancel()
-    _close_pool()
-    await bot.session.close()
+    cleanup_task = asyncio.create_task(db_cleanup_loop())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        task.cancel()
+        await asyncio.gather(cleanup_task, task, return_exceptions=True)
+        _close_pool()
+        await bot.session.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -3214,7 +3347,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
                 ai_note = tuned.get("note") or ""
                 n = {"kcal": tuned["kcal"], "p": tuned["p"], "f": tuned["f"], "c": tuned["c"]}
 
-    start_w = (cur_u.get("start_weight") or p.weight) if p.target_weight else None
+    start_w = (cur_u.get("start_weight") or p.weight) if p.target_weight else cur_u.get("start_weight")
     clean_name = _sanitize_name(p.name or "", cur_u.get("name") or tu.get("first_name") or "")
     await arun(
         "UPDATE users SET name=?,sex=?,age=?,height=?,weight=?,start_weight=?,act=?,goal=?,"
@@ -3428,6 +3561,8 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     except BaseException:
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
         raise
+    if not items:
+        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
     updated_u = await asyncio.to_thread(get_user, u["id"])
     return {"items": items, "source": source, "ai": ai_status(updated_u)}
 
@@ -3691,6 +3826,8 @@ async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_
         credited = await asyncio.to_thread(
             credit_payment, int(tu["id"]), item_id, f"yk:{clean_id}", 0, amt_val, "yookassa", "succeeded", meta
         )
+        if credited:
+            await _notify_payment_admins_and_user(int(tu["id"]), item_id, "ЮKassa", stars=0, amount_rub=amt_val, notify_user=True)
     return {"payment_id": clean_id, "status": status, "credited": credited}
 
 
@@ -3756,18 +3893,7 @@ async def yookassa_webhook(req: Request):
         credit_payment, uid, item_id, f"yk:{payment_id}", 0, amt_val, "yookassa", "succeeded", meta
     )
     if credited:
-        try:
-            u = await asyncio.to_thread(get_user, uid)
-            it = CATALOG[item_id]
-            if it["kind"] == "pack":
-                msg = f"✅ Оплата ({int(amt_val)} ₽) прошла! Начислено +{it['credits']} ИИ-запросов. Баланс: {u['extra_ai_credits']}."
-            elif it["kind"] == "mealplan":
-                msg = f"✅ Оплата ({int(amt_val)} ₽) прошла! Начислен 1 билет на ИИ-рацион во вкладке «Рацион»."
-            else:
-                msg = f"👑 Оплата ({int(amt_val)} ₽) прошла! SnapEat Pro активен до {datetime.fromtimestamp(u['pro_until'], tz=timezone.utc):%d.%m.%Y}."
-            await bot.send_message(uid, msg)
-        except Exception as e:
-            log.warning("YooKassa payment credited, notify failed: %s", _err(e))
+        await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", stars=0, amount_rub=amt_val, notify_user=True)
 
     return {"ok": True, "credited": credited, "payment_id": payment_id}
 
@@ -4235,7 +4361,7 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
     reqs = await arun("SELECT * FROM support_requests WHERE uid=? ORDER BY created_at DESC LIMIT 15", (uid,))
     actions = await arun("SELECT * FROM admin_actions WHERE target_uid=? ORDER BY ts DESC LIMIT 15", (uid,))
     last_ai = await arun(
-        "SELECT MAX(ts) AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat')",
+        "SELECT MAX(ts) AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
         (uid,),
     )
     u_row = rows[0]
@@ -4348,6 +4474,7 @@ async def admin_manual_payment(r: AdminManualPaymentReq, init_data: str = "", x_
     )
     if not ok:
         raise HTTPException(400, "Не удалось зачислить платёж")
+    await _notify_payment_admins_and_user(int(u["id"]), r.item_id, r.provider, stars=stars_val, amount_rub=rub_val, notify_user=True)
     return {"ok": True, "charge_id": charge_id}
 
 
@@ -4560,6 +4687,8 @@ async def admin_create_promo(r: AdminPromoCreateReq, init_data: str = "", x_init
         "VALUES(?,?,?,?,0,?,1,?,?)",
         (clean_code, r.reward_type, int(r.reward_value), int(r.max_uses), expires_at, int(admin["id"]), now_ts),
     )
+    global _admin_stats_cache
+    _admin_stats_cache = None
     await adb_log(
         "INFO",
         "admin_promo_created",
@@ -4578,6 +4707,8 @@ async def admin_toggle_promo(code: str, init_data: str = "", x_init_data: str = 
         raise HTTPException(404, "Промокод не найден")
     new_state = 0 if int(rows[0].get("is_active") or 0) == 1 else 1
     await arun("UPDATE promocodes SET is_active=? WHERE code=?", (new_state, clean_code))
+    global _admin_stats_cache
+    _admin_stats_cache = None
     await adb_log("INFO", "admin_promo_toggle", f"admin={admin['id']} code={clean_code} active={new_state}", int(admin["id"]))
     return {"ok": True, "is_active": bool(new_state)}
 
@@ -4588,6 +4719,8 @@ async def admin_delete_promo(code: str, init_data: str = "", x_init_data: str = 
     clean_code = re.sub(r"[^A-Za-z0-9_-]", "", (code or "").strip().upper())
     await arun("DELETE FROM promo_redemptions WHERE code=?", (clean_code,))
     await arun("DELETE FROM promocodes WHERE code=?", (clean_code,))
+    global _admin_stats_cache
+    _admin_stats_cache = None
     await adb_log("INFO", "admin_promo_delete", f"admin={admin['id']} code={clean_code}", int(admin["id"]))
     return {"ok": True}
 
@@ -4598,11 +4731,15 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 @app.get("/health")
 async def health():
-    await arun("SELECT 1")
+    db_ok = True
+    try:
+        await arun("SELECT 1")
+    except Exception:
+        db_ok = False
     free_targets = _free_fallback_targets()
     return {
-        "ok": True,
-        "database": "postgresql",
+        "ok": db_ok,
+        "database": "postgresql" if db_ok else "error",
         "webhook": bool(BASE_URL),
         "gemini": bool(AI_KEY),
         "ai_relay": bool(AI_RELAY_URL),
@@ -4635,7 +4772,7 @@ def _resolve_static_file(*candidates: str) -> Path:
 
 @app.get("/")
 async def index():
-    return FileResponse(_resolve_static_file("index.html", "index_3.html", "index2.html"), headers={"Cache-Control": "no-cache"})
+    return FileResponse(_resolve_static_file("index.html", "index_3.html", "index_2.html", "index2.html"), headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/admin")
