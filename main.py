@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import math
@@ -17,6 +18,7 @@ import time
 from typing import Literal
 from urllib.parse import parse_qsl
 import uuid
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramRetryAfter
@@ -151,22 +153,14 @@ AI_RELAY_MODELS = [
 ]
 AI_RELAY_HEADER = (os.getenv("AI_RELAY_HEADER") or "X-Relay-Secret").strip()
 
-AI_CONCURRENCY = max(1, int(os.getenv("AI_CONCURRENCY", "4")))
-AI_CACHE_TTL = max(60, int(os.getenv("AI_CACHE_TTL", "86400")))
+AI_CONCURRENCY = max(1, min(8, int(os.getenv("AI_CONCURRENCY", "3"))))
+AI_CACHE_TTL = max(60, int(os.getenv("AI_CACHE_TTL", "172800")))
+AI_PROVIDER_COOLDOWN_SEC = max(15, int(os.getenv("AI_PROVIDER_COOLDOWN_SEC", "90")))
 
 log = logging.getLogger("uvicorn.error")
 AI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
-YOOKASSA_SHOP_ID = (os.getenv("YOOKASSA_SHOP_ID") or "").strip()
-YOOKASSA_SECRET_KEY = (os.getenv("YOOKASSA_SECRET_KEY") or "").strip()
-YOOKASSA_RETURN_URL = (
-    os.getenv("YOOKASSA_RETURN_URL")
-    or (f"{BASE_URL}/?yookassa_return=1" if BASE_URL else "https://t.me/snapeat_manager")
-).strip()
-YOOKASSA_RECEIPT_EMAIL = (os.getenv("YOOKASSA_RECEIPT_EMAIL") or "receipt@snapeat.app").strip()
-YOOKASSA_VAT_CODE = max(1, min(6, int(os.getenv("YOOKASSA_VAT_CODE", "1") or "1")))
-YOOKASSA_API_BASE = "https://api.yookassa.ru/v3"
 
 SUPPORT_HANDLE = "@snapeat_manager"
 SUPPORT_URL = "https://t.me/snapeat_manager"
@@ -190,7 +184,6 @@ CATALOG = {
     "pack_10": {
         "kind": "pack",
         "credits": 10,
-        "price_rub": 99,
         "price_stars": 50,
         "price": 50,
         "title": "Пакет 10 запросов",
@@ -199,7 +192,6 @@ CATALOG = {
     "pack_30": {
         "kind": "pack",
         "credits": 30,
-        "price_rub": 229,
         "price_stars": 115,
         "price": 115,
         "badge": "Популярный",
@@ -210,7 +202,6 @@ CATALOG = {
         "kind": "pro",
         "days": 30,
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
-        "price_rub": 299,
         "price_stars": 150,
         "price": 150,
         "badge": "Основной",
@@ -224,7 +215,6 @@ CATALOG = {
     "mealplan_1": {
         "kind": "mealplan",
         "credits": 1,
-        "price_rub": 69,
         "price_stars": 35,
         "price": 35,
         "title": "ИИ-рацион под остаток КБЖУ",
@@ -249,7 +239,6 @@ _ALL_SECRETS = tuple(
         PROXYAPI_API_KEY,
         OPENAI_API_KEY,
         RELAY_SECRET,
-        YOOKASSA_SECRET_KEY,
     )
     if s
 )
@@ -257,7 +246,9 @@ _ALL_SECRETS = tuple(
 _ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
 _ai_cache: dict[str, tuple[float, object]] = {}
 _ai_cache_lock = threading.Lock()
+_ai_cache_counters = {"hits": 0, "misses": 0}
 _admin_stats_cache: tuple[float, dict] | None = None
+_ai_usage_admin_cache: tuple[float, dict] | None = None
 
 _ai_health_lock = threading.Lock()
 _ai_last_success: dict | None = None
@@ -271,6 +262,35 @@ _pending_chat_food: dict[str, dict] = {}
 
 _inflight_ai: dict[str, asyncio.Future] = {}
 _inflight_lock = threading.Lock()
+
+_ai_cooldowns: dict[str, float] = {}
+_channel_sub_cache: dict[int, tuple[float, bool]] = {}
+
+
+def _is_provider_on_cooldown(key: str) -> bool:
+    exp = _ai_cooldowns.get(key, 0.0)
+    if exp <= 0.0:
+        return False
+    if time.monotonic() >= exp:
+        _ai_cooldowns.pop(key, None)
+        return False
+    return True
+
+
+def _set_provider_cooldown(key: str, seconds: float = AI_PROVIDER_COOLDOWN_SEC) -> None:
+    _ai_cooldowns[key] = time.monotonic() + max(10.0, float(seconds))
+
+
+async def _check_user_in_channel_cached(uid: int) -> bool:
+    if not CHANNEL_ID:
+        return False
+    now_m = time.monotonic()
+    cached = _channel_sub_cache.get(uid)
+    if cached and now_m < cached[0]:
+        return cached[1]
+    ok = await _check_user_in_channel(uid)
+    _channel_sub_cache[uid] = (now_m + 600.0, ok)
+    return ok
 
 _pool: ConnectionPool | None = None
 _pool_lock = threading.Lock()
@@ -296,7 +316,7 @@ def _get_pool() -> ConnectionPool:
             _pool = ConnectionPool(
                 conninfo=DATABASE_URL,
                 min_size=1,
-                max_size=10,
+                max_size=max(2, min(10, int(os.getenv("DB_POOL_MAX_SIZE", "5")))),
                 open=True,
                 kwargs={"autocommit": False, "row_factory": dict_row, "connect_timeout": 10},
             )
@@ -497,6 +517,7 @@ def init_db():
     run("ALTER TABLE payments ADD COLUMN IF NOT EXISTS provider TEXT DEFAULT 'stars'")
     run("ALTER TABLE payments ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'succeeded'")
     run("ALTER TABLE payments ADD COLUMN IF NOT EXISTS metadata_json TEXT DEFAULT '{}'")
+    run("ALTER TABLE payments ADD COLUMN IF NOT EXISTS refunded_at BIGINT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_payments_ts ON payments(ts DESC)")
 
     run(
@@ -600,6 +621,23 @@ def init_db():
     )"""
     )
     run("CREATE INDEX IF NOT EXISTS ix_pending_chat_food_exp ON pending_chat_food(expires_at)")
+    # Compact AI telemetry: one row per upstream call, no prompts or personal data.
+    run("""CREATE TABLE IF NOT EXISTS ai_usage(
+        id BIGSERIAL PRIMARY KEY,
+        ts BIGINT NOT NULL,
+        task VARCHAR(24) NOT NULL DEFAULT 'other',
+        provider VARCHAR(40) NOT NULL DEFAULT 'AI Relay',
+        model VARCHAR(120) DEFAULT '',
+        prompt_tokens INT DEFAULT 0,
+        completion_tokens INT DEFAULT 0,
+        total_tokens INT DEFAULT 0,
+        duration_ms INT DEFAULT 0,
+        success INT NOT NULL DEFAULT 1
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_entries_uid_day_meal ON entries(uid, day, meal)")
+    run("CREATE INDEX IF NOT EXISTS ix_entries_uid_ts_desc ON entries(uid, ts DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_weights_uid_day_desc ON weights(uid, day DESC)")
 
 
 def ensure_db_ready(retries: int = 5, delay: float = 1.0):
@@ -628,11 +666,14 @@ def _cache_get(key: str):
     with _ai_cache_lock:
         entry = _ai_cache.get(key)
         if not entry:
+            _ai_cache_counters["misses"] += 1
             return None
         exp, val = entry
         if now > exp:
             _ai_cache.pop(key, None)
+            _ai_cache_counters["misses"] += 1
             return None
+        _ai_cache_counters["hits"] += 1
         return val
 
 
@@ -791,7 +832,7 @@ def get_user(uid, name="", ref_by=None, username="", return_ref_rewarded: bool =
         if clean_un and clean_un != (u0.get("username") or ""):
             updates.append("username=?")
             params.append(clean_un)
-        if now_ts - int(u0.get("last_seen") or 0) > 300:
+        if now_ts - int(u0.get("last_seen") or 0) > 900:
             updates.append("last_seen=?")
             params.append(now_ts)
         if updates:
@@ -951,8 +992,9 @@ PROMPT_FOOD = (
     "1) Указывай реальный вес порции в граммах (`grams`). Если на этикетке КБЖУ даны на 100 г и известен вес упаковки/порции, пересчитай пропорционально весу; если вес порции не указан, ставь `grams: 100`. "
     "2) КБЖУ (`kcal`, `p`, `f`, `c` в граммах) указывай строго на указанный в `grams` вес, а не на 100 г (если `grams` != 100). "
     "3) Проверь энергетический баланс: `kcal` должно соответствовать `p*4 + f*9 + c*4` (допуск ±15%). "
-    'Ответ — строго JSON без markdown: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}. '
-    'Если еды или данных нет — {"items":[]}. Названия на русском.'
+    'Ответ — строго JSON без markdown: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}],"confidence":0.0,"needs_clarification":false}. '
+    'confidence — общая уверенность от 0 до 1. needs_clarification=true, если блюдо/порция/этикетка неоднозначны. '
+    'Если еды или данных нет — {"items":[],"confidence":0,"needs_clarification":true}. Названия на русском.'
 )
 
 PROMPT_FOOD_LABEL = (
@@ -960,8 +1002,9 @@ PROMPT_FOOD_LABEL = (
     "Если на этикетке указаны значения на 100 г, а в запросе или на упаковке указан вес порции/упаковки — пересчитай КБЖУ строго на этот вес (`grams`). "
     "Если вес порции не указан — верни значения на 100 г (`grams: 100`). "
     "Проверь согласованность калорий с БЖУ (`p*4 + f*9 + c*4`). "
-    'Ответ — строго JSON без markdown: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}]}. '
-    'Если этикетка нечитаема — {"items":[]}. Названия на русском.'
+    'Ответ — строго JSON без markdown: {"items":[{"name":"...","grams":0,"kcal":0,"p":0,"f":0,"c":0}],"confidence":0.0,"needs_clarification":false}. '
+    'confidence — общая уверенность от 0 до 1. Если цифры не читаются или вес неизвестен, needs_clarification=true. '
+    'Если этикетка нечитаема — {"items":[],"confidence":0,"needs_clarification":true}. Названия на русском.'
 )
 
 PROMPT_MEALPLAN = (
@@ -1024,6 +1067,31 @@ def split_image(image: str):
     if len(decoded) > MAX_IMAGE_BYTES:
         raise HTTPException(400, "Размер изображения превышает допустимый лимит (3 МБ)")
     return mime, cleaned_b64
+
+
+def compress_food_image_bytes(
+    raw_bytes: bytes,
+    max_side: int = 1024,
+    jpeg_quality: int = 75,
+) -> tuple[str, str]:
+    """Сжимает фото перед отправкой в ИИ; возвращает (base64_str, mime)."""
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            w, h = img.size
+            longest = max(w, h)
+            if longest > max_side:
+                scale = max_side / float(longest)
+                img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii"), "image/jpeg"
+    except Exception:
+        return base64.b64encode(raw_bytes).decode("ascii"), "image/jpeg"
 
 
 def _num_from_val(val, default: float = 0.0) -> float:
@@ -1198,6 +1266,30 @@ def _normalize_relay_ask_url(url: str) -> str:
     return clean_url + "/v1/ask"
 
 
+async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_ms: int, success: bool = True, provider: str = "AI"):
+    """Best-effort async telemetry. Queue one small insert without delaying the user response."""
+    usage = usage or {}
+    values = (
+        int(time.time()), str(task or "other")[:24], str(provider or "AI")[:40], str(model or "")[:120],
+        max(0, int(usage.get("prompt_tokens") or 0)),
+        max(0, int(usage.get("completion_tokens") or 0)),
+        max(0, int(usage.get("total_tokens") or 0)),
+        max(0, min(600000, int(duration_ms or 0))), 1 if success else 0,
+    )
+
+    async def _write():
+        try:
+            await arun(
+                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                values,
+            )
+        except Exception as exc:
+            log.warning("AI usage telemetry skipped: %s", _err(exc))
+
+    asyncio.create_task(_write(), name="snapeat-ai-usage")
+
+
 async def _call_relay_ask(
     system_prompt: str,
     parts: list,
@@ -1205,6 +1297,7 @@ async def _call_relay_ask(
     temp: float = 0.2,
     json_mode: bool = True,
     timeout_sec: float = 85.0,
+    max_tokens: int = 900,
 ) -> str:
     endpoint = _normalize_relay_ask_url(AI_RELAY_URL)
     if not endpoint:
@@ -1229,6 +1322,7 @@ async def _call_relay_ask(
         "system_prompt": system_prompt,
         "temperature": temp,
         "json_mode": json_mode,
+        "max_tokens": max(64, min(8192, int(max_tokens))),
     }
     if model:
         payload["model"] = model
@@ -1244,12 +1338,15 @@ async def _call_relay_ask(
             headers["Authorization"] = f"Bearer {RELAY_SECRET}"
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
-    async with httpx.AsyncClient(timeout=timeout_sec) as cl:
+    started_at = time.monotonic()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as cl:
         for attempt in range(2):
             try:
                 r = await cl.post(endpoint, headers=headers, json=payload)
             except Exception as e:
                 if attempt == 1:
+                    task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+                    await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
                     raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
                 await asyncio.sleep(0.8)
                 continue
@@ -1258,6 +1355,8 @@ async def _call_relay_ask(
                 continue
             if r.status_code >= 400:
                 err_snippet = _err(r.text[:240])
+                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+                await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
                 await adb_log(
                     "WARNING",
                     "ai_relay_http_err",
@@ -1270,7 +1369,18 @@ async def _call_relay_ask(
             if not answer:
                 raise RuntimeError("AI Relay вернул пустой ответ")
             resp_model = str(data.get("model") or used_model)
-            _record_ai_success("AI Relay", resp_model, "vision" if img_b64 else "text")
+            usage = data.get("usage") or {}
+            log.info(
+                "AI Relay usage model=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s",
+                resp_model,
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                usage.get("total_tokens"),
+            )
+            mode = "vision" if img_b64 else "text"
+            _record_ai_success("AI Relay", resp_model, mode)
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+            await _record_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
             return answer
 
     raise RuntimeError("AI Relay: исчерпаны попытки")
@@ -1285,6 +1395,7 @@ async def _call_openai_compatible(
     parts: list,
     temp: float = 0.2,
     use_json_format: bool = True,
+    max_tokens: int = 900,
 ) -> str:
     clean_url = _normalize_chat_completions_url(url)
     if not clean_url:
@@ -1305,6 +1416,7 @@ async def _call_openai_compatible(
     payload: dict = {
         "model": model,
         "temperature": temp,
+        "max_tokens": max(64, min(8192, int(max_tokens))),
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": content},
@@ -1321,12 +1433,15 @@ async def _call_openai_compatible(
         headers["HTTP-Referer"] = BASE_URL or "https://snapeat.app"
         headers["X-Title"] = "SnapEat"
 
+    started_at = time.monotonic()
     async with httpx.AsyncClient(timeout=45) as cl:
         for attempt in range(2):
             try:
                 r = await cl.post(clean_url, headers=headers, json=payload)
             except Exception as e:
                 if attempt == 1:
+                    task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+                    await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
                     raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
                 await asyncio.sleep(0.6)
                 continue
@@ -1335,6 +1450,8 @@ async def _call_openai_compatible(
                 continue
             if r.status_code >= 400:
                 err_snippet = _err(r.text[:240])
+                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
                 await adb_log(
                     "WARNING",
                     "ai_oai_http_err",
@@ -1354,7 +1471,11 @@ async def _call_openai_compatible(
             if not txt:
                 raise RuntimeError(f"{provider_name} вернул пустой ответ")
             _extract_json_obj(txt)
-            _record_ai_success(provider_name, model, "vision" if has_image else "text")
+            mode = "vision" if has_image else "text"
+            _record_ai_success(provider_name, model, mode)
+            usage = data.get("usage") or {}
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+            await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
             return txt
 
     raise RuntimeError(f"{provider_name}: исчерпаны попытки")
@@ -1363,8 +1484,9 @@ async def _call_openai_compatible(
 def _relay_targets() -> list[tuple[str, str, str, str]]:
     if not AI_RELAY_URL:
         return []
-    models = AI_RELAY_MODELS or [""]
-    return [("AI Relay", RELAY_SECRET, AI_RELAY_URL, m) for m in models]
+    # Model fallback belongs to the Relay service; avoid repeating the same chain in the bot.
+    primary_model = AI_RELAY_MODELS[0] if AI_RELAY_MODELS else ""
+    return [("AI Relay", RELAY_SECRET, AI_RELAY_URL, primary_model)]
 
 
 def _proxyapi_targets() -> list[tuple[str, str, str, str]]:
@@ -1388,7 +1510,13 @@ def _free_fallback_targets() -> list[tuple[str, str, str, str]]:
     return targets
 
 
-async def _call_relay_chain(system_prompt: str, parts: list, temp: float = 0.2, timeout_sec: float = 70.0) -> str:
+async def _call_relay_chain(
+    system_prompt: str,
+    parts: list,
+    temp: float = 0.2,
+    timeout_sec: float = 70.0,
+    max_tokens: int = 900,
+) -> str:
     relay_list = _relay_targets()
     if not relay_list:
         raise RuntimeError("AI_RELAY_URL не задан")
@@ -1402,6 +1530,7 @@ async def _call_relay_chain(system_prompt: str, parts: list, temp: float = 0.2, 
                 temp=temp,
                 json_mode=True,
                 timeout_sec=timeout_sec,
+                max_tokens=max_tokens,
             )
         except Exception as e:
             errs.append(f"AI Relay/{mod or 'default'}: {_err(e)}")
@@ -1409,12 +1538,18 @@ async def _call_relay_chain(system_prompt: str, parts: list, temp: float = 0.2, 
     raise RuntimeError(" | ".join(errs))
 
 
-async def _call_free_fallback(system_prompt: str, parts: list, temp: float = 0.2) -> str:
+async def _call_free_fallback(
+    system_prompt: str, parts: list, temp: float = 0.2, max_tokens: int = 900
+) -> str:
     targets = _free_fallback_targets()
     if not targets:
         raise RuntimeError("Бесплатные резервные провайдеры не настроены")
     errs = []
-    for label, key, url, model in targets:
+    active_targets = [t for t in targets if not _is_provider_on_cooldown(f"free:{t[0]}:{t[3]}")]
+    if not active_targets:
+        active_targets = targets
+    for label, key, url, model in active_targets:
+        cd_key = f"free:{label}:{model}"
         try:
             log.info("Trying free fallback [%s] model %s", label, model)
             return await _call_openai_compatible(
@@ -1426,14 +1561,20 @@ async def _call_free_fallback(system_prompt: str, parts: list, temp: float = 0.2
                 parts,
                 temp=temp,
                 use_json_format=("openrouter.ai" not in url),
+                max_tokens=max_tokens,
             )
         except Exception as e:
-            errs.append(f"{label}/{model}: {_err(e)}")
-            log.warning("Free fallback target failed [%s / %s]: %s", label, model, _err(e))
+            err_s = _err(e)
+            if any(tok in err_s for tok in ("429", "404", "сеть", "502", "503", "504")):
+                _set_provider_cooldown(cd_key)
+            errs.append(f"{label}/{model}: {err_s}")
+            log.warning("Free fallback target failed [%s / %s]: %s", label, model, err_s)
     raise RuntimeError(" | ".join(errs))
 
 
-async def _call_openai_fallback(system_prompt: str, parts: list, temp: float = 0.2) -> str:
+async def _call_openai_fallback(
+    system_prompt: str, parts: list, temp: float = 0.2, max_tokens: int = 900
+) -> str:
     return await _call_openai_compatible(
         OPENAI_CHAT_URL,
         OPENAI_API_KEY,
@@ -1443,11 +1584,17 @@ async def _call_openai_fallback(system_prompt: str, parts: list, temp: float = 0
         parts,
         temp=temp,
         use_json_format=True,
+        max_tokens=max_tokens,
     )
 
 
 async def _call_gemini_raw(
-    system_prompt: str, parts: list, schema: dict, temp: float = 0.2, timeout_sec: float = 45.0
+    system_prompt: str,
+    parts: list,
+    schema: dict,
+    temp: float = 0.2,
+    timeout_sec: float = 45.0,
+    max_tokens: int = 900,
 ) -> str:
     proxy_targets = _proxyapi_targets() if PROXYAPI_PRIORITY else []
     has_relay = bool(_relay_targets())
@@ -1460,11 +1607,14 @@ async def _call_gemini_raw(
         )
 
     primary_err = None
+    started_at = time.monotonic()
     last_err = "ИИ временно перегружен, попробуйте через минуту"
 
     if has_relay:
         try:
-            return await _call_relay_chain(system_prompt, parts, temp=temp, timeout_sec=max(timeout_sec, 85.0))
+            return await _call_relay_chain(
+                system_prompt, parts, temp=temp, timeout_sec=max(timeout_sec, 85.0), max_tokens=max_tokens
+            )
         except Exception as re_err:
             err_txt = f"AI Relay: {_err(re_err)}"
             if not primary_err:
@@ -1483,6 +1633,7 @@ async def _call_gemini_raw(
                 parts,
                 temp=temp,
                 use_json_format=False,
+                max_tokens=max_tokens,
             )
         except Exception as pe:
             err_txt = f"ProxyAPI/{p_mod}: {_err(pe)}"
@@ -1496,7 +1647,7 @@ async def _call_gemini_raw(
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
             "temperature": temp,
-            "maxOutputTokens": 1200,
+            "maxOutputTokens": max(64, min(8192, int(max_tokens))),
             "responseMimeType": "application/json",
             "responseSchema": schema,
         },
@@ -1585,7 +1736,16 @@ async def _call_gemini_raw(
                                 raise ValueError("empty text")
                             _extract_json_obj(raw)
                             has_img = any("inline_data" in p for p in parts)
-                            _record_ai_success("Gemini", model, "vision" if has_img else "text")
+                            mode = "vision" if has_img else "text"
+                            _record_ai_success("Gemini", model, mode)
+                            meta = data.get("usageMetadata") or {}
+                            usage = {
+                                "prompt_tokens": meta.get("promptTokenCount", 0),
+                                "completion_tokens": meta.get("candidatesTokenCount", 0),
+                                "total_tokens": meta.get("totalTokenCount", 0),
+                            }
+                            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+                            await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider="Gemini")
                             return raw
                         except Exception as e:
                             err_txt = f"Gemini ответ ({model}): {_err(e)}"
@@ -1597,7 +1757,7 @@ async def _call_gemini_raw(
 
         if has_free:
             try:
-                return await _call_free_fallback(system_prompt, parts, temp=temp)
+                return await _call_free_fallback(system_prompt, parts, temp=temp, max_tokens=max_tokens)
             except Exception as fe:
                 log.warning("All free fallbacks failed: %s", _err(fe))
                 last_err = f"{primary_err or last_err} | бесплатные резервы: {_err(fe)}"
@@ -1605,7 +1765,7 @@ async def _call_gemini_raw(
         if OPENAI_API_KEY:
             try:
                 log.info("Falling back to OpenAI model %s", OPENAI_MODEL)
-                return await _call_openai_fallback(system_prompt, parts, temp=temp)
+                return await _call_openai_fallback(system_prompt, parts, temp=temp, max_tokens=max_tokens)
             except Exception as oe:
                 log.error("OpenAI fallback failed: %s", _err(oe))
                 last_err = f"{last_err} | OpenAI резерв: {_err(oe)}"
@@ -1812,7 +1972,8 @@ def _local_food_fallback(text: str) -> list[dict]:
 async def ask_ai(text: str, image: str, label_mode: bool = False):
     prepared_img = split_image(image) if image else None
     img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
-    norm_q = re.sub(r"\s+", " ", (text or "").strip().lower())
+    norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
+    norm_q = re.sub(r"\s+", " ", norm_q).strip()
     cache_key = f"food:{int(label_mode)}:{img_hash}:{norm_q}"
     cached = _cache_get(cache_key)
     if cached is not None:
@@ -1835,6 +1996,8 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
             "type": "OBJECT",
             "required": ["items"],
             "properties": {
+                "confidence": {"type": "NUMBER"},
+                "needs_clarification": {"type": "BOOLEAN"},
                 "items": {
                     "type": "ARRAY",
                     "items": {
@@ -1854,7 +2017,9 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
         }
         try:
             sys_prompt = PROMPT_FOOD_LABEL if label_mode else PROMPT_FOOD
-            raw = await _call_gemini_raw(sys_prompt, parts, schema, temp=0.2)
+            raw = await _call_gemini_raw(
+                sys_prompt, parts, schema, temp=0.2, max_tokens=(350 if label_mode else 500)
+            )
         except HTTPException:
             local_items = _local_food_fallback(text) if not prepared_img else []
             if local_items:
@@ -1875,6 +2040,11 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
                     norm_i = _normalize_ai_item(raw_i, fallback_name=fallback_n)
                     if norm_i:
                         parsed.append(norm_i)
+            confidence = max(0.0, min(1.0, _num_from_val(obj.get("confidence"), 0.5)))
+            needs_clarification = bool(obj.get("needs_clarification", confidence < 0.65))
+            for parsed_item in parsed:
+                parsed_item["_confidence"] = confidence
+                parsed_item["_needs_clarification"] = needs_clarification
             if not parsed and not prepared_img:
                 parsed = _local_food_fallback(text)
             _cache_set(cache_key, parsed)
@@ -1950,7 +2120,9 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
             f"Пожелания: {clean_prefs or 'простые доступные продукты'}. "
             f"meal: breakfast|lunch|dinner|snack."
         )
-        raw = await _call_gemini_raw(PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.35)
+        raw = await _call_gemini_raw(
+            PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.35, max_tokens=900
+        )
         try:
             data = _extract_json_obj(raw)
             meals = []
@@ -1962,14 +2134,57 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                 for it in (ml.get("items") or [])[:6]:
                     if isinstance(it, dict):
                         try:
-                            valid_items.append(Item(**it).model_dump())
+                            normalized_item = _normalize_ai_item(it)
+                            if normalized_item:
+                                valid_items.append(normalized_item)
                         except Exception:
                             continue
                 if valid_items:
                     meals.append({"meal": m_key, "title": str(ml.get("title") or m_key)[:60], "items": valid_items})
             if not meals:
                 raise ValueError("No valid meals generated")
-            res = {"meals": meals, "tip": str(data.get("tip") or "")[:240]}
+
+            # Independently audit the model's claimed daily totals. Keep the menu
+            # available, but make material deviations visible in server logs.
+            totals = {key: 0.0 for key in ("kcal", "p", "f", "c")}
+            for meal in meals:
+                for item in meal["items"]:
+                    for key in totals:
+                        totals[key] += float(item.get(key) or 0)
+            auto_adjusted = False
+            if norm_rem["kcal"] > 0 and totals["kcal"] > 0:
+                kcal_delta = abs(totals["kcal"] - float(norm_rem["kcal"])) / float(norm_rem["kcal"])
+                if kcal_delta > 0.10:
+                    factor = max(0.85, min(1.15, float(norm_rem["kcal"]) / totals["kcal"]))
+                    for meal in meals:
+                        for item_idx, item in enumerate(meal["items"]):
+                            new_grams = max(1.0, min(5000.0, float(item["grams"]) * factor))
+                            meal["items"][item_idx] = scale_item_by_grams(item, new_grams)
+                    auto_adjusted = True
+                    totals = {key: 0.0 for key in ("kcal", "p", "f", "c")}
+                    for meal in meals:
+                        for item in meal["items"]:
+                            for key in totals:
+                                totals[key] += float(item.get(key) or 0)
+            deviations = {
+                key: round((totals[key] - float(norm_rem[key])) / max(float(norm_rem[key]), 1.0) * 100, 1)
+                for key in totals
+            }
+            if any(abs(value) > 20 for value in deviations.values()):
+                log.warning(
+                    "Meal plan differs from target; target=%s actual=%s deviation_pct=%s",
+                    norm_rem, {k: round(v, 1) for k, v in totals.items()}, deviations,
+                )
+            needs_review = any(abs(value) > 20 for value in deviations.values())
+            res = {
+                "meals": meals,
+                "tip": str(data.get("tip") or "")[:240],
+                "totals": {k: round(v, 1) for k, v in totals.items()},
+                "target": norm_rem,
+                "deviation_pct": deviations,
+                "needs_review": needs_review,
+                "auto_adjusted": auto_adjusted,
+            }
             _cache_set(cache_key, res)
             return res
         except Exception as e:
@@ -1979,6 +2194,65 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
 
     res = await _run_singleflight(cache_key, _compute)
     return json.loads(json.dumps(res))
+
+
+async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key: str):
+    num_schema = {"type": "NUMBER"}
+    item_schema = {"type": "OBJECT", "required": ["name", "grams", "kcal", "p", "f", "c"], "properties": {
+        "name": {"type": "STRING"}, "grams": num_schema, "kcal": num_schema,
+        "p": num_schema, "f": num_schema, "c": num_schema,
+    }}
+    meal_schema = {"type": "OBJECT", "required": ["meal", "title", "items"], "properties": {
+        "meal": {"type": "STRING"}, "title": {"type": "STRING"},
+        "items": {"type": "ARRAY", "items": item_schema},
+    }}
+    schema = {"type": "OBJECT", "required": ["days", "tip"], "properties": {
+        "days": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["day", "meals"], "properties": {
+            "day": {"type": "STRING"}, "meals": {"type": "ARRAY", "items": meal_schema},
+        }}}, "tip": {"type": "STRING"},
+    }}
+    prompt = (
+        "Составь компактное меню на 7 дней. Каждый день: завтрак, обед, ужин; 1–2 продукта в блюде. "
+        "Не повторяй одно и то же блюдо чаще двух раз. Граммовки реалистичные. КБЖУ каждого продукта укажи для его граммовки. "
+        "Не добавляй объяснений в JSON. Целевой дневной ориентир: "
+        f"{targets['kcal']} ккал, белки {targets['p']} г, жиры {targets['f']} г, углеводы {targets['c']} г. "
+        f"Предпочтения: {prefs or 'простые доступные продукты'}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
+        "В поле day используй Пн, Вт, Ср, Чт, Пт, Сб, Вс."
+    )
+    raw = await _call_gemini_raw(
+        "Ты составляешь практичный рацион питания. Не выдавай медицинских обещаний. Возвращай только JSON по схеме.",
+        [{"text": prompt}], schema, temp=0.25, timeout_sec=65.0, max_tokens=1500,
+    )
+    data = _extract_json_obj(raw)
+    days = []
+    grocery = {}
+    for day in (data.get("days") or [])[:7]:
+        if not isinstance(day, dict):
+            continue
+        meals = []
+        for meal in (day.get("meals") or [])[:3]:
+            if not isinstance(meal, dict):
+                continue
+            meal_key = meal.get("meal") if meal.get("meal") in ("breakfast", "lunch", "dinner", "snack") else "snack"
+            items = []
+            for raw_item in (meal.get("items") or [])[:4]:
+                item = _normalize_ai_item(raw_item)
+                if not item:
+                    continue
+                items.append(item)
+                grocery[item["name"]] = round(grocery.get(item["name"], 0) + float(item["grams"]), 1)
+            if items:
+                meals.append({"meal": meal_key, "title": str(meal.get("title") or meal_key)[:60], "items": items})
+        if meals:
+            totals = {k: round(sum(float(i.get(k) or 0) for m in meals for i in m["items"]), 1) for k in ("kcal", "p", "f", "c")}
+            deviations = {k: round((totals[k] - float(targets[k])) / max(float(targets[k]), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
+            deviation = deviations["kcal"]
+            days.append({"day": str(day.get("day") or f"День {len(days)+1}")[:12], "meals": meals, "totals": totals, "kcal_deviation_pct": deviation, "deviation_pct": deviations, "needs_review": any(abs(v) > 25 for v in deviations.values())})
+    if len(days) != 7:
+        raise HTTPException(502, "ИИ вернул неполное недельное меню. Попробуйте ещё раз.")
+    result = {"days": days, "grocery": [{"name": k, "grams": v} for k, v in sorted(grocery.items())], "tip": str(data.get("tip") or "")[:240]}
+    _cache_set(cache_key, result)
+    return result
 
 
 async def ask_ai_norms_adjustment(profile_dict: dict, base_norms: dict) -> dict | None:
@@ -2012,7 +2286,9 @@ async def ask_ai_norms_adjustment(profile_dict: dict, base_norms: dict) -> dict 
     )
     try:
         raw = await asyncio.wait_for(
-            _call_gemini_raw(sys_p, [{"text": usr_p}], schema, temp=0.2, timeout_sec=12.0),
+            _call_gemini_raw(
+                sys_p, [{"text": usr_p}], schema, temp=0.2, timeout_sec=12.0, max_tokens=250
+            ),
             timeout=15.0,
         )
         data = _extract_json_obj(raw)
@@ -2033,14 +2309,26 @@ async def ask_ai_norms_adjustment(profile_dict: dict, base_norms: dict) -> dict 
         return None
 
 
+MOSCOW_TZ = ZoneInfo("Europe/Moscow")
+FREE_DAILY_AI_LIMIT = int(os.getenv("FREE_DAILY_AI_LIMIT", os.getenv("FREE_AI_LIMIT", "5")))
+
+
+def _now_moscow() -> datetime:
+    return datetime.now(MOSCOW_TZ)
+
+
+def _today_moscow_str() -> str:
+    return _now_moscow().date().isoformat()
+
+
 def _current_month_str() -> str:
-    return date.today().strftime("%Y-%m")
+    return _now_moscow().strftime("%Y-%m")
 
 
 def ai_status(u):
     now_ts = time.time()
     cur_month = _current_month_str()
-    today_str = date.today().isoformat()
+    today_str = _today_moscow_str()
     pro = (u.get("pro_until") or 0) > now_ts
 
     trial_used = (u.get("trial_used") or 0) if (u.get("trial_month") or "") == cur_month else 0
@@ -2086,9 +2374,9 @@ def ai_status(u):
     }
 
 
-def consume_ai_quota(uid: int) -> tuple[str, str]:
+def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> tuple[str, str]:
     cur_month = _current_month_str()
-    today_str = date.today().isoformat()
+    today_str = _today_moscow_str()
     now_ts = int(time.time())
 
     def _op(conn):
@@ -2117,7 +2405,7 @@ def consume_ai_quota(uid: int) -> tuple[str, str]:
                 )
                 return "pro", cur_month
 
-            if (not is_pro) and t_used < FREE_MONTHLY_LIMIT:
+            if (not is_pro) and t_used < daily_limit:
                 cur.execute(
                     _pg_sql("UPDATE users SET trial_month=?, trial_used=?, ai_day=?, ai_n=? WHERE id=?"),
                     (cur_month, t_used + 1, today_str, a_n + 1, uid),
@@ -2136,10 +2424,14 @@ def consume_ai_quota(uid: int) -> tuple[str, str]:
     return _run_in_conn(_op)
 
 
-def refund_ai_quota(uid: int, source: str, period_month: str):
+def consume_ai_quota(uid: int) -> tuple[str, str]:
+    return consume_free_ai_quota(uid, daily_limit=FREE_MONTHLY_LIMIT)
+
+
+def refund_free_ai_quota(uid: int, source: str, period_month: str):
     if not source:
         return
-    today_str = date.today().isoformat()
+    today_str = _today_moscow_str()
 
     def _op(conn):
         with conn.cursor() as cur:
@@ -2162,6 +2454,10 @@ def refund_ai_quota(uid: int, source: str, period_month: str):
                 )
 
     _run_in_conn(_op)
+
+
+def refund_ai_quota(uid: int, source: str, period_month: str):
+    refund_free_ai_quota(uid, source, period_month)
 
 
 def consume_mealplan_quota(uid: int) -> str:
@@ -2213,6 +2509,30 @@ def refund_mealplan_quota(uid: int, source: str):
 async def transcribe_voice_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
     if not audio_bytes:
         raise RuntimeError("Пустое голосовое сообщение")
+    if len(audio_bytes) > 4_000_000:
+        raise RuntimeError("Голосовое сообщение слишком большое")
+
+    # Try the Relay transcription endpoint first; if the upstream does not support
+    # audio transcription, continue to the already-configured dedicated providers.
+    if AI_RELAY_URL and RELAY_SECRET and (os.getenv("AI_RELAY_TRANSCRIBE_ENABLED", "0").strip().lower() not in ("0", "false", "no", "off")):
+        try:
+            relay_endpoint = _normalize_relay_ask_url(AI_RELAY_URL).rsplit("/", 1)[0] + "/transcribe"
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0)) as client:
+                response = await client.post(
+                    relay_endpoint,
+                    headers={"X-Relay-Secret": RELAY_SECRET},
+                    json={
+                        "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+                        "audio_mime": mime_type or "audio/ogg",
+                        "filename": "voice.ogg",
+                    },
+                )
+                response.raise_for_status()
+                transcript = str((response.json() or {}).get("text") or "").strip()
+                if transcript:
+                    return transcript[:3000]
+        except Exception as relay_error:
+            log.info("Relay transcription unavailable; using configured fallback: %s", _err(relay_error))
 
     for api_key, url, model, label in (
         (GROQ_API_KEY, "https://api.groq.com/openai/v1/audio/transcriptions", "whisper-large-v3-turbo", "Groq"),
@@ -2247,6 +2567,7 @@ async def transcribe_voice_audio(audio_bytes: bytes, mime_type: str = "audio/ogg
             schema,
             temp=0.1,
             timeout_sec=25.0,
+            max_tokens=350,
         )
         tr = (_extract_json_obj(raw).get("transcript") or "").strip()
         if tr:
@@ -2266,7 +2587,7 @@ def _prune_pending_chat_food(now_ts: float | None = None):
             _pending_chat_food.pop(k, None)
 
 
-DB_CLEANUP_INTERVAL_SEC = int(os.getenv("DB_CLEANUP_INTERVAL_SEC", "21600"))
+DB_CLEANUP_INTERVAL_SEC = int(os.getenv("DB_CLEANUP_INTERVAL_SEC", "43200"))
 PENDING_FOOD_TTL_SEC = int(os.getenv("PENDING_FOOD_TTL_SEC", "1800"))
 BOT_LOGS_RETENTION_DAYS = int(os.getenv("BOT_LOGS_RETENTION_DAYS", "30"))
 SUPPORT_CLOSED_RETENTION_DAYS = int(os.getenv("SUPPORT_CLOSED_RETENTION_DAYS", "90"))
@@ -2323,6 +2644,10 @@ async def cleanup_stale_db_records() -> dict:
             "DELETE FROM payments WHERE status IN ('pending', 'canceled') AND ts < ?",
             (now_ts - PENDING_PAYMENTS_RETENTION_DAYS * 86400,),
         ),
+        "ai_usage": await arun_rc(
+            "DELETE FROM ai_usage WHERE ts < ?",
+            (now_ts - 90 * 86400,),
+        ),
     }
     return stats
 
@@ -2344,17 +2669,6 @@ def _guess_meal_by_hour(hour: int) -> str:
     if 16 <= hour < 22:
         return "dinner"
     return "snack"
-
-
-def _yookassa_configured() -> bool:
-    return bool(
-        YOOKASSA_SHOP_ID
-        and YOOKASSA_SECRET_KEY
-        and "REPLACE_WITH_" not in YOOKASSA_SHOP_ID
-        and "REPLACE_WITH_" not in YOOKASSA_SECRET_KEY
-        and YOOKASSA_SHOP_ID != "YOUR_SHOP_ID"
-        and YOOKASSA_SECRET_KEY != "YOUR_SECRET_KEY"
-    )
 
 
 def _find_user_by_target(target: str) -> dict | None:
@@ -2436,7 +2750,9 @@ def parse_payload(payload):
 def credit_payment(
     uid, item_id, charge_id, stars=0, amount_rub=0.0, provider="stars", status="succeeded", metadata=None
 ) -> bool:
-    if item_id not in CATALOG:
+    if item_id not in CATALOG or not isinstance(charge_id, str) or not charge_id.strip() or len(charge_id) > 128:
+        return False
+    if int(uid or 0) <= 0:
         return False
     it = CATALOG[item_id]
     meta_str = json.dumps(metadata or {}, ensure_ascii=False)
@@ -2453,6 +2769,9 @@ def credit_payment(
             )
             if cur.rowcount == 0:
                 return False
+            cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
+            if cur.fetchone() is None:
+                raise RuntimeError(f"payment user {uid} does not exist; rolling back payment record")
             if it["kind"] == "pack":
                 cur.execute(
                     _pg_sql("UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+? WHERE id=?"),
@@ -2479,6 +2798,60 @@ def credit_payment(
         global _admin_stats_cache
         _admin_stats_cache = None
         db_log("INFO", "payment_credited", f"{item_id} via {provider} ({stars}⭐ / {amount_rub}₽)", uid=uid)
+    return ok
+
+
+def finalize_star_refund(charge_id: str) -> bool:
+    """Atomically reverse the still-available entitlement after Telegram confirms a Stars refund."""
+    now_ts = int(time.time())
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql("SELECT uid,item_id,provider,status FROM payments WHERE charge_id=? FOR UPDATE"),
+                (charge_id,),
+            )
+            payment = cur.fetchone()
+            if not payment:
+                return False
+            if payment["status"] == "refunded":
+                return True
+            if payment["provider"] != "stars" or payment["status"] != "succeeded":
+                return False
+            uid = int(payment["uid"])
+            item_id = payment["item_id"]
+            item = CATALOG.get(item_id)
+            if not item:
+                return False
+            cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
+            if cur.fetchone() is None:
+                raise RuntimeError(f"refund user {uid} does not exist")
+            if item["kind"] == "pack":
+                cur.execute(
+                    _pg_sql("UPDATE users SET extra_ai_credits=GREATEST(0,COALESCE(extra_ai_credits,0)-?) WHERE id=?"),
+                    (int(item["credits"]), uid),
+                )
+            elif item["kind"] == "mealplan":
+                cur.execute(
+                    _pg_sql("UPDATE users SET mealplan_credits=GREATEST(0,COALESCE(mealplan_credits,0)-?) WHERE id=?"),
+                    (int(item["credits"]), uid),
+                )
+            else:
+                cur.execute(
+                    _pg_sql("UPDATE users SET pro_until=GREATEST(0,COALESCE(pro_until,0)-?), pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?"),
+                    (int(item["days"]) * 86400, uid),
+                )
+            cur.execute(
+                _pg_sql("UPDATE payments SET status='refunded', refunded_at=? WHERE charge_id=? AND status='succeeded'"),
+                (now_ts, charge_id),
+            )
+            return cur.rowcount == 1
+
+    ok = bool(_run_in_conn(_op))
+    if ok:
+        global _admin_stats_cache
+        _admin_stats_cache = None
+        db_log("INFO", "payment_refunded", f"Telegram Stars refund {charge_id}")
     return ok
 
 
@@ -2533,7 +2906,7 @@ async def on_start(m: Message):
     is_sub = await _check_user_in_channel(m.from_user.id)
     if is_sub:
         await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (m.from_user.id,))
-    bonus_txt = "\n🎁 По приглашению друга тебе уже начислено +5 бонусных ИИ-запросов!" if ref_id else ""
+    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if ref_id else ""
     chan_line = "" if is_sub else f'\n📢 Новости и обновления (по желанию): <a href="{CHANNEL_URL}">{CHANNEL_HANDLE}</a>'
     await m.answer(
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
@@ -2606,12 +2979,14 @@ async def _notify_payment_admins_and_user(
         price_str = f"{int(round(amount_rub))} ₽"
     elif stars > 0:
         price_str = f"{stars} ⭐"
+    elif provider == "manual":
+        price_str = "ручная корректировка"
     else:
-        price_str = "0 ₽"
+        price_str = "не указана"
 
     if ADMIN_IDS:
         admin_text = (
-            f"💳 <b>Новая оплата!</b>\n"
+            f"🧾 <b>{'Операция корректировки' if provider == 'manual' else 'Новая оплата'}</b>\n"
             f"👤 Покупатель: {uname} (ID <code>{uid}</code>)\n"
             f"🛍 Куплено: <b>{html.escape(it['title'])}</b>\n"
             f"💰 Сумма: <b>{price_str}</b> ({html.escape(provider)})"
@@ -2623,13 +2998,14 @@ async def _notify_payment_admins_and_user(
                 log.warning("Failed to notify admin %s about payment: %s", aid, _err(e))
 
     if notify_user:
+        prefix = "Доступ вручную скорректирован администратором." if provider == "manual" else f"Оплата ({price_str}) прошла!"
         if it["kind"] == "pack":
-            u_msg = f"✅ Оплата ({price_str}) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). Баланс: {u['extra_ai_credits']}."
+            u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). Баланс: {u['extra_ai_credits']}."
         elif it["kind"] == "mealplan":
-            u_msg = f"✅ Оплата ({price_str}) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Откройте вкладку «Рацион» в приложении."
+            u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b>. Откройте вкладку «Рацион» в приложении."
         else:
             dt_str = datetime.fromtimestamp(int(u.get("pro_until") or 0), tz=timezone.utc).strftime("%d.%m.%Y")
-            u_msg = f"👑 Оплата ({price_str}) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Подписка активна до {dt_str}."
+            u_msg = f"👑 {prefix} Услуга: <b>{html.escape(it['title'])}</b>. Подписка активна до {dt_str}."
         try:
             await bot.send_message(uid, u_msg, parse_mode="HTML")
         except Exception as e:
@@ -2641,12 +3017,41 @@ async def on_paid(m: Message):
     sp = m.successful_payment
     uid, item = parse_payload(sp.invoice_payload)
     expected_stars = CATALOG[item]["price_stars"] if item else None
-    if not item or uid != m.from_user.id or sp.currency != "XTR" or sp.total_amount != expected_stars:
+    if (not item or uid != m.from_user.id or sp.currency != "XTR" or sp.total_amount != expected_stars
+            or not sp.telegram_payment_charge_id):
         log.error("bad successful_payment: payload=%s currency=%s amount=%s", sp.invoice_payload, sp.currency, sp.total_amount)
         await adb_log("ERROR", "bad_stars_payment", f"payload={sp.invoice_payload}", m.from_user.id)
         return
-    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
-    if not await asyncio.to_thread(credit_payment, uid, item, sp.telegram_payment_charge_id, sp.total_amount, 0.0, "stars"):
+    # The user row is created when the invoice is issued. Avoid an extra DB read before
+    # the retrying atomic credit transaction so transient Neon failures can be retried.
+    credited = False
+    last_credit_error = None
+    for attempt in range(3):
+        try:
+            credited = await asyncio.to_thread(
+                credit_payment, uid, item, sp.telegram_payment_charge_id, sp.total_amount, 0.0, "stars"
+            )
+            last_credit_error = None
+            break
+        except Exception as e:
+            last_credit_error = e
+            log.exception("Stars payment credit attempt %s/3 failed for %s", attempt + 1, sp.telegram_payment_charge_id)
+            if attempt < 2:
+                await asyncio.sleep(0.6 * (attempt + 1))
+    if not credited:
+        # A duplicate Telegram update is already delivered; never credit it twice.
+        try:
+            existing = await arun("SELECT status FROM payments WHERE charge_id=? LIMIT 1", (sp.telegram_payment_charge_id,))
+        except Exception as e:
+            existing = []
+            last_credit_error = last_credit_error or e
+        if existing and existing[0].get("status") in ("succeeded", "refunded"):
+            return
+        await adb_log("ERROR", "stars_credit_pending", f"{sp.telegram_payment_charge_id}: {_err(last_credit_error) if last_credit_error else 'credit returned false'}", uid)
+        try:
+            await m.answer("⭐ Платёж получен Telegram, но баланс пока не обновился. Мы уже получили уведомление и проверим зачисление. Не оплачивайте повторно; если баланс не обновится, напишите в поддержку.")
+        except Exception:
+            pass
         return
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
@@ -2850,10 +3255,14 @@ async def on_photo_msg(m: Message):
         await m.answer("⚠️ Не удалось скачать фото. Попробуйте отправить его ещё раз.")
         return
     img_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
-    if not img_bytes or len(img_bytes) > MAX_IMAGE_BYTES:
-        await m.answer("⚠️ Фото слишком большое или повреждено (максимум 3 МБ).")
+    if not img_bytes:
+        await m.answer("⚠️ Фото повреждено или пустое.")
         return
-    b64_url = "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode()
+    b64_str, mime_str = await asyncio.to_thread(compress_food_image_bytes, img_bytes)
+    if len(base64.b64decode(b64_str)) > MAX_IMAGE_BYTES:
+        await m.answer("⚠️ Фото слишком большое после сжатия (максимум 3 МБ).")
+        return
+    b64_url = f"data:{mime_str};base64,{b64_str}"
     await _handle_chat_food_query(m, text_query=(m.caption or "").strip(), image_data_url=b64_url)
 
 
@@ -2887,7 +3296,7 @@ async def _run_periodic_backup(now_s: int):
         b_users = await arun("SELECT COUNT(*) AS c FROM users")
         b_pays = await arun(
             "SELECT COUNT(*) AS c, COALESCE(SUM(amount_rub),0) AS rub, COALESCE(SUM(stars),0) AS stars "
-            "FROM payments WHERE status='succeeded'"
+            "FROM payments WHERE status='succeeded' AND provider <> 'manual'"
         )
         snap = {
             "ts": now_s,
@@ -3039,7 +3448,9 @@ async def reminder_loop():
             users = await arun(
                 "SELECT id, name, kcal, pro_until, pro_exp_warn_3d, pro_exp_warn_0d, "
                 "last_weekly_digest, last_nudge_ts, last_seen, created_at, "
-                "remind_hour, remind_on, last_reminded, tz_offset FROM users"
+                "remind_hour, remind_on, last_reminded, tz_offset "
+                "FROM users WHERE kcal IS NOT NULL OR pro_until > ?",
+                (now_s,),
             )
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text="🥗 Открыть дневник", web_app=WebAppInfo(url=BASE_URL))]]
@@ -3120,7 +3531,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     if -720 <= tz <= 840 and u.get("tz_offset") != tz:
         await arun("UPDATE users SET tz_offset=? WHERE id=?", (tz, u["id"]))
     if CHANNEL_ID and not int(u.get("channel_subscribed") or 0):
-        if await _check_user_in_channel(int(u["id"])):
+        if await _check_user_in_channel_cached(int(u["id"])):
             await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (u["id"],))
             u["channel_subscribed"] = 1
     day = norm_day(day)
@@ -3196,12 +3607,24 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
         "ref_link": ref_link,
         "ref_count": u.get("ref_count") or 0,
         "catalog": CATALOG_LIST,
-        "yookassa_configured": _yookassa_configured(),
         "support": {"handle": SUPPORT_HANDLE, "url": SUPPORT_URL},
         "channel": {"handle": CHANNEL_HANDLE, "url": CHANNEL_URL},
         "channel_subscribed": bool(u.get("channel_subscribed")),
         "channel_prompt_shown": bool(u.get("channel_prompt_shown")),
     }
+
+
+class ReminderSettingsReq(BaseModel):
+    enabled: bool = True
+    hour: int = Field(20, ge=8, le=23)
+
+
+@app.post("/api/reminders/settings")
+async def update_reminder_settings(r: ReminderSettingsReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    await arun("UPDATE users SET remind_on=?, remind_hour=? WHERE id=?", (1 if r.enabled else 0, r.hour, tu["id"]))
+    await adb_log("INFO", "reminder_settings", f"enabled={int(r.enabled)} hour={r.hour}", tu["id"])
+    return {"ok": True, "enabled": r.enabled, "hour": r.hour}
 
 
 class SupportRequestCreate(BaseModel):
@@ -3246,6 +3669,60 @@ async def create_support_request(r: SupportRequestCreate, init_data: str = "", x
         except Exception:
             pass
     return {"ok": True}
+
+
+@app.get("/api/barcode/{code}")
+async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not check_flood(tu["id"], "barcode"):
+        raise HTTPException(429, "Слишком частые проверки штрихкода. Подождите немного.")
+    code = re.sub(r"\D", "", code or "")
+    if not (8 <= len(code) <= 14):
+        raise HTTPException(400, "Введите корректный штрихкод (8–14 цифр)")
+    cache_key = f"barcode:{code}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return json.loads(json.dumps(cached))
+    url = f"https://world.openfoodfacts.org/api/v2/product/{code}.json"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0), headers={"User-Agent": "SnapEat/1.0 (nutrition diary)"}) as client:
+            response = await client.get(url, params={"fields": "product_name,brands,quantity,nutriments,nutrition_data_per"})
+            response.raise_for_status()
+            payload = response.json()
+    except Exception as exc:
+        log.info("Barcode lookup unavailable: %s", _err(exc))
+        raise HTTPException(503, "База штрихкодов временно недоступна. Попробуйте позже или внесите продукт вручную.")
+    product = payload.get("product") or {}
+    nutr = product.get("nutriments") or {}
+    name = str(product.get("product_name") or "").strip()
+    if payload.get("status") != 1 or not name:
+        raise HTTPException(404, "Продукт не найден в базе. Можно добавить его вручную или сфотографировать этикетку.")
+    def nutrient(*keys):
+        for key in keys:
+            val = nutr.get(key)
+            try:
+                if val is not None and float(val) >= 0:
+                    return float(val)
+            except (TypeError, ValueError):
+                continue
+        return 0.0
+    kcal = nutrient("energy-kcal_100g", "energy-kcal_value")
+    if not kcal:
+        kj = nutrient("energy_100g", "energy_value")
+        kcal = kj / 4.184 if kj else 0.0
+    item = _normalize_ai_item({
+        "name": name[:100], "grams": 100, "kcal": kcal,
+        "p": nutrient("proteins_100g"), "f": nutrient("fat_100g"),
+        "c": nutrient("carbohydrates_100g"),
+    })
+    if not item or (not item["kcal"] and not any(item[k] for k in ("p", "f", "c"))):
+        raise HTTPException(422, "В базе нет данных о пищевой ценности этого продукта")
+    item["brand"] = str(product.get("brands") or "")[:100]
+    item["quantity"] = str(product.get("quantity") or "")[:80]
+    item["source"] = "Open Food Facts"
+    result = {"item": item, "source": "Open Food Facts", "warning": "Значения взяты из открытой базы и могут быть неполными. Сверьте с упаковкой."}
+    _cache_set(cache_key, result)
+    return result
 
 
 @app.get("/api/suggest")
@@ -3575,17 +4052,18 @@ class MealPlanReq(BaseModel):
 @app.post("/api/ai/mealplan")
 async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
+    if not check_flood(tu["id"], "mealplan"):
+        raise HTTPException(429, "Слишком частые запросы меню. Подождите немного.")
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     if u["kcal"] is None:
         raise HTTPException(400, "Сначала заполните профиль и расчёт КБЖУ")
 
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
     if not mp_source:
-        mp_rub = CATALOG["mealplan_1"]["price_rub"]
         mp_stars = CATALOG["mealplan_1"]["price_stars"]
         raise HTTPException(
             402,
-            f"Бесплатный рацион уже использован. Дальше генерация доступна в PRO или по разовому билету ({mp_rub} ₽ / {mp_stars} ⭐).",
+            f"Бесплатный рацион уже использован. Дальше генерация доступна в PRO или по разовому билету ({mp_stars} ⭐).",
         )
 
     _, tot = await asyncio.to_thread(day_totals, u["id"], norm_day(r.day))
@@ -3609,6 +4087,39 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
         raise
     updated_u = await asyncio.to_thread(get_user, u["id"])
     return {**plan_data, "plan_source": mp_source, "ai": ai_status(updated_u)}
+
+
+class WeeklyMealPlanReq(BaseModel):
+    prefs: str = Field("", max_length=300)
+
+
+@app.post("/api/ai/weekly-plan")
+async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not check_flood(tu["id"], "mealplan"):
+        raise HTTPException(429, "Слишком частые запросы меню. Подождите немного.")
+    u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if u.get("kcal") is None:
+        raise HTTPException(400, "Сначала заполните профиль и расчёт КБЖУ")
+    clean_prefs = re.sub(r"\s+", " ", r.prefs.strip())[:300]
+    targets = {k: int(u.get(k) or 0) for k in ("kcal", "p", "f", "c")}
+    cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower()}, sort_keys=True).encode()).hexdigest()[:24]
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return json.loads(json.dumps(cached))
+    mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
+    if not mp_source:
+        raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
+    try:
+        result = await ask_ai_weekly_plan(targets, clean_prefs, {
+            "goal": u.get("goal"), "food_pref": u.get("food_pref"),
+            "workouts_per_week": u.get("workouts_per_week"),
+        }, cache_key)
+        result["plan_source"] = mp_source
+        return result
+    except BaseException:
+        await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+        raise
 
 
 class ComboCreateReq(BaseModel):
@@ -3717,187 +4228,6 @@ async def create_invoice(r: InvoiceReq, init_data: str = "", x_init_data: str = 
     return {"invoice_url": link, "item_id": r.item_id, "stars": stars_amount}
 
 
-class YooKassaCreateReq(BaseModel):
-    item_id: TariffId
-    payment_method: Literal["bank_card", "sbp"] = "bank_card"
-    customer_email: str = Field("", max_length=120)
-
-
-def _build_yookassa_receipt(it: dict, rub_amount: float, customer_email: str = "") -> dict:
-    clean_email = (customer_email or "").strip()
-    if not clean_email or "@" not in clean_email or "." not in clean_email:
-        clean_email = YOOKASSA_RECEIPT_EMAIL
-    return {
-        "customer": {"email": clean_email},
-        "items": [
-            {
-                "description": str(it["title"])[:128],
-                "quantity": "1.00",
-                "amount": {"value": f"{rub_amount:.2f}", "currency": "RUB"},
-                "vat_code": YOOKASSA_VAT_CODE,
-                "payment_mode": "full_payment",
-                "payment_subject": "service",
-            }
-        ],
-    }
-
-
-@app.post("/api/billing/yookassa/create")
-async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_init_data: str = Header(default="")):
-    tu = auth(x_init_data or init_data)
-    await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
-    if not _yookassa_configured():
-        raise HTTPException(
-            503,
-            f"Оплата через ЮKassa скоро подключится после активации ключей. Пока можно оплатить звёздами или написать {SUPPORT_HANDLE}.",
-        )
-    it = CATALOG[r.item_id]
-    rub_amount = float(it["price_rub"])
-    body = {
-        "amount": {"value": f"{rub_amount:.2f}", "currency": "RUB"},
-        "capture": True,
-        "confirmation": {"type": "redirect", "return_url": YOOKASSA_RETURN_URL},
-        "payment_method_data": {"type": r.payment_method},
-        "receipt": _build_yookassa_receipt(it, rub_amount, r.customer_email),
-        "description": f"SnapEat: {it['title']} ({int(rub_amount)} ₽)",
-        "metadata": {"user_id": str(tu["id"]), "item_id": r.item_id, "payment_method": r.payment_method},
-    }
-    try:
-        async with httpx.AsyncClient(timeout=20) as cl:
-            resp = await cl.post(
-                f"{YOOKASSA_API_BASE}/payments",
-                json=body,
-                auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
-                headers={"Idempotence-Key": str(uuid.uuid4())},
-            )
-    except Exception as e:
-        log.error("YooKassa create payment network error: %s", _err(e))
-        await adb_log("ERROR", "yookassa_create_net_err", _err(e), tu["id"])
-        raise HTTPException(502, "Не удалось связаться с ЮKassa. Попробуйте позже.")
-
-    if resp.status_code not in (200, 201):
-        log.error("YooKassa create payment HTTP %s: %s", resp.status_code, _err(resp.text[:300]))
-        await adb_log("ERROR", "yookassa_create_http_err", f"{resp.status_code}: {resp.text[:160]}", tu["id"])
-        raise HTTPException(502, "ЮKassa отклонила создание платежа. Попробуйте ещё раз.")
-
-    data = resp.json()
-    payment_id = data.get("id")
-    confirmation_url = (data.get("confirmation") or {}).get("confirmation_url")
-    if not payment_id or not confirmation_url:
-        raise HTTPException(502, "ЮKassa не вернула ссылку подтверждения оплаты")
-
-    return {
-        "payment_id": payment_id,
-        "status": data.get("status") or "pending",
-        "confirmation_url": confirmation_url,
-        "item_id": r.item_id,
-        "amount_rub": rub_amount,
-        "payment_method": r.payment_method,
-    }
-
-
-@app.get("/api/billing/yookassa/status/{payment_id}")
-async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_init_data: str = Header(default="")):
-    tu = auth(x_init_data or init_data)
-    clean_id = (payment_id or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", clean_id):
-        raise HTTPException(400, "Некорректный ID платежа")
-    if not _yookassa_configured():
-        raise HTTPException(503, "ЮKassa не настроена")
-    try:
-        async with httpx.AsyncClient(timeout=20) as cl:
-            resp = await cl.get(
-                f"{YOOKASSA_API_BASE}/payments/{clean_id}",
-                auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
-            )
-    except Exception as e:
-        raise HTTPException(502, f"Ошибка проверки платежа: {_err(e)}")
-    if resp.status_code != 200:
-        raise HTTPException(502, "Не удалось получить статус платежа в ЮKassa")
-    verified = resp.json()
-    meta = verified.get("metadata") or {}
-    if str(meta.get("user_id") or "") != str(tu["id"]):
-        raise HTTPException(403, "Платёж принадлежит другому пользователю")
-    status = verified.get("status") or "pending"
-    credited = False
-    item_id = meta.get("item_id")
-    if status == "succeeded" and verified.get("paid") is not False and item_id in CATALOG:
-        amt_val = float(((verified.get("amount") or {}).get("value")) or CATALOG[item_id]["price_rub"])
-        credited = await asyncio.to_thread(
-            credit_payment, int(tu["id"]), item_id, f"yk:{clean_id}", 0, amt_val, "yookassa", "succeeded", meta
-        )
-        if credited:
-            await _notify_payment_admins_and_user(int(tu["id"]), item_id, "ЮKassa", stars=0, amount_rub=amt_val, notify_user=True)
-    return {"payment_id": clean_id, "status": status, "credited": credited}
-
-
-@app.post("/api/billing/yookassa/webhook")
-async def yookassa_webhook(req: Request):
-    try:
-        event = await req.json()
-    except Exception:
-        raise HTTPException(400, "Некорректный JSON вебхука")
-
-    event_type = event.get("event")
-    obj = event.get("object") or {}
-    payment_id = obj.get("id")
-    if not isinstance(payment_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", payment_id.strip()):
-        return {"ok": True, "ignored": True}
-    payment_id = payment_id.strip()
-
-    if event_type != "payment.succeeded":
-        return {"ok": True, "event": event_type}
-
-    if not _yookassa_configured():
-        log.warning("YooKassa webhook received while credentials are not configured")
-        raise HTTPException(503, "ЮKassa credentials not configured")
-
-    try:
-        async with httpx.AsyncClient(timeout=20) as cl:
-            verify_resp = await cl.get(
-                f"{YOOKASSA_API_BASE}/payments/{payment_id}",
-                auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
-            )
-    except Exception as e:
-        log.error("YooKassa verify payment error (%s): %s", payment_id, _err(e))
-        await adb_log("ERROR", "yookassa_verify_err", f"{payment_id}: {_err(e)}")
-        raise HTTPException(502, "Failed to verify payment")
-
-    if verify_resp.status_code != 200:
-        log.warning("YooKassa verify payment %s returned %s", payment_id, verify_resp.status_code)
-        raise HTTPException(502, "Payment verification failed")
-
-    verified = verify_resp.json()
-    if verified.get("status") != "succeeded" or verified.get("paid") is False:
-        return {"ok": True, "status": verified.get("status")}
-
-    meta = verified.get("metadata") or {}
-    item_id = meta.get("item_id")
-    try:
-        uid = int(meta.get("user_id"))
-    except Exception:
-        log.warning("YooKassa payment %s missing valid user_id metadata", payment_id)
-        return {"ok": True, "warning": "missing user_id"}
-
-    if item_id not in CATALOG:
-        log.warning("YooKassa payment %s has unknown item_id %s", payment_id, item_id)
-        return {"ok": True, "warning": "unknown item_id"}
-
-    try:
-        amt_val = float(((verified.get("amount") or {}).get("value")) or CATALOG[item_id]["price_rub"])
-    except Exception:
-        amt_val = float(CATALOG[item_id]["price_rub"])
-
-    await asyncio.to_thread(get_user, uid)
-    credited = await asyncio.to_thread(
-        credit_payment, uid, item_id, f"yk:{payment_id}", 0, amt_val, "yookassa", "succeeded", meta
-    )
-    if credited:
-        await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", stars=0, amount_rub=amt_val, notify_user=True)
-
-    return {"ok": True, "credited": credited, "payment_id": payment_id}
-
-
 @app.get("/api/admin/stats")
 async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = Header(default="")):
     require_admin(x_init_data or init_data)
@@ -3946,7 +4276,7 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
             "COALESCE(SUM(stars), 0) AS total_stars, "
             "COALESCE(SUM(amount_rub) FILTER (WHERE ts >= ?), 0) AS rub_30d, "
             "COALESCE(SUM(stars) FILTER (WHERE ts >= ?), 0) AS stars_30d "
-            "FROM payments WHERE status='succeeded'",
+            "FROM payments WHERE status='succeeded' AND provider <> 'manual'",
             (now_ts - 30 * 86400, now_ts - 30 * 86400),
         )
     )[0]
@@ -3965,7 +4295,7 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
     pay_rows = await arun(
         "SELECT TO_CHAR(TO_TIMESTAMP(ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, "
         "COUNT(*) AS cnt, COALESCE(SUM(amount_rub), 0) AS rub, COALESCE(SUM(stars), 0) AS stars "
-        "FROM payments WHERE status='succeeded' AND ts >= ? GROUP BY d ORDER BY d",
+        "FROM payments WHERE status='succeeded' AND provider <> 'manual' AND ts >= ? GROUP BY d ORDER BY d",
         (start_7d,),
     )
     by_day = {r["d"]: r for r in pay_rows}
@@ -3991,12 +4321,56 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
         "total_logs": int(log_agg["total_logs"] or 0),
         "errors_24h": int(log_agg["errors_24h"] or 0),
         "log_retention_days": LOG_RETENTION_DAYS,
-        "entries_24h": int((await arun("SELECT COUNT(*) AS c FROM entries WHERE ts >= ?", ((now_ts - 86400) * 1000,)))[0]["c"] or 0),
-        "avg_entry_kcal": float((await arun("SELECT COALESCE(AVG(kcal), 0) AS a FROM entries WHERE ts >= ?", ((now_ts - 86400) * 1000,)))[0]["a"] or 0),
+        **(lambda e24: {
+            "entries_24h": int(e24["c"] or 0),
+            "avg_entry_kcal": float(e24["a"] or 0),
+        })((await arun("SELECT COUNT(*) AS c, COALESCE(AVG(kcal), 0) AS a FROM entries WHERE ts >= ?", ((now_ts - 86400) * 1000,)))[0]),
         "daily_chart": daily_chart,
     }
     _admin_stats_cache = (now_ts, res)
     return res
+
+
+@app.get("/api/admin/ai-usage")
+async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    global _ai_usage_admin_cache
+    now = int(time.time())
+    if _ai_usage_admin_cache and now - _ai_usage_admin_cache[0] < 30:
+        return _ai_usage_admin_cache[1]
+    rows = await arun(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
+        "COALESCE(SUM(completion_tokens),0) AS completion_tokens, COALESCE(SUM(total_tokens),0) AS total_tokens, "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors "
+        "FROM ai_usage WHERE ts>=?", (now - 30 * 86400,)
+    )
+    today = await arun(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens "
+        "FROM ai_usage WHERE ts>=?", (now - (now % 86400),)
+    )
+    by_task = await arun(
+        "SELECT task, provider, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
+        (now - 30 * 86400,)
+    )
+    with _ai_cache_lock:
+        cache_stats = dict(_ai_cache_counters)
+    result = {
+        "cache_hits_since_restart": int(cache_stats["hits"]),
+        "cache_misses_since_restart": int(cache_stats["misses"]),
+        "period_days": 30,
+        "calls_30d": int(rows[0]["calls"] or 0),
+        "prompt_tokens_30d": int(rows[0]["prompt_tokens"] or 0),
+        "completion_tokens_30d": int(rows[0]["completion_tokens"] or 0),
+        "total_tokens_30d": int(rows[0]["total_tokens"] or 0),
+        "avg_ms_30d": round(float(rows[0]["avg_ms"] or 0)),
+        "errors_30d": int(rows[0]["errors"] or 0),
+        "calls_today": int(today[0]["calls"] or 0),
+        "tokens_today": int(today[0]["tokens"] or 0),
+        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0))} for x in by_task],
+    }
+    _ai_usage_admin_cache = (now, result)
+    return result
 
 
 @app.get("/api/admin/users")
@@ -4241,7 +4615,7 @@ async def admin_payments(q: str = "", limit: int = 40, offset: int = 0, init_dat
     )
     summary_rows = await arun(
         "SELECT provider, COUNT(*) AS cnt, COALESCE(SUM(amount_rub),0) AS rub, COALESCE(SUM(stars),0) AS stars "
-        "FROM payments WHERE status='succeeded' GROUP BY provider"
+        "FROM payments WHERE status='succeeded' AND provider <> 'manual' GROUP BY provider"
     )
     by_prov = {
         s["provider"]: {"count": int(s["cnt"] or 0), "rub": float(s["rub"] or 0), "stars": int(s["stars"] or 0)}
@@ -4442,13 +4816,58 @@ async def admin_ai_test(init_data: str = "", x_init_data: str = Header(default="
     }
 
 
+@app.post("/api/admin/payments/{charge_id}/refund")
+async def admin_refund_stars_payment(charge_id: str, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    clean_charge = (charge_id or "").strip()
+    if not clean_charge or len(clean_charge) > 128:
+        raise HTTPException(400, "Некорректный ID платежа")
+    rows = await arun(
+        "SELECT charge_id,uid,item_id,provider,status FROM payments WHERE charge_id=? LIMIT 1",
+        (clean_charge,),
+    )
+    if not rows:
+        raise HTTPException(404, "Платёж не найден")
+    payment = rows[0]
+    if payment.get("provider") != "stars":
+        raise HTTPException(400, "Возврат через Telegram доступен только для реальных платежей Stars")
+    if payment.get("status") == "refunded":
+        return {"ok": True, "already_refunded": True}
+    if payment.get("status") != "succeeded":
+        raise HTTPException(409, "Платёж не находится в статусе успешной оплаты")
+    try:
+        refund_ok = await bot.refund_star_payment(
+            user_id=int(payment["uid"]),
+            telegram_payment_charge_id=clean_charge,
+        )
+        if not refund_ok:
+            raise RuntimeError("Telegram refundStarPayment returned false")
+    except Exception as e:
+        # A previous attempt may have reached Telegram but lost its response.
+        # Telegram reports CHARGE_ALREADY_REFUNDED; in that case we finish our local ledger.
+        err_text = str(e).upper()
+        if "CHARGE_ALREADY_REFUNDED" not in err_text and "ALREADY REFUNDED" not in err_text:
+            log.error("Telegram Stars refund failed for %s: %s", clean_charge, _err(e))
+            await adb_log("ERROR", "stars_refund_failed", f"{clean_charge}: {_err(e)}", int(admin["id"]))
+            raise HTTPException(502, "Telegram не подтвердил возврат. Баланс не изменён; можно безопасно повторить попытку.")
+    finalized = await asyncio.to_thread(finalize_star_refund, clean_charge)
+    if not finalized:
+        raise HTTPException(409, "Возврат прошёл в Telegram, но локальное начисление не удалось обновить. Повторите операцию или проверьте журнал платежей.")
+    try:
+        await bot.send_message(int(payment["uid"]), "↩️ Оплата в Telegram Stars возвращена. Доступ/остаток услуги скорректирован.")
+    except Exception as e:
+        log.warning("Refund notification failed: %s", _err(e))
+    await adb_log("INFO", "stars_refund_completed", f"{clean_charge} by admin {admin['id']}", int(payment["uid"]))
+    return {"ok": True, "refunded": True, "charge_id": clean_charge}
+
+
 class AdminManualPaymentReq(BaseModel):
     target: str = Field(min_length=1, max_length=80)
     item_id: TariffId = "sub_30d"
     amount_rub: float = Field(0, ge=0, le=500000)
     stars: int = Field(0, ge=0, le=100000)
-    provider: Literal["manual", "yookassa", "stars"] = "manual"
-    note: str = Field("", max_length=200)
+    provider: Literal["manual"] = "manual"
+    note: str = Field(min_length=3, max_length=200)
 
 
 @app.post("/api/admin/payments/manual")
@@ -4458,8 +4877,12 @@ async def admin_manual_payment(r: AdminManualPaymentReq, init_data: str = "", x_
     if not u:
         raise HTTPException(404, f"Пользователь «{r.target}» не найден")
     it = CATALOG[r.item_id]
-    rub_val = float(r.amount_rub if r.amount_rub > 0 else it["price_rub"])
-    stars_val = int(r.stars if r.stars > 0 else (it["price_stars"] if r.provider == "stars" else 0))
+    if len((r.note or "").strip()) < 3:
+        raise HTTPException(400, "Укажите причину ручной корректировки (минимум 3 символа)")
+    if r.amount_rub > 0 or r.stars > 0:
+        raise HTTPException(400, "Ручное зачисление — только корректировка баланса, без фиктивной оплаты. Для покупки используйте Telegram Stars.")
+    rub_val = 0.0
+    stars_val = 0
     charge_id = f"manual:{int(time.time())}:{uuid.uuid4().hex[:8]}"
     ok = await asyncio.to_thread(
         credit_payment,
@@ -4752,7 +5175,6 @@ async def health():
         "free_fallback_count": len(free_targets),
         "free_fallback_models": [t[3] for t in free_targets],
         "openai_fallback": bool(OPENAI_API_KEY),
-        "yookassa_configured": _yookassa_configured(),
         "keepalive": (os.getenv("KEEPALIVE_ENABLED", "1") or "1").strip().lower() not in ("0", "false", "no", "off"),
         "models": _model_candidates(),
     }

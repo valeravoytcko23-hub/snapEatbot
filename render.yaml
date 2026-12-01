@@ -23,17 +23,23 @@ services:
         sync: false
       - key: AI_RELAY_MODELS
         value: ""
+      - key: AI_RELAY_TRANSCRIBE_ENABLED
+        value: "0"
       - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: PROXYAPI_API_KEY
+        sync: false
+      - key: PROXYAPI_PRIORITY
+        value: "0"
       - key: FREE_FALLBACK_API_KEY
         sync: false
-      - key: YOOKASSA_SHOP_ID
-        sync: false
-      - key: YOOKASSA_SECRET_KEY
-        sync: false
-      - key: YOOKASSA_RECEIPT_EMAIL
-        value: receipt@snapeat.app
-      - key: YOOKASSA_VAT_CODE
-        value: "1"
+      - key: AI_CONCURRENCY
+        value: "3"
+      - key: DB_POOL_MAX_SIZE
+        value: "5"
+      - key: AI_CACHE_TTL
+        value: "172800"
