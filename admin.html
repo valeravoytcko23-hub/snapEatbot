@@ -1,0 +1,1024 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>SnapEat — Админ-панель</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f0e;
+      --card: rgba(20, 26, 24, 0.92);
+      --card-solid: #141a18;
+      --card2: #1b2421;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(61, 220, 151, 0.28);
+      --text: #eef5f2;
+      --muted: #879992;
+      --accent: #3ddc97;
+      --accent-soft: rgba(61, 220, 151, 0.14);
+      --accent-ink: #042416;
+      --gold: #ffb84d;
+      --gold-soft: rgba(255, 184, 77, 0.16);
+      --danger: #ff6b6b;
+      --danger-soft: rgba(255, 107, 107, 0.16);
+      --blue: #4cc3ff;
+      --blue-soft: rgba(76, 195, 255, 0.15);
+      --radius-xl: 24px;
+      --radius-lg: 20px;
+      --radius-md: 15px;
+      --radius-sm: 11px;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: radial-gradient(circle at 50% -10%, rgba(61, 220, 151, 0.09), transparent 46%), var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 14px;
+      line-height: 1.42;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 12px 14px calc(92px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-xl);
+      padding: 15px;
+      margin-bottom: 12px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25);
+    }
+
+    .card-emerald {
+      background: linear-gradient(165deg, rgba(61, 220, 151, 0.12), rgba(20, 26, 24, 0.95) 60%);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-xl);
+      padding: 15px;
+      margin-bottom: 12px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+    }
+
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .row-tight { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .f1 { flex: 1; min-width: 0; }
+
+    .title { font-size: 18px; font-weight: 800; letter-spacing: -0.35px; margin: 0; }
+    .h3 { font-size: 15px; font-weight: 750; margin: 0 0 8px; }
+    .sub { font-size: 12px; color: var(--muted); margin: 3px 0 0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+    .logo { font-size: 19px; font-weight: 900; letter-spacing: -0.4px; }
+    .logo span { color: var(--accent); }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      background: var(--card2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+      text-decoration: none;
+    }
+    .pill.accent { background: var(--accent-soft); border-color: rgba(61, 220, 151, 0.34); color: var(--accent); }
+    .pill.gold { background: var(--gold-soft); border-color: rgba(255, 184, 77, 0.36); color: var(--gold); }
+    .pill.danger { background: var(--danger-soft); border-color: rgba(255, 107, 107, 0.36); color: var(--danger); }
+    .pill.blue { background: var(--blue-soft); border-color: rgba(76, 195, 255, 0.36); color: var(--blue); }
+
+    .tabs-bar {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      margin-bottom: 12px;
+      scrollbar-width: none;
+    }
+    .tabs-bar::-webkit-scrollbar { display: none; }
+
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: var(--card2);
+      color: var(--muted);
+      padding: 8px 12px;
+      border-radius: 14px;
+      font-size: 12px;
+      font-weight: 750;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .tab-btn.on {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: transparent;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 8px;
+    }
+    .kpi-box {
+      background: var(--card2);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 11px 12px;
+    }
+    .kpi-lbl { font-size: 11px; color: var(--muted); font-weight: 650; }
+    .kpi-val { font-size: 18px; font-weight: 850; margin-top: 3px; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .btn {
+      border: 0;
+      border-radius: var(--radius-sm);
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 750;
+      cursor: pointer;
+      background: var(--accent);
+      color: var(--accent-ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn.secondary { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
+    .btn.gold { background: linear-gradient(135deg, #ffc15e, #ff8547); color: #240e00; }
+    .btn.danger { background: var(--danger-soft); color: var(--danger); border: 1px solid rgba(255, 107, 107, 0.3); }
+    .btn.sm { padding: 7px 11px; font-size: 12px; }
+    .btn.full { width: 100%; }
+
+    input, select, textarea {
+      width: 100%;
+      background: var(--card2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 9px 11px;
+      font-size: 13.5px;
+      outline: none;
+      margin-top: 5px;
+      font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    label { display: block; font-size: 11.5px; color: var(--muted); margin-top: 9px; font-weight: 650; }
+
+    .item-row {
+      background: var(--card2);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      padding: 11px 12px;
+      margin-top: 8px;
+    }
+
+    .bar-chart {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      height: 92px;
+      margin-top: 12px;
+    }
+    .bar-col {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      height: 100%;
+      justify-content: flex-end;
+    }
+    .bar-fill {
+      width: 100%;
+      border-radius: 7px;
+      background: var(--accent);
+      min-height: 4px;
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      top: 14px;
+      transform: translateX(-50%);
+      background: #eef5f2;
+      color: #0b0f0e;
+      padding: 10px 16px;
+      border-radius: 14px;
+      font-size: 13px;
+      font-weight: 750;
+      z-index: 99;
+      display: none;
+      max-width: min(460px, 92vw);
+      text-align: center;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+    }
+
+    .loader {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 40px 16px;
+      gap: 10px;
+      color: var(--muted);
+    }
+    .spinner {
+      width: 26px;
+      height: 26px;
+      border: 3px solid rgba(61, 220, 151, 0.2);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="wrap" id="app">
+    <div class="card">
+      <div class="loader">
+        <div class="spinner"></div>
+        <div>Загрузка админ-панели SnapEat...</div>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    let TAB = "stats";
+    let STATS = null;
+    let USERS_DATA = { total: 0, users: [] };
+    let USER_FILTER = "all";
+    let USER_QUERY = "";
+    let SELECTED_USER_DETAIL = null;
+    let PAYMENTS_DATA = { payments: [], summary_by_provider: {} };
+    let REQUESTS_DATA = { requests: [] };
+    let REQ_STATUS = "open";
+    let PROMOS_DATA = { promos: [] };
+    let LOGS_DATA = { logs: [], retention_days: 10 };
+    let LOG_LEVEL = "";
+    let LOG_QUERY = "";
+    let AI_HEALTH = null;
+    let AI_USAGE = null;
+    let AI_TEST_RES = null;
+    let BROADCAST_JOB = null;
+    let BROADCAST_PREVIEW_CNT = null;
+    let AUTH_ERROR = null;
+
+    function initTg() {
+      const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      if (!tg) return null;
+      try {
+        tg.ready();
+        tg.expand();
+        if (typeof tg.setHeaderColor === "function") tg.setHeaderColor("#0b0f0e");
+        if (typeof tg.setBackgroundColor === "function") tg.setBackgroundColor("#0b0f0e");
+      } catch (_) {}
+      return tg;
+    }
+    initTg();
+
+    function getInitData() {
+      const tg = initTg();
+      if (tg && typeof tg.initData === "string" && tg.initData.length > 0) return tg.initData;
+      const qs = new URLSearchParams(window.location.search);
+      if (qs.get("init_data")) return qs.get("init_data");
+      const h = window.location.hash || "";
+      const m = h.match(/tgWebAppData=([^&]+)/);
+      if (m) {
+        try { return decodeURIComponent(m[1]); } catch (_) { return m[1]; }
+      }
+      return "";
+    }
+
+    function esc(v) {
+      return String(v == null ? "" : v)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function num(v, d = 0) {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : d;
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      if (!el) return;
+      el.textContent = String(msg || "");
+      el.style.display = "block";
+      clearTimeout(window.__admToast);
+      window.__admToast = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    function fmtTs(ts) {
+      const n = num(ts, 0);
+      if (!n) return "—";
+      return new Date(n * 1000).toLocaleString("ru-RU", {
+        day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
+      });
+    }
+
+    async function api(path, opts = {}) {
+      const initData = getInitData();
+      const url = new URL(path, window.location.origin);
+      if (initData) url.searchParams.set("init_data", initData);
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (initData) headers["X-Init-Data"] = initData;
+
+      const res = await fetch(url.toString(), Object.assign({}, opts, { headers }));
+      const txt = await res.text();
+      let data = {};
+      try { data = txt ? JSON.parse(txt) : {}; } catch (_) { data = { detail: txt || ("HTTP " + res.status) }; }
+      if (!res.ok) {
+        const msg = (data && (data.detail || data.error)) || ("HTTP " + res.status);
+        const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    }
+
+    function backToApp() {
+      const initData = getInitData();
+      const url = new URL("/", window.location.origin);
+      if (initData) url.searchParams.set("init_data", initData);
+      window.location.href = url.toString();
+    }
+
+    async function downloadCsv(path) {
+      try {
+        const initData = getInitData();
+        const url = new URL(path, window.location.origin);
+        if (initData) url.searchParams.set("init_data", initData);
+        const headers = {};
+        if (initData) headers["X-Init-Data"] = initData;
+        const res = await fetch(url.toString(), { headers });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const blob = await res.blob();
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = path.split("/").pop() || "export.csv";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        toast("CSV скачан");
+      } catch (e) {
+        toast("Ошибка скачивания: " + e.message);
+      }
+    }
+
+    async function switchTab(t) {
+      TAB = t;
+      render();
+      try {
+        if (t === "stats") await loadStats();
+        else if (t === "users") await loadUsers();
+        else if (t === "payments") await loadPayments();
+        else if (t === "requests") await loadRequests();
+        else if (t === "promos") await loadPromos();
+        else if (t === "broadcast") await loadBroadcastPreview();
+        else if (t === "ai") await loadAiHealth();
+        else if (t === "logs") await loadLogs();
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function loadStats(force = 0) {
+      STATS = await api(`/api/admin/stats?force=${force ? 1 : 0}`);
+      render();
+    }
+
+    async function loadUsers() {
+      const qEnc = encodeURIComponent(USER_QUERY);
+      const fEnc = encodeURIComponent(USER_FILTER);
+      USERS_DATA = await api(`/api/admin/users?q=${qEnc}&filter=${fEnc}&limit=40&offset=0`);
+      render();
+    }
+
+    async function inspectUser(uid) {
+      SELECTED_USER_DETAIL = await api(`/api/admin/users/${uid}/detail`);
+      render();
+    }
+
+    async function runUserAction(target, action) {
+      const days = num(document.getElementById("actDays")?.value, 30);
+      const amount = num(document.getElementById("actAmount")?.value, 10);
+      const notify = Boolean(document.getElementById("actNotify")?.checked ?? true);
+      const res = await api("/api/admin/users/action", {
+        method: "POST",
+        body: JSON.stringify({ target, action, days, amount, notify })
+      });
+      toast("Действие выполнено");
+      if (res.user) {
+        SELECTED_USER_DETAIL = await api(`/api/admin/users/${res.user.id}/detail`);
+      }
+      await loadUsers();
+      await loadStats(1);
+    }
+
+    async function loadPayments() {
+      PAYMENTS_DATA = await api(`/api/admin/payments?q=${encodeURIComponent(USER_QUERY)}&limit=50`);
+      render();
+    }
+
+    async function refundPayment(chargeId) {
+      if (!confirm("Вернуть этот платёж Telegram Stars? Баланс услуг будет скорректирован.")) return;
+      try {
+        await api(`/api/admin/payments/${encodeURIComponent(chargeId)}/refund`, { method: "POST" });
+        toast("Возврат подтверждён, баланс скорректирован");
+        await loadPayments();
+        await loadStats(1);
+      } catch (e) {
+        toast(e.message || "Не удалось выполнить возврат");
+      }
+    }
+
+    async function addManualPayment() {
+      const target = (document.getElementById("mpTarget")?.value || "").trim();
+      const item_id = document.getElementById("mpItem")?.value || "sub_30d";
+      const provider = document.getElementById("mpProvider")?.value || "manual";
+      const amount_rub = 0;
+      const stars = 0;
+      const note = (document.getElementById("mpNote")?.value || "").trim();
+      if (!target) return toast("Укажите @username или ID пользователя");
+      if (note.length < 3) return toast("Укажите причину корректировки (минимум 3 символа)");
+      await api("/api/admin/payments/manual", {
+        method: "POST",
+        body: JSON.stringify({ target, item_id, provider, amount_rub, stars, note })
+      });
+      toast("Корректировка доступа выполнена");
+      await loadPayments();
+      await loadStats(1);
+    }
+
+    async function loadRequests() {
+      REQUESTS_DATA = await api(`/api/admin/requests?status=${encodeURIComponent(REQ_STATUS)}&limit=50`);
+      render();
+    }
+
+    async function updateRequest(reqId, status) {
+      const note = (document.getElementById(`reqNote_${reqId}`)?.value || "").trim();
+      const reply = (document.getElementById(`reqReply_${reqId}`)?.value || "").trim();
+      const res = await api(`/api/admin/requests/${reqId}`, {
+        method: "POST",
+        body: JSON.stringify({ status, admin_note: note, reply_to_user: reply })
+      });
+      toast(res.reply_sent ? "Статус сохранён и ответ отправлен" : "Статус обновлён");
+      await loadRequests();
+      await loadStats(1);
+    }
+
+    async function loadPromos() {
+      PROMOS_DATA = await api("/api/admin/promos");
+      render();
+    }
+
+    async function createPromo() {
+      const code = (document.getElementById("prCode")?.value || "").trim().toUpperCase();
+      const reward_type = document.getElementById("prType")?.value || "pro_days";
+      const reward_value = num(document.getElementById("prVal")?.value, 30);
+      const max_uses = num(document.getElementById("prUses")?.value, 10);
+      const valid_hours = num(document.getElementById("prHours")?.value, 0);
+      if (code.length < 2) return toast("Введите промокод от 2 символов");
+      await api("/api/admin/promos", {
+        method: "POST",
+        body: JSON.stringify({ code, reward_type, reward_value, max_uses, valid_hours })
+      });
+      toast(`Промокод ${code} создан`);
+      await loadPromos();
+    }
+
+    async function togglePromo(code) {
+      await api(`/api/admin/promos/${encodeURIComponent(code)}/toggle`, { method: "POST" });
+      toast("Статус промокода изменён");
+      await loadPromos();
+    }
+
+    async function deletePromo(code) {
+      await api(`/api/admin/promos/${encodeURIComponent(code)}`, { method: "DELETE" });
+      toast("Промокод удалён");
+      await loadPromos();
+    }
+
+    async function loadBroadcastPreview() {
+      const aud = document.getElementById("bcAudience")?.value || "all";
+      const p = await api(`/api/admin/broadcast/preview?audience=${encodeURIComponent(aud)}`);
+      BROADCAST_PREVIEW_CNT = p.count;
+      const st = await api("/api/admin/broadcast/status");
+      BROADCAST_JOB = st.job || null;
+      render();
+    }
+
+    async function startBroadcast() {
+      const audience = document.getElementById("bcAudience")?.value || "all";
+      const message = (document.getElementById("bcMessage")?.value || "").trim();
+      if (message.length < 3) return toast("Введите текст рассылки");
+      const res = await api("/api/admin/broadcast", {
+        method: "POST",
+        body: JSON.stringify({ audience, message })
+      });
+      BROADCAST_JOB = res.job;
+      toast("Рассылка запущена в фоне");
+      render();
+      pollBroadcast(res.job_id);
+    }
+
+    function pollBroadcast(jobId) {
+      clearInterval(window.__bcPoll);
+      window.__bcPoll = setInterval(async () => {
+        try {
+          const st = await api(`/api/admin/broadcast/status?job_id=${encodeURIComponent(jobId)}`);
+          BROADCAST_JOB = st.job;
+          render();
+          if (!st.job || st.job.status !== "running") {
+            clearInterval(window.__bcPoll);
+          }
+        } catch (_) {
+          clearInterval(window.__bcPoll);
+        }
+      }, 1500);
+    }
+
+    async function loadAiHealth() {
+      const results = await Promise.allSettled([
+        api("/api/admin/ai-health"),
+        api("/api/admin/ai-usage")
+      ]);
+      if (results[0].status === "fulfilled") AI_HEALTH = results[0].value;
+      if (results[1].status === "fulfilled") AI_USAGE = results[1].value;
+      render();
+    }
+
+    async function runAiTest() {
+      toast("Проверяю текст и Vision...");
+      AI_TEST_RES = await api("/api/admin/ai-test", { method: "POST" });
+      await loadAiHealth();
+    }
+
+    async function loadLogs() {
+      LOGS_DATA = await api(
+        `/api/admin/logs?level=${encodeURIComponent(LOG_LEVEL)}&q=${encodeURIComponent(LOG_QUERY)}&limit=70`
+      );
+      render();
+    }
+
+    async function pruneLogsNow() {
+      await api("/api/admin/logs/prune", { method: "POST" });
+      toast("Старые логи очищены");
+      await loadLogs();
+    }
+
+    function render() {
+      const app = document.getElementById("app");
+      if (!app) return;
+
+      if (AUTH_ERROR) {
+        app.innerHTML = `
+          <div class="card">
+            <h2 class="title" style="color:var(--danger);">Доступ к админ-панели ограничен</h2>
+            <p class="sub">${esc(AUTH_ERROR.message)}</p>
+            <div class="row-tight" style="margin-top:12px;">
+              <button class="btn" onclick="boot()">Повторить</button>
+              <button class="btn secondary" onclick="backToApp()">В дневник</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      const tabList = [
+        ["stats", "📊 Статистика"],
+        ["users", "👥 Пользователи"],
+        ["payments", "💳 Платежи"],
+        ["requests", `📩 Запросы${STATS && STATS.open_requests ? ` (${STATS.open_requests})` : ""}`],
+        ["promos", "🎟️ Промокоды"],
+        ["broadcast", "📣 Рассылка"],
+        ["ai", "🤖 ИИ"],
+        ["logs", "📜 Логи"],
+      ];
+
+      const topBar = `
+        <div class="card" style="padding:12px 14px;">
+          <div class="row">
+            <div class="row-tight">
+              <div class="logo">Snap<span>Eat</span></div>
+              <span class="pill accent">🛡️ ADMIN</span>
+            </div>
+            <div class="row-tight">
+              <button class="pill" onclick="switchTab(TAB)">↻ Обновить</button>
+              <button class="pill" onclick="backToApp()">← Дневник</button>
+            </div>
+          </div>
+        </div>
+        <div class="tabs-bar">
+          ${tabList.map(([k, lbl]) => `<button class="tab-btn ${TAB === k ? "on" : ""}" onclick="switchTab('${k}')">${lbl}</button>`).join("")}
+        </div>
+      `;
+
+      if (TAB === "stats") {
+        const s = STATS;
+        if (!s) {
+          app.innerHTML = topBar + `<div class="card"><div class="loader"><div class="spinner"></div><div>Загрузка статистики...</div></div></div>`;
+          return;
+        }
+        const maxRub = Math.max(1, ...(s.daily_chart || []).map(d => num(d.rub)));
+        app.innerHTML = topBar + `
+          <div class="card-emerald">
+            <div class="row" style="margin-bottom:10px;">
+              <h2 class="title">Ключевые метрики</h2>
+              <button class="btn sm secondary" onclick="loadStats(1)">Пересчитать</button>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi-box"><div class="kpi-lbl">Всего пользователей</div><div class="kpi-val">${num(s.total_users)}</div><div class="kpi-sub">+${num(s.new_24h)} за 24ч · +${num(s.new_7d)} за 7д</div></div>
+              <div class="kpi-box"><div class="kpi-lbl">Активные PRO</div><div class="kpi-val" style="color:var(--gold);">${num(s.active_pro)}</div><div class="kpi-sub">Активны 24ч: ${num(s.active_24h)} · 7д: ${num(s.active_7d)}</div></div>
+              <div class="kpi-box"><div class="kpi-lbl">Выручка (30 дн.)</div><div class="kpi-val" style="color:var(--accent);">${Math.round(num(s.rub_30d))} ₽</div><div class="kpi-sub">${num(s.stars_30d)} ⭐ · Всего ${Math.round(num(s.total_rub))} ₽</div></div>
+              <div class="kpi-box"><div class="kpi-lbl">ИИ-запросы</div><div class="kpi-val">${num(s.ai_today)}</div><div class="kpi-sub">За месяц: ${num(s.ai_month)}</div></div>
+              <div class="kpi-box"><div class="kpi-lbl">Записей еды (24ч)</div><div class="kpi-val">${num(s.entries_24h)}</div><div class="kpi-sub">Среднее: ${Math.round(num(s.avg_entry_kcal))} ккал</div></div>
+              <div class="kpi-box"><div class="kpi-lbl">Ошибки / Запросы</div><div class="kpi-val" style="color:${num(s.errors_24h) ? "var(--danger)" : "var(--text)"};">${num(s.errors_24h)} / ${num(s.open_requests)}</div><div class="kpi-sub">Неактивны >7д: ${num(s.inactive_7d)}</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <h3 class="h3" style="margin:0;">Выручка по дням (₽, 7 дней)</h3>
+              <span class="sub">Всего платежей: ${num(s.total_payments)}</span>
+            </div>
+            <div class="bar-chart">
+              ${(s.daily_chart || []).map(d => {
+                const h = Math.max(6, Math.round((num(d.rub) / maxRub) * 100));
+                return `
+                  <div class="bar-col">
+                    <div class="mono" style="font-size:10px;color:var(--muted);margin-bottom:3px;">${num(d.rub) > 0 ? Math.round(num(d.rub)) : ""}</div>
+                    <div class="bar-fill" style="height:${h}%;"></div>
+                    <div class="mono" style="font-size:10px;color:var(--muted);margin-top:4px;">${esc(String(d.day || "").slice(5))}</div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="h3">Экспорт отчётов (CSV)</h3>
+            <div class="row-tight">
+              <button class="btn sm secondary" onclick="downloadCsv('/api/admin/export/users.csv')">📥 Пользователи CSV</button>
+              <button class="btn sm secondary" onclick="downloadCsv('/api/admin/export/payments.csv')">📥 Платежи CSV</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "users") {
+        const det = SELECTED_USER_DETAIL;
+        app.innerHTML = topBar + `
+          <div class="card">
+            <h3 class="h3">Поиск и фильтр пользователей (${num(USERS_DATA.total)})</h3>
+            <div class="row" style="gap:8px;">
+              <input id="usrSearchInp" value="${esc(USER_QUERY)}" placeholder="@username, ID или имя" onkeydown="if(event.key==='Enter'){USER_QUERY=this.value;loadUsers();}" />
+              <button class="btn sm" onclick="USER_QUERY=document.getElementById('usrSearchInp').value;loadUsers()">Найти</button>
+            </div>
+            <div class="row-tight" style="margin-top:8px;">
+              ${[
+                ["all", "Все"],
+                ["pro", "PRO"],
+                ["credits", "С кредитами"],
+                ["active_24h", "Активны 24ч"],
+                ["inactive_7d", "Неактивны 7д"],
+                ["inactive_30d", "Неактивны 30д"],
+              ].map(([k, lbl]) => `<button class="pill ${USER_FILTER === k ? "accent" : ""}" onclick="USER_FILTER='${k}';loadUsers()">${lbl}</button>`).join("")}
+            </div>
+          </div>
+
+          ${det && det.user ? `
+            <div class="card-emerald">
+              <div class="row">
+                <div>
+                  <h3 class="h3" style="margin:0;">${esc(det.user.name || "Без имени")} ${det.user.username ? `(@${esc(det.user.username)})` : ""} · <span class="mono">ID ${det.user.id}</span></h3>
+                  <div class="sub">
+                    ${det.user.is_pro ? `<span class="pill gold">👑 PRO (${det.user.pro_days_left} дн.)</span>` : `<span class="pill">Free</span>`}
+                    <span class="pill accent">+ИИ: ${det.user.extra_ai_credits}</span>
+                    <span class="pill blue">Рационы: ${det.user.mealplan_credits}</span>
+                    <span class="pill">Записей: ${det.entries_count}</span>
+                  </div>
+                </div>
+                <button class="pill danger" onclick="SELECTED_USER_DETAIL=null;render()">✕</button>
+              </div>
+
+              <div class="row" style="margin-top:10px;gap:8px;">
+                <div class="f1"><label>Дней PRO</label><input id="actDays" type="number" value="30" /></div>
+                <div class="f1"><label>Кол-во кредитов</label><input id="actAmount" type="number" value="10" /></div>
+              </div>
+              <label style="display:flex;align-items:center;gap:6px;margin-top:8px;">
+                <input id="actNotify" type="checkbox" checked style="width:auto;margin:0;" /> Уведомить пользователя в боте
+              </label>
+              <div class="row-tight" style="margin-top:10px;">
+                <button class="btn sm gold" onclick="runUserAction('${det.user.id}', 'grant_pro')">👑 Выдать PRO</button>
+                <button class="btn sm danger" onclick="runUserAction('${det.user.id}', 'revoke_pro')">Снять PRO</button>
+                <button class="btn sm" onclick="runUserAction('${det.user.id}', 'add_credits')">+ИИ кредиты</button>
+                <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'add_mealplan')">+Билет рациона</button>
+                <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс лимитов</button>
+              </div>
+
+              ${(det.payments || []).length ? `
+                <div style="margin-top:12px;">
+                  <div class="sub"><b>Последние платежи:</b></div>
+                  ${det.payments.map(p => `<div class="sub mono">• ${fmtTs(p.ts)} | ${esc(p.item_id)} | ${num(p.stars)}⭐ | ${esc(p.provider)} | ${esc(p.status || "")}</div>`).join("")}
+                </div>
+              ` : ""}
+            </div>
+          ` : ""}
+
+          <div class="card">
+            ${(USERS_DATA.users || []).map(u => `
+              <div class="item-row">
+                <div class="row">
+                  <div>
+                    <b>${esc(u.name || "Без имени")}</b>
+                    ${u.username ? `<span class="sub" style="display:inline;">@${esc(u.username)}</span>` : ""}
+                    <span class="mono sub" style="display:inline;">#${u.id}</span>
+                  </div>
+                  <div class="row-tight">
+                    ${u.is_pro ? `<span class="pill gold">PRO ${u.pro_days_left}д</span>` : `<span class="pill">Free</span>`}
+                    <span class="pill accent">ИИ +${u.extra_ai_credits}</span>
+                    <button class="btn sm secondary" onclick="inspectUser(${u.id})">Карточка</button>
+                  </div>
+                </div>
+                <div class="sub">Активность: ${fmtTs(u.last_seen)} · Цель: ${esc(u.goal || "—")} · Ккал: ${esc(u.kcal || "—")} · Реф: ${num(u.ref_count)}</div>
+              </div>
+            `).join("") || `<p class="sub">Пользователи не найдены</p>`}
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "payments") {
+        const sum = PAYMENTS_DATA.summary_by_provider || {};
+        app.innerHTML = topBar + `
+          <div class="card-emerald">
+            <h3 class="h3">Ручная корректировка доступа</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>@username или ID</label><input id="mpTarget" placeholder="@user или 123456789" /></div>
+              <div class="f1">
+                <label>Тариф</label>
+                <select id="mpItem">
+                  <option value="sub_30d">SnapEat Pro · 1 мес (150⭐)</option>
+                  <option value="pack_10">Пакет 10 запросов (50⭐)</option>
+                  <option value="pack_30">Пакет 30 запросов (115⭐)</option>
+                  <option value="mealplan_1">ИИ-рацион (35⭐)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row" style="gap:8px;">
+              <div class="f1">
+                <label>Провайдер</label>
+                <select id="mpProvider">
+                  <option value="manual">manual / корректировка</option>
+                </select>
+              </div>
+              <div class="f1"><label>Финансовая сумма</label><input value="Не применяется" disabled /></div>
+              <div class="f1"><label>Тип операции</label><input value="Корректировка доступа" disabled /></div>
+            </div>
+            <label>Причина корректировки</label>
+            <input id="mpNote" placeholder="Например: компенсация по обращению" />
+            <button class="btn gold" style="margin-top:12px;" onclick="addManualPayment()">Выдать услугу вручную</button>
+          </div>
+
+          <div class="card">
+            <div class="row-tight" style="margin-bottom:8px;">
+              ${Object.entries(sum).map(([prov, st]) => `<span class="pill accent">${esc(prov)}: ${st.count} шт. · ${Math.round(st.rub)} ₽ · ${st.stars} ⭐</span>`).join("")}
+            </div>
+            ${(PAYMENTS_DATA.payments || []).map(p => `
+              <div class="item-row">
+                <div class="row">
+                  <div><b>${esc(p.item_title || p.item_id)}</b> · <span class="mono">@${esc(p.username || p.uid)}</span></div>
+                  <span class="pill accent">${num(p.stars)} ⭐${p.amount_rub > 0 ? ` · ${Math.round(num(p.amount_rub))} ₽` : ""}</span>
+                </div>
+                <div class="sub mono">${fmtTs(p.ts)} · ${esc(p.provider)} · ${esc(p.status)} · ${esc(p.charge_id)}</div>
+                ${p.provider === "stars" && p.status === "succeeded" ? `<button class="btn sm secondary" style="margin-top:8px;" onclick="refundPayment('${esc(p.charge_id)}')">↩️ Вернуть Stars</button>` : ""}
+              </div>
+            `).join("") || `<p class="sub">Платежей пока нет</p>`}
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "requests") {
+        app.innerHTML = topBar + `
+          <div class="card">
+            <div class="row-tight" style="margin-bottom:8px;">
+              ${[["open", "Открытые"], ["new", "Новые"], ["in_progress", "В работе"], ["done", "Закрытые"], ["all", "Все"]].map(([k, lbl]) => `
+                <button class="pill ${REQ_STATUS === k ? "accent" : ""}" onclick="REQ_STATUS='${k}';loadRequests()">${lbl}</button>
+              `).join("")}
+            </div>
+            ${(REQUESTS_DATA.requests || []).map(r => `
+              <div class="item-row">
+                <div class="row">
+                  <div><b>#${r.id}</b> · ${esc(r.user_name || "Пользователь")} ${r.username ? `(@${esc(r.username)})` : ""} · <span class="mono">ID ${r.uid}</span></div>
+                  <span class="pill ${r.status === "new" ? "danger" : "gold"}">${esc(r.status)}</span>
+                </div>
+                <div style="margin-top:6px;">${esc(r.message)}</div>
+                <div class="sub">${fmtTs(r.created_at)} · Категория: ${esc(r.category)}</div>
+                <label>Ответ пользователю в Telegram (отправится при нажатии кнопки)</label>
+                <input id="reqReply_${r.id}" placeholder="Текст ответа пользователю..." />
+                <label>Внутренняя заметка</label>
+                <input id="reqNote_${r.id}" value="${esc(r.admin_note || "")}" placeholder="Заметка админа" />
+                <div class="row-tight" style="margin-top:8px;">
+                  <button class="btn sm" onclick="updateRequest(${r.id}, 'in_progress')">В работу</button>
+                  <button class="btn sm secondary" onclick="updateRequest(${r.id}, 'done')">Закрыть</button>
+                  <button class="btn sm danger" onclick="updateRequest(${r.id}, 'rejected')">Отклонить</button>
+                </div>
+              </div>
+            `).join("") || `<p class="sub">Обращений нет</p>`}
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "promos") {
+        app.innerHTML = topBar + `
+          <div class="card-emerald">
+            <h3 class="h3">Создать промокод</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Код</label><input id="prCode" placeholder="SNAPEAT2026" style="text-transform:uppercase;" /></div>
+              <div class="f1">
+                <label>Награда</label>
+                <select id="prType">
+                  <option value="pro_days">Дни подписки PRO</option>
+                  <option value="ai_credits">Бонусные ИИ-запросы</option>
+                  <option value="mealplan">Билеты ИИ-рациона</option>
+                </select>
+              </div>
+            </div>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Значение</label><input id="prVal" type="number" value="30" /></div>
+              <div class="f1"><label>Макс. активаций</label><input id="prUses" type="number" value="50" /></div>
+              <div class="f1"><label>Срок (часов, 0=бесср.)</label><input id="prHours" type="number" value="0" /></div>
+            </div>
+            <button class="btn" style="margin-top:12px;" onclick="createPromo()">Создать промокод</button>
+          </div>
+
+          <div class="card">
+            <h3 class="h3">Активные и прошлые промокоды</h3>
+            ${(PROMOS_DATA.promos || []).map(p => `
+              <div class="item-row">
+                <div class="row">
+                  <div><b class="mono">${esc(p.code)}</b> · <span class="pill accent">${esc(p.reward_type)}: +${num(p.reward_value)}</span></div>
+                  <div class="row-tight">
+                    <span class="pill ${p.is_valid_now ? "accent" : "danger"}">${num(p.used_count)}/${num(p.max_uses)}</span>
+                    <button class="btn sm secondary" onclick="togglePromo('${esc(p.code)}')">${p.is_active ? "Выкл" : "Вкл"}</button>
+                    <button class="btn sm danger" onclick="deletePromo('${esc(p.code)}')">✕</button>
+                  </div>
+                </div>
+                <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}</div>
+              </div>
+            `).join("") || `<p class="sub">Промокодов пока нет</p>`}
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "broadcast") {
+        const j = BROADCAST_JOB;
+        app.innerHTML = topBar + `
+          <div class="card-emerald">
+            <h3 class="h3">Массовая рассылка в бот</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1">
+                <label>Аудитория</label>
+                <select id="bcAudience" onchange="loadBroadcastPreview()">
+                  <option value="all">Все пользователи</option>
+                  <option value="pro">Только активные PRO</option>
+                  <option value="free">Только Free</option>
+                </select>
+              </div>
+              <div style="padding-top:22px;">
+                <span class="pill accent">Получателей: ${BROADCAST_PREVIEW_CNT != null ? BROADCAST_PREVIEW_CNT : "—"}</span>
+              </div>
+            </div>
+            <label>Текст сообщения</label>
+            <textarea id="bcMessage" rows="4" placeholder="Введите текст рассылки..."></textarea>
+            <button class="btn gold" style="margin-top:12px;" onclick="startBroadcast()">Запустить рассылку</button>
+
+            ${j ? `
+              <div class="item-row" style="margin-top:12px;">
+                <div class="row"><b>Статус: ${esc(j.status)}</b><span class="mono">${num(j.processed)}/${num(j.total)}</span></div>
+                <div class="sub mono">Отправлено: ${num(j.sent)} · Ошибок: ${num(j.failed)}</div>
+              </div>
+            ` : ""}
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "ai") {
+        const h = AI_HEALTH || {};
+        const t = AI_TEST_RES;
+        app.innerHTML = topBar + `
+          <div class="card-emerald">
+            <div class="row">
+              <h3 class="h3" style="margin:0;">Состояние ИИ-провайдеров</h3>
+              <button class="btn sm" onclick="runAiTest()">🧪 Тест текст + Vision</button>
+            </div>
+            ${t ? `
+              <div class="item-row">
+                <div><b>Результат теста:</b> Текст ${t.text_ms} мс (позиций: ${t.text_items_count}) · Vision: ${t.vision_ok ? `OK (${t.vision_ms} мс)` : `Ошибка (${esc(t.vision_error)})`}</div>
+              </div>
+            ` : ""}
+            ${h.last_success ? `<div class="sub mono" style="margin-top:8px;">Последний успех: ${esc(h.last_success.provider)} (${esc(h.last_success.model)}, ${esc(h.last_success.mode)}) · ${fmtTs(h.last_success.ts)}</div>` : ""}
+            ${h.last_error ? `<div class="sub mono" style="color:var(--danger);">Последняя ошибка: ${esc(h.last_error.provider)} · ${esc(h.last_error.error)} · ${fmtTs(h.last_error.ts)}</div>` : ""}
+          </div>
+
+          <div class="card-emerald">
+            <div class="row"><h3 class="h3" style="margin:0;">Расход ИИ за 30 дней</h3><button class="btn sm secondary" onclick="loadAiHealth()">↻ Обновить</button></div>
+            ${AI_USAGE ? `
+              <div class="item-row" style="margin-top:10px;"><b>${num(AI_USAGE.tokens_today).toLocaleString("ru-RU")}</b><div class="sub">Токенов сегодня</div></div>
+              <div class="item-row"><b>${num(AI_USAGE.total_tokens_30d).toLocaleString("ru-RU")}</b><div class="sub">Токенов за 30 дней</div></div>
+              <div class="item-row"><b>${num(AI_USAGE.calls_30d)} запросов · ${num(AI_USAGE.avg_ms_30d)} мс</b><div class="sub">Количество и среднее время за 30 дней</div></div>
+              <div class="sub" style="margin-top:8px;">Вход: ${num(AI_USAGE.prompt_tokens_30d).toLocaleString("ru-RU")} · Выход: ${num(AI_USAGE.completion_tokens_30d).toLocaleString("ru-RU")} · Ошибки: ${num(AI_USAGE.errors_30d)}</div>
+              <div class="sub">Кэш с перезапуска: ${num(AI_USAGE.cache_hits_since_restart)} попаданий / ${num(AI_USAGE.cache_misses_since_restart)} промахов</div>
+              ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз.</b></div>`).join("")}
+            ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
+          </div>
+
+          <div class="card">
+            <h3 class="h3">Настроенные модели и статистика</h3>
+            ${(h.providers || []).map(p => {
+              const key = `${p.name} (${p.model})`;
+              const st = (h.provider_stats || {})[key] || {};
+              return `
+                <div class="item-row">
+                  <div class="row">
+                    <b>${esc(p.name)}</b>
+                    <span class="mono sub">${esc(p.model)}</span>
+                  </div>
+                  <div class="sub mono">OK: ${num(st.ok)} · Err: ${num(st.err)}${st.last_err_msg ? ` · ${esc(st.last_err_msg)}` : ""}</div>
+                </div>
+              `;
+            }).join("") || `<p class="sub">Провайдеры не заданы</p>`}
+          </div>
+        `;
+        return;
+      }
+
+      if (TAB === "logs") {
+        app.innerHTML = topBar + `
+          <div class="card">
+            <div class="row" style="gap:8px;">
+              <input id="logSearchInp" value="${esc(LOG_QUERY)}" placeholder="Поиск по событию, тексту или ID" onkeydown="if(event.key==='Enter'){LOG_QUERY=this.value;loadLogs();}" />
+              <button class="btn sm" onclick="LOG_QUERY=document.getElementById('logSearchInp').value;loadLogs()">Найти</button>
+              <button class="btn sm danger" onclick="pruneLogsNow()">Очистить старые</button>
+            </div>
+            <div class="row-tight" style="margin-top:8px;">
+              ${[["", "Все"], ["INFO", "INFO"], ["WARNING", "WARNING"], ["ERROR", "ERROR"]].map(([k, lbl]) => `
+                <button class="pill ${LOG_LEVEL === k ? "accent" : ""}" onclick="LOG_LEVEL='${k}';loadLogs()">${lbl}</button>
+              `).join("")}
+              <span class="sub mono">Хранение: ${num(LOGS_DATA.retention_days)} дн.</span>
+            </div>
+            ${(LOGS_DATA.logs || []).map(l => `
+              <div class="item-row">
+                <div class="row">
+                  <span class="pill ${l.level === "ERROR" ? "danger" : (l.level === "WARNING" ? "gold" : "accent")}">${esc(l.level)}</span>
+                  <b class="mono f1">${esc(l.event)}</b>
+                  <span class="mono sub">${fmtTs(l.ts)}</span>
+                </div>
+                <div class="sub mono" style="margin-top:4px;">${l.uid ? `uid=${l.uid} · ` : ""}${esc(l.details || "")}</div>
+              </div>
+            `).join("") || `<p class="sub">Логов нет</p>`}
+          </div>
+        `;
+      }
+    }
+
+    async function boot() {
+      try {
+        AUTH_ERROR = null;
+        await loadStats(0);
+      } catch (e) {
+        AUTH_ERROR = e;
+        render();
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

@@ -198,6 +198,7 @@ CATALOG = {
         "credits": 10,
         "price_stars": 50,
         "price": 50,
+        "price_rub": 99,
         "title": "Пакет 10 запросов",
         "desc": "+10 ИИ-запросов на баланс. Не сгорают в конце месяца.",
     },
@@ -206,6 +207,7 @@ CATALOG = {
         "credits": 30,
         "price_stars": 115,
         "price": 115,
+        "price_rub": 229,
         "badge": "Популярный",
         "title": "Пакет 30 запросов",
         "desc": "+30 ИИ-запросов на баланс. Не сгорают в конце месяца.",
@@ -216,6 +218,7 @@ CATALOG = {
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "price_stars": 150,
         "price": 150,
+        "price_rub": 299,
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
@@ -229,6 +232,7 @@ CATALOG = {
         "credits": 1,
         "price_stars": 35,
         "price": 35,
+        "price_rub": 69,
         "title": "ИИ-рацион под остаток КБЖУ",
         "desc": "Разовая генерация персонального меню под ваши цели, тренировки и пожелания. В Pro — безлимитно!",
     },
@@ -4350,7 +4354,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     await asyncio.to_thread(get_user, user["id"], user.get("first_name", ""), None, user.get("username", ""))
     if not _yookassa_configured():
         raise HTTPException(503, "Оплата картой временно недоступна: проверьте настройки ЮKassa в Render")
-    item = CATALOG[r.item_id]
+    item = CATALOG.get(r.item_id)
+    if not item or not item.get("price_rub") or float(item["price_rub"]) <= 0:
+        raise HTTPException(400, "Товар или цена для ЮKassa не настроены")
     amount_rub = float(item["price_rub"])
     # A stable key for this client checkout attempt makes YooKassa retries idempotent.
     request_digest = hashlib.sha256(f"snapeat:{user['id']}:{r.item_id}:{r.payment_method}:{r.request_id}".encode()).hexdigest()[:32]
