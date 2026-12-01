@@ -43,3 +43,13 @@ services:
         value: "5"
       - key: AI_CACHE_TTL
         value: "172800"
+      - key: YOOKASSA_SHOP_ID
+        sync: false
+      - key: YOOKASSA_SECRET_KEY
+        sync: false
+      - key: YOOKASSA_RETURN_URL
+        sync: false
+      - key: YOOKASSA_RECEIPT_EMAIL
+        sync: false
+      - key: YOOKASSA_VAT_CODE
+        value: "1"

@@ -18,6 +18,7 @@ import time
 from typing import Literal
 from urllib.parse import parse_qsl
 import uuid
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
@@ -161,6 +162,17 @@ log = logging.getLogger("uvicorn.error")
 AI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
+# YooKassa card / SBP payments. Credentials are configured only in Render Environment.
+YOOKASSA_SHOP_ID = (os.getenv("YOOKASSA_SHOP_ID") or "").strip()
+YOOKASSA_SECRET_KEY = (os.getenv("YOOKASSA_SECRET_KEY") or "").strip()
+YOOKASSA_API_BASE = "https://api.yookassa.ru/v3"
+YOOKASSA_RETURN_URL = (os.getenv("YOOKASSA_RETURN_URL") or (f"{BASE_URL}/?yookassa_return=1" if BASE_URL else "")).strip()
+YOOKASSA_RECEIPT_EMAIL = (os.getenv("YOOKASSA_RECEIPT_EMAIL") or "").strip()
+try:
+    YOOKASSA_VAT_CODE = max(1, min(6, int(os.getenv("YOOKASSA_VAT_CODE", "1") or "1")))
+except (TypeError, ValueError):
+    YOOKASSA_VAT_CODE = 1
+
 
 SUPPORT_HANDLE = "@snapeat_manager"
 SUPPORT_URL = "https://t.me/snapeat_manager"
@@ -222,6 +234,20 @@ CATALOG = {
     },
 }
 CATALOG_LIST = [{"id": k, **v} for k, v in CATALOG.items()]
+
+def _yookassa_configured() -> bool:
+    return bool(YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY and YOOKASSA_RETURN_URL and YOOKASSA_RECEIPT_EMAIL and "@" in YOOKASSA_RECEIPT_EMAIL)
+
+def _money_matches(actual: dict, expected_rub: float) -> bool:
+    try:
+        amount = actual or {}
+        if str(amount.get("currency") or "").upper() != "RUB":
+            return False
+        got = Decimal(str(amount.get("value"))).quantize(Decimal("0.01"))
+        expected = Decimal(str(expected_rub)).quantize(Decimal("0.01"))
+        return got == expected
+    except (InvalidOperation, TypeError, ValueError):
+        return False
 
 MEALS = ("breakfast", "lunch", "dinner", "snack")
 IMG_MIME = {"image/jpeg", "image/png", "image/webp", "image/gif"}
@@ -3607,6 +3633,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
         "ref_link": ref_link,
         "ref_count": u.get("ref_count") or 0,
         "catalog": CATALOG_LIST,
+        "yookassa_configured": _yookassa_configured(),
         "support": {"handle": SUPPORT_HANDLE, "url": SUPPORT_URL},
         "channel": {"handle": CHANNEL_HANDLE, "url": CHANNEL_URL},
         "channel_subscribed": bool(u.get("channel_subscribed")),
@@ -4226,6 +4253,183 @@ async def create_invoice(r: InvoiceReq, init_data: str = "", x_init_data: str = 
         await adb_log("ERROR", "stars_invoice_error", _err(e), tu["id"])
         raise HTTPException(502, "Не удалось создать счёт в Telegram. Попробуйте позже.")
     return {"invoice_url": link, "item_id": r.item_id, "stars": stars_amount}
+
+
+class YooKassaCreateReq(BaseModel):
+    item_id: TariffId
+    payment_method: Literal["bank_card", "sbp"] = "bank_card"
+    request_id: str = Field(min_length=16, max_length=64)
+
+
+def _build_yookassa_receipt(item: dict, amount_rub: float) -> dict:
+    if not YOOKASSA_RECEIPT_EMAIL or "@" not in YOOKASSA_RECEIPT_EMAIL:
+        raise HTTPException(503, "Для онлайн-кассы задайте YOOKASSA_RECEIPT_EMAIL в настройках Render")
+    return {
+        "customer": {"email": YOOKASSA_RECEIPT_EMAIL},
+        "items": [{
+            "description": str(item["title"])[:128],
+            "quantity": "1.00",
+            "amount": {"value": f"{amount_rub:.2f}", "currency": "RUB"},
+            "vat_code": YOOKASSA_VAT_CODE,
+            "payment_mode": "full_payment",
+            "payment_subject": "service",
+        }],
+    }
+
+
+async def _fetch_yookassa_payment(payment_id: str) -> dict:
+    if not _yookassa_configured():
+        raise HTTPException(503, "ЮKassa не настроена: проверьте SHOP_ID, SECRET_KEY и RETURN_URL")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+            response = await client.get(
+                f"{YOOKASSA_API_BASE}/payments/{payment_id}",
+                auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
+            )
+    except Exception as exc:
+        log.error("YooKassa payment lookup failed: %s", _err(exc))
+        raise HTTPException(502, "Не удалось проверить платёж в ЮKassa")
+    if response.status_code != 200:
+        log.warning("YooKassa lookup returned HTTP %s", response.status_code)
+        raise HTTPException(502, "ЮKassa не подтвердила статус платежа")
+    try:
+        return response.json()
+    except Exception:
+        raise HTTPException(502, "ЮKassa вернула некорректный ответ")
+
+
+async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_uid: int | None = None) -> tuple[bool, bool]:
+    """Returns (valid, newly_credited); all money/ownership checks happen against YooKassa API data."""
+    if verified.get("id") != payment_id or verified.get("status") != "succeeded" or verified.get("paid") is not True:
+        return False, False
+    metadata = verified.get("metadata") or {}
+    try:
+        uid = int(metadata.get("user_id"))
+    except (TypeError, ValueError):
+        return False, False
+    item_id = str(metadata.get("item_id") or "")
+    item = CATALOG.get(item_id)
+    if uid <= 0 or (expected_uid is not None and uid != int(expected_uid)) or not item:
+        return False, False
+    expected_amount = float(item["price_rub"])
+    if not _money_matches(verified.get("amount"), expected_amount):
+        log.error("YooKassa amount/currency mismatch for payment %s", payment_id)
+        await adb_log("ERROR", "yookassa_amount_mismatch", f"payment={payment_id}; item={item_id}", uid)
+        return False, False
+    # Persist exactly once. credit_payment uses charge_id as a unique key and updates
+    # the user's entitlement in the same Neon transaction.
+    await asyncio.to_thread(get_user, uid)
+    charge_id = f"yk:{payment_id}"
+    newly_credited = await asyncio.to_thread(
+        credit_payment, uid, item_id, charge_id, 0, expected_amount, "yookassa", "succeeded", metadata
+    )
+    if newly_credited:
+        try:
+            await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", amount_rub=expected_amount, notify_user=True)
+        except Exception as exc:
+            log.warning("YooKassa credit notification failed: %s", _err(exc))
+    else:
+        # A concurrent webhook/status poll may have credited this exact payment first.
+        existing = await arun(
+            "SELECT uid,item_id,provider,status,amount_rub FROM payments WHERE charge_id=? LIMIT 1",
+            (charge_id,),
+        )
+        if not existing:
+            return False, False
+        row = existing[0]
+        if (int(row.get("uid") or 0) != uid or row.get("item_id") != item_id
+                or row.get("provider") != "yookassa" or row.get("status") != "succeeded"
+                or not _money_matches({"currency": "RUB", "value": row.get("amount_rub")}, expected_amount)):
+            return False, False
+    return True, newly_credited
+
+
+@app.post("/api/billing/yookassa/create")
+async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_init_data: str = Header(default="")):
+    user = auth(x_init_data or init_data)
+    await asyncio.to_thread(get_user, user["id"], user.get("first_name", ""), None, user.get("username", ""))
+    if not _yookassa_configured():
+        raise HTTPException(503, "Оплата картой временно недоступна: проверьте настройки ЮKassa в Render")
+    item = CATALOG[r.item_id]
+    amount_rub = float(item["price_rub"])
+    # A stable key for this client checkout attempt makes YooKassa retries idempotent.
+    request_digest = hashlib.sha256(f"snapeat:{user['id']}:{r.item_id}:{r.payment_method}:{r.request_id}".encode()).hexdigest()[:32]
+    body = {
+        "amount": {"value": f"{amount_rub:.2f}", "currency": "RUB"},
+        "capture": True,
+        "confirmation": {"type": "redirect", "return_url": YOOKASSA_RETURN_URL},
+        "payment_method_data": {"type": r.payment_method},
+        "receipt": _build_yookassa_receipt(item, amount_rub),
+        "description": f"SnapEat: {item['title']} ({amount_rub:.2f} RUB)",
+        "metadata": {"user_id": str(user["id"]), "item_id": r.item_id, "payment_method": r.payment_method},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
+            response = await client.post(
+                f"{YOOKASSA_API_BASE}/payments", json=body,
+                auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
+                headers={"Idempotence-Key": request_digest},
+            )
+    except Exception as exc:
+        log.error("YooKassa create request failed: %s", _err(exc))
+        await adb_log("ERROR", "yookassa_create_network_error", _err(exc), int(user["id"]))
+        raise HTTPException(502, "Не удалось связаться с ЮKassa. Попробуйте ещё раз")
+    if response.status_code not in (200, 201):
+        log.error("YooKassa create returned HTTP %s: %s", response.status_code, _err(response.text[:300]))
+        await adb_log("ERROR", "yookassa_create_error", f"HTTP {response.status_code}: {response.text[:180]}", int(user["id"]))
+        raise HTTPException(502, "ЮKassa не смогла создать платёж. Проверьте настройки чека и попробуйте позже")
+    try:
+        data = response.json()
+    except Exception:
+        raise HTTPException(502, "ЮKassa вернула некорректный ответ при создании платежа")
+    payment_id = data.get("id")
+    confirmation_url = (data.get("confirmation") or {}).get("confirmation_url")
+    if not payment_id or not confirmation_url:
+        raise HTTPException(502, "ЮKassa не вернула ссылку для оплаты")
+    return {"payment_id": payment_id, "status": data.get("status", "pending"),
+            "confirmation_url": confirmation_url, "item_id": r.item_id,
+            "amount_rub": amount_rub, "payment_method": r.payment_method}
+
+
+@app.get("/api/billing/yookassa/status/{payment_id}")
+async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_init_data: str = Header(default="")):
+    user = auth(x_init_data or init_data)
+    clean_id = (payment_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", clean_id):
+        raise HTTPException(400, "Некорректный ID платежа")
+    verified = await _fetch_yookassa_payment(clean_id)
+    metadata = verified.get("metadata") or {}
+    if str(metadata.get("user_id") or "") != str(user["id"]):
+        raise HTTPException(403, "Этот платёж принадлежит другому пользователю")
+    valid, newly_credited = await _credit_verified_yookassa(clean_id, verified, int(user["id"]))
+    already_credited = False
+    if valid and not newly_credited:
+        already_credited = True
+    return {"payment_id": clean_id, "status": verified.get("status", "pending"),
+            "credited": bool(valid and (newly_credited or already_credited)), "newly_credited": newly_credited}
+
+
+@app.post("/api/billing/yookassa/webhook")
+async def yookassa_webhook(request: Request):
+    try:
+        event = await request.json()
+    except Exception:
+        raise HTTPException(400, "Некорректный JSON вебхука")
+    event_type = event.get("event") if isinstance(event, dict) else None
+    obj = event.get("object") if isinstance(event, dict) else None
+    payment_id = (obj or {}).get("id") if isinstance(obj, dict) else None
+    if event_type != "payment.succeeded" or not isinstance(payment_id, str):
+        return {"ok": True, "ignored": True}
+    payment_id = payment_id.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", payment_id):
+        return {"ok": True, "ignored": True}
+    verified = await _fetch_yookassa_payment(payment_id)
+    valid, newly_credited = await _credit_verified_yookassa(payment_id, verified)
+    if not valid:
+        log.warning("YooKassa webhook ignored: verified payment failed metadata/amount checks (%s)", payment_id)
+        await adb_log("WARNING", "yookassa_webhook_validation_failed", payment_id)
+        return {"ok": True, "ignored": True}
+    return {"ok": True, "credited": newly_credited, "payment_id": payment_id}
 
 
 @app.get("/api/admin/stats")
