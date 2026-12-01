@@ -1,35 +1,59 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-
-# Virtual environments
+# Секреты и переменные окружения
 .env
 .env.*
 !.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# Виртуальное окружение
 venv/
 .venv/
 env/
 ENV/
-*.egg-info/
-dist/
-build/
 
-# Logs, backups, local DBs & archives
+# Логи
 *.log
+logs/
+log/
+
+# Базы данных и резервные копии
+*.db
 *.sqlite
 *.sqlite3
-*.db
-snapeat_backups/
-*.zip
-*.tar
-*.tar.gz
+*.dump
+*.sql.bak
+backups/
 
-# Termux / editors / OS junk
-.DS_Store
-Thumbs.db
-.idea/
-.vscode/
+# Временные файлы
+*.tmp
+*.temp
+*.bak
 *.swp
 *.swo
-.termux_cache/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Тестовое покрытие
+.coverage
+htmlcov/
+
+# IDE
+.idea/
+.vscode/
+
+# Системные файлы
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Сборка Python
+build/
+dist/
+*.egg-info/
+.eggs/
