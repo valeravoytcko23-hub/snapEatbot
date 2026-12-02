@@ -4718,7 +4718,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         raise HTTPException(400, "Сначала заполните профиль и расчёт КБЖУ")
     clean_prefs = re.sub(r"\s+", " ", r.prefs.strip())[:300]
     targets = {k: int(u.get(k) or 0) for k in ("kcal", "p", "f", "c")}
-    cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower()}, sort_keys=True).encode()).hexdigest()[:24]
+    cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower(), "allergies": (u.get("allergies") or "").strip().lower()}, sort_keys=True).encode()).hexdigest()[:24]
     cached = _cache_get(cache_key)
     if cached is not None:
         cached_result = json.loads(json.dumps(cached))
@@ -4737,6 +4737,8 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         except Exception as exc:
             log.warning("Weekly meal plan AI failed; using local fallback: %s", _err(exc))
             await adb_log("WARNING", "weekly_mealplan_fallback", _err(exc))
+            if (u.get("allergies")):
+                raise HTTPException(502, "Не удалось безопасно учесть указанные аллергии. Попробуйте позже или уточните список исключений.") from exc
             result = _local_weekly_mealplan_fallback(targets)
             _cache_set(cache_key, result)
         result["plan_source"] = mp_source
