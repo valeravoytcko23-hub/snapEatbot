@@ -1088,7 +1088,7 @@
             ${j ? `
               <div class="item-row" style="margin-top:12px;">
                 <div class="row"><b>Статус: ${esc(j.status === "scheduled" ? "Запланирована" : j.status)}</b><span class="mono">${num(j.processed)}/${num(j.total)}</span></div>
-                <div class="sub mono">Отправлено: ${num(j.sent)} · Ошибок: ${num(j.failed)}</div>
+                <div class="sub mono">Отправлено: ${num(j.sent)} · Ошибок: ${num(j.failed)} · Заблокировали бота: ${num(j.blocked)}</div>
               </div>
             ` : ""}
           </div>
