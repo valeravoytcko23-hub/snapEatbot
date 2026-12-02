@@ -1157,6 +1157,16 @@
     .drop-slot.filled {
       background: linear-gradient(145deg, rgba(76,195,255,.22), rgba(76,195,255,.10)) !important;
     }
+    .profile-command-card{padding:19px;border:1px solid rgba(61,220,151,.22);border-radius:26px;background:radial-gradient(circle at 95% 0%,rgba(61,220,151,.16),transparent 36%),linear-gradient(145deg,#192720,#111a16);box-shadow:0 16px 38px rgba(0,0,0,.2);margin-bottom:13px}
+    .profile-command-identity{display:flex;align-items:center;gap:13px;min-width:0}.profile-command-avatar{width:62px;height:62px;flex:0 0 62px;object-fit:cover;border-radius:20px;border:1px solid rgba(255,255,255,.15)}.profile-command-avatar-fallback{display:grid;place-items:center;background:linear-gradient(135deg,#3ddc97,#21875f);color:#062417;font-size:22px;font-weight:900}.profile-command-name{min-width:0;flex:1}.profile-command-name>span{font-size:9px;letter-spacing:1.4px;color:var(--accent);font-weight:850}.profile-command-name h2{margin:5px 0 3px;font-size:21px;letter-spacing:-.7px}.profile-command-name p{margin:0;color:var(--muted);font-size:11px}.profile-command-plan{align-self:flex-start;padding:7px 10px;border-radius:30px;background:rgba(255,255,255,.07);font-size:10px;font-weight:900}.profile-command-plan.premium{color:#ffd27c;background:rgba(255,184,77,.13)}.profile-command-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:17px;padding-top:14px;border-top:1px solid rgba(255,255,255,.08)}.profile-command-stats div{display:flex;flex-direction:column;gap:4px}.profile-command-stats b{font-size:22px}.profile-command-stats span{font-size:9px;color:var(--muted)}
+    body.profile-compact .profile-command-card{padding:11px}body.reduce-motion *,body.reduce-motion *:before,body.reduce-motion *:after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+    @media(max-width:380px){.profile-command-card{padding:14px}.profile-command-avatar{width:52px;height:52px;flex-basis:52px}.profile-command-name h2{font-size:18px}}
+    .profile-achievements-card{margin-top:12px;padding:14px;border:1px solid rgba(255,184,77,.18);border-radius:18px;background:linear-gradient(145deg,rgba(255,184,77,.07),rgba(18,26,22,.98))}.profile-achievements-card .profile-preferences-title{font-size:12px;font-weight:850;margin-bottom:10px}.profile-achievements-card>span{display:inline-block;padding:7px 9px;margin:0 5px 6px 0;border-radius:11px;background:rgba(255,184,77,.09);border:1px solid rgba(255,184,77,.16);font-size:10px}.profile-achievements-card .sub{font-size:10px}.profile-achievements-card .chip{float:right}
+    .profile-preferences-card{margin-top:12px;padding:14px;border:1px solid var(--border);border-radius:18px;background:linear-gradient(145deg,rgba(28,39,33,.98),rgba(18,26,22,.98))}.profile-preferences-card>b{display:block;font-size:13px;margin-bottom:8px}.profile-preferences-card label{display:flex;justify-content:space-between;align-items:center;padding:8px 0;font-size:11px}.profile-preferences-card label+label{border-top:1px solid var(--border)}.profile-preferences-card input{accent-color:var(--accent);width:18px;height:18px}
+    .profile-command-card{padding:19px;border:1px solid rgba(61,220,151,.22);border-radius:26px;background:radial-gradient(circle at 95% 0%,rgba(61,220,151,.16),transparent 36%),linear-gradient(145deg,#192720,#111a16);box-shadow:0 16px 38px rgba(0,0,0,.2);margin-bottom:13px}
+    .profile-command-identity{display:flex;align-items:center;gap:13px;min-width:0}.profile-command-avatar{width:62px;height:62px;flex:0 0 62px;object-fit:cover;border-radius:20px;border:1px solid rgba(255,255,255,.15)}.profile-command-avatar-fallback{display:grid;place-items:center;background:linear-gradient(135deg,#3ddc97,#21875f);color:#062417;font-size:22px;font-weight:900}.profile-command-name{min-width:0;flex:1}.profile-command-name>span{font-size:9px;letter-spacing:1.4px;color:var(--accent);font-weight:850}.profile-command-name h2{margin:5px 0 3px;font-size:21px;letter-spacing:-.7px}.profile-command-name p{margin:0;color:var(--muted);font-size:11px}.profile-command-plan{align-self:flex-start;padding:7px 10px;border-radius:30px;background:rgba(255,255,255,.07);font-size:10px;font-weight:900}.profile-command-plan.premium{color:#ffd27c;background:rgba(255,184,77,.13)}.profile-command-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:17px;padding-top:14px;border-top:1px solid rgba(255,255,255,.08)}.profile-command-stats div{display:flex;flex-direction:column;gap:4px}.profile-command-stats b{font-size:22px}.profile-command-stats span{font-size:9px;color:var(--muted)}
+    body.profile-compact .profile-command-card{padding:11px}body.reduce-motion *,body.reduce-motion *:before,body.reduce-motion *:after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+    @media(max-width:380px){.profile-command-card{padding:14px}.profile-command-avatar{width:52px;height:52px;flex-basis:52px}.profile-command-name h2{font-size:18px}}
     .profile-hero {
       position: relative;
       overflow: hidden;
@@ -2604,7 +2614,22 @@
       if (TAB === "profile") {
         const p = S.profile || {};
         const curWeightVal = p.weight != null ? num(p.weight, 70) : "";
+        const profileAvatar = window.Telegram?.WebApp?.initDataUnsafe?.user?.photo_url || "";
+        const profileAchievements = ((S.gamification || {}).achievements || []).filter(a => a.unlocked).slice(0, 4);
+        const profileInitials = String(S.user_name || p.name || "S").trim().split(/\s+/).slice(0,2).map(x => x[0] || "").join("").toUpperCase();
+        const profileCompact = localStorage.getItem("snapeat_profile_compact") === "1";
+        const profileReduceMotion = localStorage.getItem("snapeat_reduce_motion") === "1";
+        document.body.classList.toggle("profile-compact", profileCompact);
+        document.body.classList.toggle("reduce-motion", profileReduceMotion);
         app.innerHTML = headerCard + `
+          <section class="profile-command-card">
+            <div class="profile-command-identity">
+              ${profileAvatar ? `<img class="profile-command-avatar" src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">` : `<div class="profile-command-avatar profile-command-avatar-fallback">${esc(profileInitials || "S")}</div>`}
+              <div class="profile-command-name"><span>ЛИЧНОЕ ПРОСТРАНСТВО</span><h2>${esc(S.user_name || p.name || "Твой профиль")}</h2><p>${S.has_profile ? (p.goal === "lose" ? "Снижение веса" : p.goal === "gain" ? "Набор массы" : "Поддержание формы") : "Настрой свой путь к балансу"}</p></div>
+              <span class="profile-command-plan ${isPro ? "premium" : ""}">${isPro ? "✦ PRO" : "FREE"}</span>
+            </div>
+            <div class="profile-command-stats"><div><b>${num(S.streak)}</b><span>дней подряд</span></div><div><b>${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
+          </section>
           <div class="card-emerald profile-hero">
             <div class="row profile-identity">
               <div>
@@ -2634,6 +2659,14 @@
               <p class="sub">Время по часовому поясу, указанному в Telegram.</p>
             </div>
 
+            <div class="profile-preferences-card"><b>Настройки интерфейса</b>
+              <label><span>Компактный вид</span><input type="checkbox" ${profileCompact ? "checked" : ""} onchange="setProfilePreference(this.dataset.key,this.checked)" data-key="snapeat_profile_compact"></label>
+              <label><span>Меньше анимации</span><input type="checkbox" ${profileReduceMotion ? "checked" : ""} onchange="setProfilePreference(this.dataset.key,this.checked)" data-key="snapeat_reduce_motion"></label>
+            </div>
+            <div class="profile-achievements-card"><div class="profile-preferences-title">История достижений · ${num((S.gamification || {}).unlocked_count)} открыто</div>
+              ${profileAchievements.length ? profileAchievements.map(a => `<span title="${esc(a.description || a.title || "")}">${esc(a.icon || "🏅")} ${esc(a.title || "Достижение")}</span>`).join("") : `<p class="sub">Первые награды появятся здесь, когда начнёшь вести дневник регулярно.</p>`}
+              <button class="chip" onclick="setTab(&quot;progress&quot;)">Все достижения</button>
+            </div>
             <div class="row" style="margin-top:12px;gap:8px;">
               <button class="btn gold f1" onclick="openTariffsSheet()">👑 Pro и запросы</button>
               <button class="btn secondary f1" onclick="openPromoSheet()">🎟️ Промокоды</button>
@@ -2700,6 +2733,12 @@
                 <div class="f1"><label>Цель по весу (кг)</label><input id="pTargetWeight" type="number" step="0.1" value="${p.target_weight != null ? num(p.target_weight, 68) : ""}" placeholder="Например: 68" /></div>
                 <div class="f1"><label>Тренировок / нед</label><input id="pWorkouts" type="number" min="0" max="14" value="${num(p.workouts_per_week, 2)}" /></div>
               </div>
+              <label>Предпочтения питания</label>
+              <select id="profileFoodPref"><option value="balanced" ${(p.food_pref || "balanced")==="balanced"?"selected":""}>Сбалансированное</option><option value="high_protein" ${p.food_pref==="high_protein"?"selected":""}>Больше белка</option><option value="low_sweet" ${p.food_pref==="low_sweet"?"selected":""}>Меньше сладкого</option><option value="low_carb" ${p.food_pref==="low_carb"?"selected":""}>Меньше углеводов</option></select>
+              <label>Тип тренировок</label>
+              <select id="profileWorkoutType"><option value="mixed" ${(p.workout_type || "mixed")==="mixed"?"selected":""}>Смешанные</option><option value="strength" ${p.workout_type==="strength"?"selected":""}>Силовые</option><option value="cardio" ${p.workout_type==="cardio"?"selected":""}>Кардио</option></select>
+              <label>Аллергии и продукты-исключения</label>
+              <textarea id="profileAllergies" rows="2" maxlength="500" placeholder="Например: арахис, морепродукты, лактоза...">${esc(p.allergies || "")}</textarea>
               <label>Активность</label>
               <select id="pAct">
                 <option value="1.2" ${num(p.act, 1.375) === 1.2 ? "selected" : ""}>Минимальная (1.2)</option>
@@ -2707,6 +2746,8 @@
                 <option value="1.55" ${num(p.act, 1.375) === 1.55 ? "selected" : ""}>Средняя (1.55)</option>
                 <option value="1.725" ${num(p.act, 1.375) === 1.725 ? "selected" : ""}>Высокая (1.725)</option>
               </select>
+              <label>Темп изменения веса</label>
+              <select id="pPace"><option value="0.25" ${num(p.pace,0.5)===0.25?"selected":""}>Мягкий</option><option value="0.5" ${num(p.pace,0.5)===0.5?"selected":""}>Умеренный</option><option value="0.75" ${num(p.pace,0.5)===0.75?"selected":""}>Активный</option></select>
               <button class="btn" style="margin-top:14px;" onclick="saveProfile()">Рассчитать и сохранить</button>
             </div>
           ` : ""}
@@ -3236,6 +3277,11 @@
       }
     }
 
+    function setProfilePreference(key, enabled) {
+      try { localStorage.setItem(key, enabled ? "1" : "0"); } catch (_) {}
+      render();
+    }
+
     async function saveReminderSettings() {
       try {
         const enabled = Boolean(document.getElementById("reminderEnabled")?.checked);
@@ -3487,6 +3533,10 @@
             target_weight: twVal,
             act: num(document.getElementById("pAct").value, 1.375),
             workouts_per_week: num(document.getElementById("pWorkouts").value, 2),
+            workout_type: document.getElementById("profileWorkoutType")?.value || "mixed",
+            food_pref: document.getElementById("profileFoodPref")?.value || "balanced",
+            allergies: (document.getElementById("profileAllergies")?.value || "").trim(),
+            pace: num(document.getElementById("pPace")?.value, 0.5),
             use_ai_tuning: false
           })
         });

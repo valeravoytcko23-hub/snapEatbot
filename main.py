@@ -499,6 +499,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workouts_per_week INT DEFAULT 2")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workout_type TEXT DEFAULT 'mixed'")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS food_pref TEXT DEFAULT 'balanced'")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS allergies TEXT DEFAULT ''")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_exp_warn_3d INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_exp_warn_0d INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_weekly_digest TEXT DEFAULT ''")
@@ -2496,7 +2497,8 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         "реалистичные граммовки и КБЖУ для указанной порции. Не повторяй одинаковые сочетания чаще двух раз. "
         "Верни только JSON без markdown. Целевой дневной ориентир: "
         f"{targets['kcal']} ккал, белки {targets['p']} г, жиры {targets['f']} г, углеводы {targets['c']} г. "
-        f"Предпочтения: {prefs or 'простые доступные продукты'}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
+        f"Предпочтения: {prefs or 'простые доступные продукты'}. Аллергии и строгие исключения: {profile.get('allergies') or 'не указаны'}. Исключи эти продукты и их очевидные производные. "
+        f"Профиль: {json.dumps(profile, ensure_ascii=False)}. "
         "В поле day используй Пн, Вт, Ср, Чт, Пт, Сб, Вс."
     )
     try:
@@ -4090,6 +4092,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
                     "workouts_per_week",
                     "workout_type",
                     "food_pref",
+                    "allergies",
                     "remind_hour",
                     "remind_on",
                 )
@@ -4306,6 +4309,7 @@ class Profile(BaseModel):
     workouts_per_week: int = Field(2, ge=0, le=14)
     workout_type: Literal["mixed", "strength", "cardio"] = "mixed"
     food_pref: Literal["balanced", "high_protein", "low_sweet", "low_carb"] = "balanced"
+    allergies: str = Field("", max_length=500)
     use_ai_tuning: bool = True
     target_weight: float | None = Field(None, ge=30, le=300)
     pace: float = Field(0.5, ge=0.1, le=1.0)
@@ -4365,7 +4369,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
     clean_name = _sanitize_name(p.name or "", cur_u.get("name") or tu.get("first_name") or "")
     await arun(
         "UPDATE users SET name=?,sex=?,age=?,height=?,weight=?,start_weight=?,act=?,goal=?,"
-        "workouts_per_week=?,workout_type=?,food_pref=?,target_weight=?,pace=?,manual=?,"
+        "workouts_per_week=?,workout_type=?,food_pref=?,allergies=?,target_weight=?,pace=?,manual=?,"
         "kcal=?,p=?,f=?,c=?,remind_on=?,remind_hour=? WHERE id=?",
         (
             clean_name,
@@ -4379,6 +4383,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             p.workouts_per_week,
             p.workout_type,
             p.food_pref,
+            p.allergies.strip(),
             p.target_weight,
             p.pace,
             int(p.manual),
@@ -4713,7 +4718,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         raise HTTPException(400, "Сначала заполните профиль и расчёт КБЖУ")
     clean_prefs = re.sub(r"\s+", " ", r.prefs.strip())[:300]
     targets = {k: int(u.get(k) or 0) for k in ("kcal", "p", "f", "c")}
-    cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower()}, sort_keys=True).encode()).hexdigest()[:24]
+    cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower(), "allergies": (u.get("allergies") or "").strip().lower()}, sort_keys=True).encode()).hexdigest()[:24]
     cached = _cache_get(cache_key)
     if cached is not None:
         cached_result = json.loads(json.dumps(cached))
@@ -4727,10 +4732,13 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
             result = await ask_ai_weekly_plan(targets, clean_prefs, {
                 "goal": u.get("goal"), "food_pref": u.get("food_pref"),
                 "workouts_per_week": u.get("workouts_per_week"),
+                "allergies": u.get("allergies") or "",
             }, cache_key)
         except Exception as exc:
             log.warning("Weekly meal plan AI failed; using local fallback: %s", _err(exc))
             await adb_log("WARNING", "weekly_mealplan_fallback", _err(exc))
+            if (u.get("allergies")):
+                raise HTTPException(502, "Не удалось безопасно учесть указанные аллергии. Попробуйте позже или уточните список исключений.") from exc
             result = _local_weekly_mealplan_fallback(targets)
             _cache_set(cache_key, result)
         result["plan_source"] = mp_source
