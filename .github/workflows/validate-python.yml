@@ -15,4 +15,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile bot
-        run: python -m py_compile main.py
+        run: python -m py_compile main.py analytics.py
