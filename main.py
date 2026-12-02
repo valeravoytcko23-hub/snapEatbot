@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl
 import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
-from safe_logging import install_access_log_redaction, redact_request_target
+from safe_logging import csv_safe_cell, install_access_log_redaction, redact_request_target
 
 install_access_log_redaction()
 
@@ -3395,14 +3395,18 @@ async def on_addai_cmd(m: Message):
 
 
 async def _handle_chat_food_query(
-    m: Message, text_query: str = "", image_data_url: str = "", transcript_prefix: str = ""
+    m: Message, text_query: str = "", image_data_url: str = "", transcript_prefix: str = "",
+    pre_reserved_quota: tuple | None = None, flood_checked: bool = False,
 ):
     uid = m.from_user.id
-    if not check_flood(uid, "ai"):
+    if not flood_checked and not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
     u = await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
-    source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+    if pre_reserved_quota is None:
+        source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+    else:
+        source, period_month = pre_reserved_quota
     if not source:
         kb = (
             InlineKeyboardMarkup(
@@ -3496,48 +3500,80 @@ async def on_addfood_cb(cb: CallbackQuery):
         pass
 
 
+async def _reserve_chat_ai_quota(m: Message):
+    """Apply flood and AI quota checks before expensive media download/transcription."""
+    uid = int(m.from_user.id)
+    if not check_flood(uid, "ai"):
+        await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
+        return None
+    # Ensure first-time users exist before reserving quota in the database.
+    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
+    source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+    if not source:
+        kb = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🥗 Открыть тарифы", web_app=WebAppInfo(url=BASE_URL))]]
+            )
+            if BASE_URL else None
+        )
+        await m.answer(
+            f"Лимит бесплатных ИИ-запросов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте приложение или напишите {SUPPORT_HANDLE}.",
+            reply_markup=kb,
+        )
+        return None
+    return (source, period_month)
+
+
 @dp.message(F.voice)
 async def on_voice_msg(m: Message):
+    reservation = await _reserve_chat_ai_quota(m)
+    if reservation is None:
+        return
     try:
         file_info = await bot.get_file(m.voice.file_id)
         buf = await bot.download_file(file_info.file_path)
         audio_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
         transcript = await transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg")
     except Exception as e:
+        await asyncio.to_thread(refund_ai_quota, m.from_user.id, *reservation)
         log.warning("Voice handling error: %s", _err(e))
         await m.answer("⚠️ Не удалось распознать голосовое сообщение. Попробуйте продиктовать чётче или написать текстом.")
         return
-    await _handle_chat_food_query(m, text_query=transcript, transcript_prefix=transcript)
+    await _handle_chat_food_query(
+        m, text_query=transcript, transcript_prefix=transcript,
+        pre_reserved_quota=reservation, flood_checked=True,
+    )
 
 
 @dp.message(F.photo)
 async def on_photo_msg(m: Message):
-    ph = m.photo[-1]
+    reservation = await _reserve_chat_ai_quota(m)
+    if reservation is None:
+        return
     try:
+        ph = m.photo[-1]
         file_info = await bot.get_file(ph.file_id)
         buf = await bot.download_file(file_info.file_path)
+        img_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
+        if not img_bytes:
+            raise ValueError("⚠️ Фото повреждено или пустое.")
+        b64_str, mime_str = await asyncio.to_thread(compress_food_image_bytes, img_bytes)
+        if len(base64.b64decode(b64_str)) > MAX_IMAGE_BYTES:
+            raise ValueError("⚠️ Фото слишком большое после сжатия (максимум 3 МБ).")
+        b64_url = f"data:{mime_str};base64,{b64_str}"
+    except ValueError as e:
+        await asyncio.to_thread(refund_ai_quota, m.from_user.id, *reservation)
+        await m.answer(str(e))
+        return
     except Exception as e:
-        log.warning("Failed to download photo from Telegram: %s", _err(e))
-        await m.answer("⚠️ Не удалось скачать фото. Попробуйте отправить его ещё раз.")
+        await asyncio.to_thread(refund_ai_quota, m.from_user.id, *reservation)
+        log.warning("Failed to download/process photo from Telegram: %s", _err(e))
+        await m.answer("⚠️ Не удалось обработать фото. Попробуйте отправить его ещё раз.")
         return
-    img_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
-    if not img_bytes:
-        await m.answer("⚠️ Фото повреждено или пустое.")
-        return
-    b64_str, mime_str = await asyncio.to_thread(compress_food_image_bytes, img_bytes)
-    if len(base64.b64decode(b64_str)) > MAX_IMAGE_BYTES:
-        await m.answer("⚠️ Фото слишком большое после сжатия (максимум 3 МБ).")
-        return
-    b64_url = f"data:{mime_str};base64,{b64_str}"
-    await _handle_chat_food_query(m, text_query=(m.caption or "").strip(), image_data_url=b64_url)
-
-
-@dp.message(F.text & ~F.text.startswith("/"))
-async def on_text_food_msg(m: Message):
-    txt = (m.text or "").strip()
-    if len(txt) >= 2:
-        await _handle_chat_food_query(m, text_query=txt)
-
+    await _handle_chat_food_query(
+        m, text_query=(m.caption or "").strip(), image_data_url=b64_url,
+        pre_reserved_quota=reservation, flood_checked=True,
+    )
 
 async def _ping_self():
     keepalive_url = (os.getenv("KEEPALIVE_URL") or "").strip() or (f"{BASE_URL}/health" if BASE_URL else "")
@@ -5372,9 +5408,9 @@ async def admin_export_users_csv(init_data: str = "", x_init_data: str = Header(
     for r in rows:
         vals = [
             str(r.get("id") or ""),
-            '"' + str(r.get("username") or "").replace('"', '""') + '"',
-            '"' + str(r.get("name") or "").replace('"', '""') + '"',
-            str(r.get("goal") or ""),
+            csv_safe_cell(r.get("username")),
+            csv_safe_cell(r.get("name")),
+            csv_safe_cell(r.get("goal")),
             str(r.get("weight") or ""),
             str(r.get("target_weight") or ""),
             str(r.get("kcal") or ""),
@@ -5403,14 +5439,14 @@ async def admin_export_payments_csv(init_data: str = "", x_init_data: str = Head
     lines = ["charge_id,uid,username,item_id,stars,amount_rub,provider,status,ts"]
     for r in rows:
         vals = [
-            '"' + str(r.get("charge_id") or "").replace('"', '""') + '"',
+            csv_safe_cell(r.get("charge_id")),
             str(r.get("uid") or ""),
-            '"' + str(r.get("username") or "").replace('"', '""') + '"',
-            str(r.get("item_id") or ""),
+            csv_safe_cell(r.get("username")),
+            csv_safe_cell(r.get("item_id")),
             str(r.get("stars") or 0),
             str(r.get("amount_rub") or 0),
-            str(r.get("provider") or ""),
-            str(r.get("status") or ""),
+            csv_safe_cell(r.get("provider")),
+            csv_safe_cell(r.get("status")),
             str(r.get("ts") or 0),
         ]
         lines.append(",".join(vals))
@@ -5615,45 +5651,12 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 @app.get("/health")
 @app.head("/health")
 async def health():
-    db_ok = True
+    # Keep the unauthenticated readiness probe deliberately minimal.
     try:
         await arun("SELECT 1")
     except Exception:
-        db_ok = False
-    free_targets = _free_fallback_targets()
-    return {
-        "ok": db_ok,
-        "database": "postgresql" if db_ok else "error",
-        "webhook": bool(BASE_URL),
-        "gemini": bool(AI_KEY),
-        "ai_relay": bool(AI_RELAY_URL),
-        "ai_relay_url": _normalize_relay_ask_url(AI_RELAY_URL) if AI_RELAY_URL else "",
-        "ai_relay_models": (
-            {"text": AI_RELAY_TEXT_MODEL, "vision": AI_RELAY_VISION_MODEL}
-            if AI_RELAY_URL else {}
-        ),
-        "proxyapi": bool(PROXYAPI_API_KEY),
-        "proxyapi_priority": PROXYAPI_PRIORITY,
-        "proxyapi_models": PROXYAPI_MODELS if PROXYAPI_API_KEY else [],
-        "free_fallback": bool(free_targets),
-        "free_fallback_count": len(free_targets),
-        "free_fallback_models": [t[3] for t in free_targets],
-        "openai_fallback": bool(OPENAI_API_KEY),
-        "keepalive": (os.getenv("KEEPALIVE_ENABLED", "1") or "1").strip().lower() not in ("0", "false", "no", "off"),
-        "models": _model_candidates(),
-    }
-
-
-def _resolve_static_file(*candidates: str) -> Path:
-    base_dir = Path(__file__).resolve().parent
-    for name in candidates:
-        p1 = STATIC_DIR / name
-        if p1.is_file():
-            return p1
-        p2 = base_dir / name
-        if p2.is_file():
-            return p2
-    return STATIC_DIR / candidates[0]
+        return JSONResponse(status_code=503, content={"ok": False, "database": "error"})
+    return {"ok": True, "database": "postgresql"}
 
 
 @app.head("/")
