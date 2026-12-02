@@ -1470,53 +1470,53 @@ async def _call_openai_compatible(
             await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
             raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
         if r.status_code in (400, 422) and "response_format" in payload:
-                err_lower = (r.text or "").lower()
-                if any(marker in err_lower for marker in ("response_format", "json_object", "json mode", "structured output")):
-                    log.info("%s does not support JSON response_format; retrying once with JSON-only prompt", provider_name)
-                    payload.pop("response_format", None)
-                    try:
-                        r = await cl.post(clean_url, headers=headers, json=payload)
-                    except Exception as e:
-                        raise RuntimeError(f"{provider_name} сеть после JSON fallback: {type(e).__name__}")
-            if r.status_code >= 400:
-                err_snippet = _err(r.text[:240])
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
-                await adb_log(
-                    "WARNING",
-                    "ai_oai_http_err",
-                    f"{provider_name} {r.status_code} ({'vision' if has_image else 'text'}): {err_snippet}",
-                )
-                raise RuntimeError(f"{provider_name} {r.status_code}: {err_snippet}")
+            err_lower = (r.text or "").lower()
+            if any(marker in err_lower for marker in ("response_format", "json_object", "json mode", "structured output")):
+                log.info("%s does not support JSON response_format; retrying once with JSON-only prompt", provider_name)
+                payload.pop("response_format", None)
+                try:
+                    r = await cl.post(clean_url, headers=headers, json=payload)
+                except Exception as e:
+                    raise RuntimeError(f"{provider_name} сеть после JSON fallback: {type(e).__name__}")
 
-            try:
-                data = r.json()
-            except Exception:
-                raise RuntimeError(f"{provider_name} вернул некорректный JSON")
-            choices = data.get("choices") or []
-            if not choices:
-                raise RuntimeError(f"{provider_name} вернул пустой список choices")
-            choice = choices[0] or {}
-            if choice.get("finish_reason") == "length":
-                raise RuntimeError(f"{provider_name} обрезал ответ по лимиту max_tokens")
-            msg_obj = choice.get("message") or {}
-            raw_content = msg_obj.get("content")
-            if isinstance(raw_content, list):
-                txt = "".join(seg.get("text", "") for seg in raw_content if isinstance(seg, dict)).strip()
-            else:
-                txt = (raw_content or "").strip()
-            if not txt:
-                txt = (msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
-            if not txt:
-                raise RuntimeError(f"{provider_name} вернул пустой ответ")
-            _extract_json_obj(txt)
-            mode = "vision" if has_image else "text"
-            _record_ai_success(provider_name, model, mode)
-            usage = data.get("usage") or {}
-            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-            await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
-            return txt
+        if r.status_code >= 400:
+            err_snippet = _err(r.text[:240])
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+            await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+            await adb_log(
+                "WARNING",
+                "ai_oai_http_err",
+                f"{provider_name} {r.status_code} ({'vision' if has_image else 'text'}): {err_snippet}",
+            )
+            raise RuntimeError(f"{provider_name} {r.status_code}: {err_snippet}")
 
+        try:
+            data = r.json()
+        except Exception:
+            raise RuntimeError(f"{provider_name} вернул некорректный JSON")
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"{provider_name} вернул пустой список choices")
+        choice = choices[0] or {}
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError(f"{provider_name} обрезал ответ по лимиту max_tokens")
+        msg_obj = choice.get("message") or {}
+        raw_content = msg_obj.get("content")
+        if isinstance(raw_content, list):
+            txt = "".join(seg.get("text", "") for seg in raw_content if isinstance(seg, dict)).strip()
+        else:
+            txt = (raw_content or "").strip()
+        if not txt:
+            txt = (msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
+        if not txt:
+            raise RuntimeError(f"{provider_name} вернул пустой ответ")
+        _extract_json_obj(txt)
+        mode = "vision" if has_image else "text"
+        _record_ai_success(provider_name, model, mode)
+        usage = data.get("usage") or {}
+        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+        await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
+        return txt
     raise RuntimeError(f"{provider_name}: исчерпаны попытки")
 
 
