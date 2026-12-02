@@ -29,6 +29,19 @@ jobs:
           Path("/tmp/snapeat-miniapp.js").write_text(inline_scripts[-1], encoding="utf-8")
           PY
           node --check /tmp/snapeat-miniapp.js
+      - name: Check Admin Panel JavaScript syntax
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          source = Path("static/admin.html").read_text(encoding="utf-8")
+          scripts = re.findall(r"<script(?:\\s[^>]*)?>(.*?)</script>", source, re.S)
+          inline_scripts = [script for script in scripts if script.strip()]
+          if not inline_scripts:
+              raise SystemExit("No inline Admin Panel script found")
+          Path("/tmp/snapeat-admin.js").write_text(inline_scripts[-1], encoding="utf-8")
+          PY
+          node --check /tmp/snapeat-admin.js
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Check dependency consistency

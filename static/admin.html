@@ -45,7 +45,7 @@
     }
 
     .wrap {
-      max-width: 780px;
+      max-width: 1360px;
       margin: 0 auto;
       padding: 12px 14px calc(92px + env(safe-area-inset-bottom, 0px));
     }
@@ -286,6 +286,8 @@
   <script>
     let TAB = "stats";
     let STATS = null;
+    let FINANCE_DATA = null;
+    let FINANCE_PERIOD = "month";
     let USERS_DATA = { total: 0, users: [] };
     let USER_FILTER = "all";
     let USER_QUERY = "";
@@ -299,6 +301,7 @@
     let LOG_QUERY = "";
     let AI_HEALTH = null;
     let AI_USAGE = null;
+    let AI_SETTINGS = null;
     let AI_TEST_RES = null;
     let BROADCAST_JOB = null;
     let BROADCAST_PREVIEW_CNT = null;
@@ -433,6 +436,7 @@
         if (t === "stats") await loadStats();
         else if (t === "users") await loadUsers();
         else if (t === "payments") await loadPayments();
+        else if (t === "finance") await loadFinance();
         else if (t === "requests") await loadRequests();
         else if (t === "promos") await loadPromos();
         else if (t === "broadcast") await loadBroadcastPreview();
@@ -464,9 +468,14 @@
       const days = num(document.getElementById("actDays")?.value, 30);
       const amount = num(document.getElementById("actAmount")?.value, 10);
       const notify = Boolean(document.getElementById("actNotify")?.checked ?? true);
+      const payload = { target, action, days, amount, notify };
+      if (action === "set_ai_limits") {
+        payload.free_limit = num(document.getElementById("actFreeLimit")?.value, 5);
+        payload.pro_limit = num(document.getElementById("actProLimit")?.value, 40);
+      }
       const res = await api("/api/admin/users/action", {
         method: "POST",
-        body: JSON.stringify({ target, action, days, amount, notify })
+        body: JSON.stringify(payload)
       });
       toast("Действие выполнено");
       if (res.user) {
@@ -474,6 +483,12 @@
       }
       await loadUsers();
       await loadStats(1);
+    }
+
+    async function loadFinance(period = FINANCE_PERIOD) {
+      FINANCE_PERIOD = period;
+      FINANCE_DATA = await api(`/api/admin/finance?period=${encodeURIComponent(period)}`);
+      render();
     }
 
     async function loadPayments() {
@@ -539,10 +554,12 @@
       const reward_value = num(document.getElementById("prVal")?.value, 30);
       const max_uses = num(document.getElementById("prUses")?.value, 10);
       const valid_hours = num(document.getElementById("prHours")?.value, 0);
+      const new_users_only = Boolean(document.getElementById("prNewUsersOnly")?.checked);
+      const personal_uid = num(document.getElementById("prPersonalUid")?.value, 0);
       if (code.length < 2) return toast("Введите промокод от 2 символов");
       await api("/api/admin/promos", {
         method: "POST",
-        body: JSON.stringify({ code, reward_type, reward_value, max_uses, valid_hours })
+        body: JSON.stringify({ code, reward_type, reward_value, max_uses, valid_hours, new_users_only, personal_uid })
       });
       toast(`Промокод ${code} создан`);
       await loadPromos();
@@ -564,23 +581,48 @@
       const aud = document.getElementById("bcAudience")?.value || "all";
       const p = await api(`/api/admin/broadcast/preview?audience=${encodeURIComponent(aud)}`);
       BROADCAST_PREVIEW_CNT = p.count;
-      const st = await api("/api/admin/broadcast/status");
-      BROADCAST_JOB = st.job || null;
-      render();
+      const countNode = document.getElementById("bcRecipientCount");
+      if (countNode) countNode.textContent = String(BROADCAST_PREVIEW_CNT);
+    }
+
+    function getBroadcastPayload() {
+      return {
+        audience: document.getElementById("bcAudience")?.value || "all",
+        message: (document.getElementById("bcMessage")?.value || "").trim(),
+        photo_url: (document.getElementById("bcPhoto")?.value || "").trim(),
+        button_text: (document.getElementById("bcButtonText")?.value || "").trim(),
+        button_url: (document.getElementById("bcButtonUrl")?.value || "").trim(),
+        scheduled_at: document.getElementById("bcSchedule")?.value ? Math.floor(new Date(document.getElementById("bcSchedule").value).getTime() / 1000) : 0
+      };
+    }
+
+    function renderBroadcastPreview() {
+      const p = getBroadcastPayload();
+      const node = document.getElementById("bcPreview");
+      if (!node) return;
+      node.innerHTML = (p.photo_url ? "<img src='" + esc(p.photo_url) + "' alt='Предпросмотр фото' style='max-width:180px;max-height:120px;object-fit:cover;border-radius:10px;display:block;' />" : "") +
+        "<div style='white-space:pre-wrap;margin-top:6px;'>" + esc(p.message || "Текст сообщения появится здесь") + "</div>" +
+        (p.button_text && p.button_url ? "<div class='pill accent' style='display:inline-flex;margin-top:8px;'>" + esc(p.button_text) + " ↗</div>" : "");
+    }
+
+    async function testBroadcast() {
+      const payload = getBroadcastPayload();
+      if (payload.message.length < 3) return toast("Введите текст рассылки");
+      await api("/api/admin/broadcast/test", { method: "POST", body: JSON.stringify(payload) });
+      toast("Тест отправлен в личный чат администратора");
     }
 
     async function startBroadcast() {
-      const audience = document.getElementById("bcAudience")?.value || "all";
-      const message = (document.getElementById("bcMessage")?.value || "").trim();
-      if (message.length < 3) return toast("Введите текст рассылки");
+      const payload = getBroadcastPayload();
+      if (payload.message.length < 3) return toast("Введите текст рассылки");
       const res = await api("/api/admin/broadcast", {
         method: "POST",
-        body: JSON.stringify({ audience, message })
+        body: JSON.stringify(payload)
       });
       BROADCAST_JOB = res.job;
-      toast("Рассылка запущена в фоне");
+      toast(res.job.status === "scheduled" ? "Рассылка запланирована" : "Рассылка запущена в фоне");
       render();
-      pollBroadcast(res.job_id);
+      if (res.job.status === "running") pollBroadcast(res.job_id);
     }
 
     function pollBroadcast(jobId) {
@@ -602,11 +644,31 @@
     async function loadAiHealth() {
       const results = await Promise.allSettled([
         api("/api/admin/ai-health"),
-        api("/api/admin/ai-usage")
+        api("/api/admin/ai-usage"),
+        api("/api/admin/ai-settings")
       ]);
       if (results[0].status === "fulfilled") AI_HEALTH = results[0].value;
       if (results[1].status === "fulfilled") AI_USAGE = results[1].value;
+      if (results[2].status === "fulfilled") AI_SETTINGS = results[2].value;
       render();
+    }
+
+    async function saveAiSettings() {
+      const payload = {
+        free_monthly_limit: num(document.getElementById("aiFreeLimit")?.value, 5),
+        pro_daily_limit: num(document.getElementById("aiProDaily")?.value, 40),
+        pro_monthly_cap: num(document.getElementById("aiProMonthly")?.value, 100),
+        ai_enabled: Boolean(document.getElementById("aiEnabled")?.checked),
+        vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
+        mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked),
+        input_cost_usd_per_1m: num(document.getElementById("aiInputRate")?.value, 0),
+        output_cost_usd_per_1m: num(document.getElementById("aiOutputRate")?.value, 0),
+        text_model: (document.getElementById("aiTextModel")?.value || "").trim(),
+        vision_model: (document.getElementById("aiVisionModel")?.value || "").trim()
+      };
+      await api("/api/admin/ai-settings", { method: "POST", body: JSON.stringify(payload) });
+      toast("Настройки AI сохранены");
+      await loadAiHealth();
     }
 
     async function runAiTest() {
@@ -650,6 +712,7 @@
         ["stats", "📊 Статистика"],
         ["users", "👥 Пользователи"],
         ["payments", "💳 Платежи"],
+        ["finance", "💰 Финансы"],
         ["requests", `📩 Запросы${STATS && STATS.open_requests ? ` (${STATS.open_requests})` : ""}`],
         ["promos", "🎟️ Промокоды"],
         ["broadcast", "📣 Рассылка"],
@@ -740,8 +803,12 @@
             <div class="row-tight" style="margin-top:8px;">
               ${[
                 ["all", "Все"],
-                ["pro", "PRO"],
+                ["pro", "Premium"],
+                ["free", "Free"],
                 ["credits", "С кредитами"],
+                ["expiring_7d", "Истекает 7д"],
+                ["new_7d", "Новые 7д"],
+                ["blocked", "Заблокированы"],
                 ["active_24h", "Активны 24ч"],
                 ["inactive_7d", "Неактивны 7д"],
                 ["inactive_30d", "Неактивны 30д"],
@@ -755,7 +822,8 @@
                 <div>
                   <h3 class="h3" style="margin:0;">${esc(det.user.name || "Без имени")} ${det.user.username ? `(@${esc(det.user.username)})` : ""} · <span class="mono">ID ${det.user.id}</span></h3>
                   <div class="sub">
-                    ${det.user.is_pro ? `<span class="pill gold">👑 PRO (${det.user.pro_days_left} дн.)</span>` : `<span class="pill">Free</span>`}
+                    ${det.user.is_pro ? `<span class="pill gold">👑 Premium (${det.user.pro_days_left} дн.)</span>` : (det.user.subscription_status === "expired" ? `<span class="pill danger">Подписка истекла</span>` : `<span class="pill">Free</span>`)}
+                    ${det.user.is_blocked ? '<span class="pill danger">Заблокирован</span>' : '<span class="pill accent">Активен</span>'}
                     <span class="pill accent">+ИИ: ${det.user.extra_ai_credits}</span>
                     <span class="pill blue">Рационы: ${det.user.mealplan_credits}</span>
                     <span class="pill">Записей: ${det.entries_count}</span>
@@ -765,20 +833,43 @@
               </div>
 
               <div class="row" style="margin-top:10px;gap:8px;">
-                <div class="f1"><label>Дней PRO</label><input id="actDays" type="number" value="30" /></div>
+                <div class="f1"><label>Дней Premium</label><input id="actDays" type="number" min="1" max="3650" value="30" /></div>
                 <div class="f1"><label>Кол-во кредитов</label><input id="actAmount" type="number" value="10" /></div>
+              </div>
+              <div class="row" style="margin-top:8px;gap:8px;">
+                <div class="f1"><label>Лимит AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : det.user.default_free_ai_limit}" /></div>
+                <div class="f1"><label>Лимит AI Premium / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : det.user.default_pro_ai_limit}" /></div>
               </div>
               <label style="display:flex;align-items:center;gap:6px;margin-top:8px;">
                 <input id="actNotify" type="checkbox" checked style="width:auto;margin:0;" /> Уведомить пользователя в боте
               </label>
               <div class="row-tight" style="margin-top:10px;">
-                <button class="btn sm gold" onclick="runUserAction('${det.user.id}', 'grant_pro')">👑 Выдать PRO</button>
+                <button class="btn sm gold" onclick="runUserAction('${det.user.id}', 'grant_pro')">👑 Выдать / продлить Premium</button>
                 <button class="btn sm danger" onclick="runUserAction('${det.user.id}', 'revoke_pro')">Снять PRO</button>
                 <button class="btn sm" onclick="runUserAction('${det.user.id}', 'add_credits')">+ИИ кредиты</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'add_mealplan')">+Билет рациона</button>
-                <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс лимитов</button>
+                <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс квот</button>
+                <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'set_ai_limits')">Сохранить AI-лимиты</button>
+                ${det.user.is_blocked ? "<button class='btn sm' onclick=\"runUserAction('" + det.user.id + "', 'unblock_user')\">Разблокировать</button>" : "<button class='btn sm danger' onclick=\"if(confirm('Заблокировать пользователя?'))runUserAction('" + det.user.id + "', 'block_user')\">Заблокировать</button>"}
               </div>
 
+              <div class="item-row" style="margin-top:12px;">
+                <div class="row-tight">
+                  <span class="pill">Регистрация: ${fmtTs(det.user.created_at)}</span>
+                  <span class="pill accent">Использует: ${num(det.user.days_using)} дн.</span>
+                  <span class="pill">Последний AI: ${fmtTs(det.last_ai_ts)}</span>
+                </div>
+                <div class="sub" style="margin-top:8px;"><b>Использование AI по источникам</b></div>
+                ${(det.ai_activity || []).map(x => `<div class="row sub"><span>${esc(x.src)}</span><b>${num(x.calls)} · ${fmtTs(x.last_ts)}</b></div>`).join("") || `<div class="sub">Нет записей AI-активности</div>`}
+                <div class="sub" style="margin-top:8px;"><b>Токены и стоимость AI</b> · ${num(det.ai_usage_total?.calls)} выз. · ${num(det.ai_usage_total?.tokens).toLocaleString("ru-RU")} ток. · ${num(det.ai_usage_total?.estimated_cost_usd).toFixed(5)}</div>
+                ${(det.ai_usage || []).map(x => `<div class="row sub"><span>${esc(x.task)}</span><b>${num(x.calls)} выз. · ${num(x.tokens)} ток. · ${num(x.estimated_cost_usd).toFixed(5)}</b></div>`).join("") || `<div class="sub">Нет детальной AI-телеметрии</div>`}
+              </div>
+              <div class="item-row"><b>История промокодов</b>
+                ${(det.promo_history || []).map(x => `<div class="sub mono">${esc(x.code)} · ${esc(x.reward_type || "промокод")} +${num(x.reward_value)} · ${fmtTs(x.redeemed_at)}</div>`).join("") || `<div class="sub">Промокоды не активировались</div>`}
+              </div>
+              <div class="item-row"><b>История действий администратора</b>
+                ${(det.admin_actions || []).map(x => `<div class="sub mono">${fmtTs(x.ts)} · admin ${esc(x.admin_id)} · ${esc(x.action)} · ${esc(x.details || "")}</div>`).join("") || `<div class="sub">Действий пока нет</div>`}
+              </div>
               ${(det.payments || []).length ? `
                 <div style="margin-top:12px;">
                   <div class="sub"><b>Последние платежи:</b></div>
@@ -798,16 +889,34 @@
                     <span class="mono sub" style="display:inline;">#${u.id}</span>
                   </div>
                   <div class="row-tight">
-                    ${u.is_pro ? `<span class="pill gold">PRO ${u.pro_days_left}д</span>` : `<span class="pill">Free</span>`}
+                    ${u.is_pro ? `<span class="pill gold">Premium ${u.pro_days_left}д</span>` : (u.subscription_status === "expired" ? `<span class="pill danger">Истекла</span>` : `<span class="pill">Free</span>`)}
                     <span class="pill accent">ИИ +${u.extra_ai_credits}</span>
                     <button class="btn sm secondary" onclick="inspectUser(${u.id})">Карточка</button>
                   </div>
                 </div>
-                <div class="sub">Активность: ${fmtTs(u.last_seen)} · Цель: ${esc(u.goal || "—")} · Ккал: ${esc(u.kcal || "—")} · Реф: ${num(u.ref_count)}</div>
+                <div class="sub">Регистрация: ${fmtTs(u.created_at)} · Использует: ${num(u.days_using)} дн. · Активность: ${fmtTs(u.last_seen)} · Цель: ${esc(u.goal || "—")} · Ккал: ${esc(u.kcal || "—")} · Реф: ${num(u.ref_count)}</div>
               </div>
             `).join("") || `<p class="sub">Пользователи не найдены</p>`}
           </div>
         `;
+        return;
+      }
+
+      if (TAB === "finance") {
+        const f = FINANCE_DATA;
+        if (!f) { app.innerHTML = topBar + "<div class='card'><div class='loader'><div class='spinner'></div><div>Загрузка финансов...</div></div></div>"; return; }
+        const maxRevenue = Math.max(1, ...(f.trend || []).map(x => num(x.revenue_rub)));
+        const trendHtml = (f.trend || []).map(x => { const h = Math.max(5, Math.round(num(x.revenue_rub) / maxRevenue * 100)); return "<div class='bar-col'><div class='mono' style='font-size:9px;color:var(--muted)'>" + (num(x.revenue_rub)>0?Math.round(num(x.revenue_rub)):"") + "</div><div class='bar-fill' style='height:" + h + "%;background:var(--gold)'></div><div class='mono' style='font-size:9px;color:var(--muted);margin-top:4px'>" + esc(x.month) + "</div></div>"; }).join("");
+        app.innerHTML = topBar + "<div class='card-emerald'><div class='row' style='flex-wrap:wrap'><div><h2 class='title'>Финансовая аналитика</h2><div class='sub'>Период: " + f.period_days + " дней</div></div><div class='row-tight'><button class='pill' onclick=\"loadFinance('day')\">День</button><button class='pill' onclick=\"loadFinance('week')\">Неделя</button><button class='pill' onclick=\"loadFinance('month')\">Месяц</button><button class='pill' onclick=\"loadFinance('year')\">Год</button></div></div>" +
+          "<div class='kpi-grid' style='margin-top:12px'>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Выручка</div><div class='kpi-val' style='color:var(--gold)'>" + Math.round(num(f.revenue_rub)).toLocaleString('ru-RU') + " ₽</div><div class='kpi-sub'>Net: " + Math.round(num(f.net_revenue_rub)) + " ₽</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Telegram Stars</div><div class='kpi-val'>" + num(f.revenue_stars).toLocaleString('ru-RU') + " ⭐</div><div class='kpi-sub'>Возвраты: " + Math.round(num(f.refunds_rub)) + " ₽</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Успешные платежи</div><div class='kpi-val'>" + num(f.payments.succeeded) + "</div><div class='kpi-sub'>Всего: " + num(f.payments.total) + "</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Ошибки / отмены</div><div class='kpi-val'>" + num(f.payments.failed) + " / " + num(f.payments.canceled) + "</div><div class='kpi-sub'>Возвраты: " + num(f.payments.refunded) + "</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Активные Premium</div><div class='kpi-val' style='color:var(--gold)'>" + num(f.active_subscriptions) + "</div><div class='kpi-sub'>Истекают за 7 дней: " + num(f.expiring_subscriptions) + "</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Конверсия Premium</div><div class='kpi-val'>" + num(f.premium_conversion_pct) + "%</div><div class='kpi-sub'>Средний доход на пользователя: " + num(f.average_revenue_per_user) + " ₽</div></div></div></div>" +
+          "<div class='card'><h3 class='h3'>Динамика платежей за 12 месяцев</h3><div class='bar-chart'>" + (trendHtml || "<div class='sub'>Платежей за период нет</div>") + "</div><div class='sub' style='margin-top:12px'>" + esc(f.note || '') + "</div></div>" +
+          "<div class='card'><h3 class='h3'>Состояние подписок</h3><div class='row-tight'><span class='pill gold'>Активные: " + num(f.active_subscriptions) + "</span><span class='pill'>Истекают: " + num(f.expiring_subscriptions) + "</span><span class='pill'>Истекли: " + num(f.expired_subscriptions) + "</span></div></div>";
         return;
       }
 
@@ -914,6 +1023,10 @@
               <div class="f1"><label>Макс. активаций</label><input id="prUses" type="number" value="50" /></div>
               <div class="f1"><label>Срок (часов, 0=бесср.)</label><input id="prHours" type="number" value="0" /></div>
             </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="prNewUsersOnly" type="checkbox" style="width:auto;margin:0;" /> Только новые пользователи (первые 7 дней)</label>
+              <div class="f1"><label>Персонально для Telegram ID (0 = для всех)</label><input id="prPersonalUid" type="number" min="0" value="0" /></div>
+            </div>
             <button class="btn" style="margin-top:12px;" onclick="createPromo()">Создать промокод</button>
           </div>
 
@@ -929,7 +1042,8 @@
                     <button class="btn sm danger" onclick="deletePromo(${jsArg(p.code)})">✕</button>
                   </div>
                 </div>
-                <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}</div>
+                <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}${p.new_users_only ? " · Только новые" : ""}${num(p.personal_uid) ? " · ID " + num(p.personal_uid) : ""}</div>
+                <div class="sub">Активаций: ${num(p.used_count)} · Привлечено: ${num(p.redeemers)} · Выручка после активации: ${num(p.revenue_rub).toFixed(2)} ₽ / ${num(p.revenue_stars)} ⭐</div>
               </div>
             `).join("") || `<p class="sub">Промокодов пока нет</p>`}
           </div>
@@ -947,22 +1061,36 @@
                 <label>Аудитория</label>
                 <select id="bcAudience" onchange="loadBroadcastPreview()">
                   <option value="all">Все пользователи</option>
-                  <option value="pro">Только активные PRO</option>
+                  <option value="pro">Только Premium</option>
                   <option value="free">Только Free</option>
+                  <option value="inactive_7d">Неактивные 7 дней</option>
+                  <option value="inactive_30d">Неактивные 30 дней</option>
+                  <option value="new_7d">Новые 7 дней</option>
+                  <option value="expiring_7d">Premium истекает за 7 дней</option>
                 </select>
               </div>
               <div style="padding-top:22px;">
-                <span class="pill accent">Получателей: ${BROADCAST_PREVIEW_CNT != null ? BROADCAST_PREVIEW_CNT : "—"}</span>
+                <span class="pill accent">Получателей: <span id="bcRecipientCount">${BROADCAST_PREVIEW_CNT != null ? BROADCAST_PREVIEW_CNT : "—"}</span></span>
               </div>
             </div>
             <label>Текст сообщения</label>
-            <textarea id="bcMessage" rows="4" placeholder="Введите текст рассылки..."></textarea>
-            <button class="btn gold" style="margin-top:12px;" onclick="startBroadcast()">Запустить рассылку</button>
+            <textarea id="bcMessage" rows="4" placeholder="Введите текст рассылки..." oninput="renderBroadcastPreview()"></textarea>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Запланировать на (пусто = сразу)</label><input id="bcSchedule" type="datetime-local" /></div>
+              <div class="f1"><label>Фото URL (необязательно)</label><input id="bcPhoto" placeholder="https://..." oninput="renderBroadcastPreview()" /></div>
+              <div class="f1"><label>Текст кнопки</label><input id="bcButtonText" placeholder="Например: Открыть предложение" oninput="renderBroadcastPreview()" /></div>
+              <div class="f1"><label>Ссылка кнопки</label><input id="bcButtonUrl" placeholder="https://..." oninput="renderBroadcastPreview()" /></div>
+            </div>
+            <div class="item-row" style="margin-top:10px;"><b>Предпросмотр</b><div id="bcPreview" class="sub" style="margin-top:6px;white-space:pre-wrap;">Текст сообщения появится здесь</div></div>
+            <div class="row-tight" style="margin-top:10px;">
+              <button class="btn secondary" onclick="testBroadcast()">Тест админу</button>
+              <button class="btn gold" onclick="startBroadcast()">Запустить рассылку</button>
+            </div>
 
             ${j ? `
               <div class="item-row" style="margin-top:12px;">
-                <div class="row"><b>Статус: ${esc(j.status)}</b><span class="mono">${num(j.processed)}/${num(j.total)}</span></div>
-                <div class="sub mono">Отправлено: ${num(j.sent)} · Ошибок: ${num(j.failed)}</div>
+                <div class="row"><b>Статус: ${esc(j.status === "scheduled" ? "Запланирована" : j.status)}</b><span class="mono">${num(j.processed)}/${num(j.total)}</span></div>
+                <div class="sub mono">Отправлено: ${num(j.sent)} · Ошибок: ${num(j.failed)} · Заблокировали бота: ${num(j.blocked)}</div>
               </div>
             ` : ""}
           </div>
@@ -972,6 +1100,7 @@
 
       if (TAB === "ai") {
         const h = AI_HEALTH || {};
+        const cfg = AI_SETTINGS || {};
         const t = AI_TEST_RES;
         app.innerHTML = topBar + `
           <div class="card-emerald">
@@ -988,6 +1117,30 @@
             ${h.last_error ? `<div class="sub mono" style="color:var(--danger);">Последняя ошибка: ${esc(h.last_error.provider)} · ${esc(h.last_error.error)} · ${fmtTs(h.last_error.ts)}</div>` : ""}
           </div>
 
+          <div class="card">
+            <div class="row"><h3 class="h3" style="margin:0;">Управление AI и лимитами</h3><span class="pill gold">Глобальные настройки</span></div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Free · запросов в месяц</label><input id="aiFreeLimit" type="number" min="0" max="10000" value="${num(cfg.free_monthly_limit, 5)}" /></div>
+              <div class="f1"><label>Premium · запросов в день</label><input id="aiProDaily" type="number" min="0" max="10000" value="${num(cfg.pro_daily_limit, 40)}" /></div>
+              <div class="f1"><label>Premium · запросов в месяц</label><input id="aiProMonthly" type="number" min="0" max="100000" value="${num(cfg.pro_monthly_cap, 100)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Цена входа · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m, 0)}" /></div>
+              <div class="f1"><label>Цена выхода · USD / 1 млн токенов</label><input id="aiOutputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.output_cost_usd_per_1m, 0)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Модель текстовых запросов</label><input id="aiTextModel" value="${esc(cfg.text_model || "")}" maxlength="120" /></div>
+              <div class="f1"><label>Модель Vision / фото</label><input id="aiVisionModel" value="${esc(cfg.vision_model || "")}" maxlength="120" /></div>
+            </div>
+            <div class="row-tight" style="margin-top:10px;">
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiEnabled" type="checkbox" ${cfg.ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Все AI-функции</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="visionEnabled" type="checkbox" ${cfg.vision_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Vision / фото</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="mealplanAIEnabled" type="checkbox" ${cfg.mealplan_ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> AI-рационы</label>
+            </div>
+            <div class="sub" style="margin-top:8px;">Изменения сохраняются в PostgreSQL и применяются без перезапуска сервиса. Индивидуальные лимиты пользователя имеют приоритет над глобальными. Стоимость считается оценочно по указанным смешанным тарифам.</div>
+            <button class="btn gold" style="margin-top:10px;" onclick="saveAiSettings()">Сохранить настройки AI</button>
+          </div>
+
           <div class="card-emerald">
             <div class="row"><h3 class="h3" style="margin:0;">Расход ИИ за 30 дней</h3><button class="btn sm secondary" onclick="loadAiHealth()">↻ Обновить</button></div>
             ${AI_USAGE ? `
@@ -1000,8 +1153,13 @@
               <div class="item-row"><b>${num(AI_USAGE.calls_30d)} запросов · ${num(AI_USAGE.avg_ms_30d)} мс</b><div class="sub">Количество и среднее время за 30 дней</div></div>
               <div class="sub" style="margin-top:8px;">Вход: ${num(AI_USAGE.prompt_tokens_30d).toLocaleString("ru-RU")} · Выход: ${num(AI_USAGE.completion_tokens_30d).toLocaleString("ru-RU")} · Ошибки: ${num(AI_USAGE.errors_30d)}</div>
               <div class="sub">Кэш: ${num(AI_USAGE.cache_hits_since_restart)} попаданий / ${num(AI_USAGE.cache_misses_since_restart)} промахов · эффективность ${num(AI_USAGE.cache_hit_rate_pct)}%</div>
+              <div class="row-tight" style="margin-top:8px;">
+                <span class="pill gold">Сегодня: ${num(AI_USAGE.estimated_cost_today_usd).toFixed(4)}</span>
+                <span class="pill gold">30 дней: ${num(AI_USAGE.estimated_cost_30d_usd).toFixed(4)}</span>
+                <span class="pill">Среднее на пользователя: ${num(AI_USAGE.average_cost_per_user_usd).toFixed(5)}</span>
+              </div>
               <div class="sub" style="margin-top:8px;">Free: ${num(AI_USAGE.free_monthly_limit)} платных AI-запросов в месяц. Первый бесплатный рацион рассчитывается локально — без расхода токенов.</div>
-              ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз.</b></div>`).join("")}
+              ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз. · ${num(x.estimated_cost_usd).toFixed(4)}</b></div>`).join("")}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
           </div>
 

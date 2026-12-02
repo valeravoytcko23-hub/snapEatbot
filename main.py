@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -27,7 +28,7 @@ from analytics import build_analytics
 
 install_access_log_redaction()
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -278,6 +279,94 @@ _ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
 _ai_cache: dict[str, tuple[float, object]] = {}
 _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
+_ADMIN_RUNTIME_SETTINGS = {}
+_current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
+_ADMIN_RUNTIME_SETTINGS_LOCK = threading.Lock()
+_ADMIN_SETTING_DEFAULTS = {
+    "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+    "pro_daily_limit": pro_daily_limit,
+    "pro_monthly_cap": global_pro_month_cap,
+    "ai_enabled": True,
+    "vision_enabled": True,
+    "mealplan_ai_enabled": True,
+    "input_cost_usd_per_1m": 0.0,
+    "output_cost_usd_per_1m": 0.0,
+    "text_model": AI_RELAY_TEXT_MODEL,
+    "vision_model": AI_RELAY_VISION_MODEL,
+}
+
+
+def _get_admin_setting(key: str, default=None):
+    with _ADMIN_RUNTIME_SETTINGS_LOCK:
+        return _ADMIN_RUNTIME_SETTINGS.get(key, _ADMIN_SETTING_DEFAULTS.get(key, default))
+
+
+def _get_admin_int_setting(key: str, default: int) -> int:
+    try:
+        return max(0, int(_get_admin_setting(key, default)))
+    except (TypeError, ValueError):
+        return max(0, int(default))
+
+
+def _get_admin_float_setting(key: str, default: float = 0.0) -> float:
+    try:
+        return max(0.0, float(_get_admin_setting(key, default)))
+    except (TypeError, ValueError):
+        return max(0.0, float(default))
+
+
+def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
+    value = _get_admin_setting(key, default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_admin_runtime_settings():
+    rows = run("SELECT key, value FROM admin_settings")
+    loaded = dict(_ADMIN_SETTING_DEFAULTS)
+    bool_keys = {"ai_enabled", "vision_enabled", "mealplan_ai_enabled"}
+    float_keys = {"input_cost_usd_per_1m", "output_cost_usd_per_1m"}
+    string_keys = {"text_model", "vision_model"}
+    for row in rows:
+        key = str(row.get("key") or "")
+        if key not in _ADMIN_SETTING_DEFAULTS:
+            continue
+        raw = row.get("value")
+        if key in bool_keys:
+            loaded[key] = str(raw).strip().lower() in ("1", "true", "yes", "on")
+        elif key in string_keys:
+            loaded[key] = str(raw or _ADMIN_SETTING_DEFAULTS[key])[:120]
+        elif key in float_keys:
+            try:
+                loaded[key] = max(0.0, float(raw))
+            except (TypeError, ValueError):
+                continue
+        else:
+            try:
+                loaded[key] = max(0, int(raw))
+            except (TypeError, ValueError):
+                continue
+    with _ADMIN_RUNTIME_SETTINGS_LOCK:
+        _ADMIN_RUNTIME_SETTINGS.clear()
+        _ADMIN_RUNTIME_SETTINGS.update(loaded)
+
+
+def _save_admin_runtime_settings(values: dict, admin_id: int):
+    now_ts = int(time.time())
+    allowed = set(_ADMIN_SETTING_DEFAULTS)
+    for key, value in values.items():
+        if key not in allowed:
+            continue
+        stored = "1" if value is True else "0" if value is False else (str(float(value)) if isinstance(value, float) else str(value)[:120] if key in {"text_model", "vision_model"} else str(int(value)))
+        run(
+            "INSERT INTO admin_settings(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by",
+            (key, stored, now_ts, int(admin_id)),
+        )
+    _load_admin_runtime_settings()
+
+
 _admin_stats_cache: tuple[float, dict] | None = None
 _ai_usage_admin_cache: tuple[float, dict] | None = None
 
@@ -507,6 +596,9 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_subscribed INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_prompt_shown INT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_ai_limit_override INT DEFAULT -1")
 
     run(
         """CREATE TABLE IF NOT EXISTS entries(
@@ -643,9 +735,13 @@ def init_db():
         expires_at BIGINT DEFAULT 0,
         is_active INT NOT NULL DEFAULT 1,
         created_by BIGINT DEFAULT 0,
-        created_at BIGINT NOT NULL
+        created_at BIGINT NOT NULL,
+        new_users_only INT NOT NULL DEFAULT 0,
+        personal_uid BIGINT NOT NULL DEFAULT 0
     )"""
     )
+    run("ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS new_users_only INT NOT NULL DEFAULT 0")
+    run("ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS personal_uid BIGINT NOT NULL DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_promocodes_created ON promocodes(created_at DESC)")
 
     run(
@@ -682,9 +778,42 @@ def init_db():
         completion_tokens INT DEFAULT 0,
         total_tokens INT DEFAULT 0,
         duration_ms INT DEFAULT 0,
-        success INT NOT NULL DEFAULT 1
+        success INT NOT NULL DEFAULT 1,
+        uid BIGINT DEFAULT 0,
+        estimated_cost_usd DOUBLE PRECISION DEFAULT 0
     )""")
+    run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS uid BIGINT DEFAULT 0")
+    run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_usage_uid_ts ON ai_usage(uid, ts DESC)")
+    run("""CREATE TABLE IF NOT EXISTS broadcast_campaigns(
+        job_id VARCHAR(24) PRIMARY KEY,
+        admin_id BIGINT NOT NULL,
+        audience VARCHAR(24) NOT NULL,
+        message TEXT NOT NULL,
+        photo_url TEXT DEFAULT '',
+        button_text VARCHAR(64) DEFAULT '',
+        button_url TEXT DEFAULT '',
+        scheduled_at BIGINT DEFAULT 0,
+        status VARCHAR(20) NOT NULL DEFAULT 'scheduled',
+        total INT DEFAULT 0,
+        processed INT DEFAULT 0,
+        sent INT DEFAULT 0,
+        failed INT DEFAULT 0,
+        blocked INT DEFAULT 0,
+        started_at BIGINT DEFAULT 0,
+        finished_at BIGINT DEFAULT 0,
+        error TEXT DEFAULT ''
+    )""")
+    run("ALTER TABLE broadcast_campaigns ADD COLUMN IF NOT EXISTS blocked INT DEFAULT 0")
+    run("CREATE INDEX IF NOT EXISTS ix_broadcast_campaigns_due ON broadcast_campaigns(status, scheduled_at)")
+
+    run("""CREATE TABLE IF NOT EXISTS admin_settings(
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        updated_by BIGINT NOT NULL DEFAULT 0
+    )""")
     run("""CREATE TABLE IF NOT EXISTS gamification_events(
         id BIGSERIAL PRIMARY KEY,
         uid BIGINT NOT NULL,
@@ -710,6 +839,7 @@ def ensure_db_ready(retries: int = 5, delay: float = 1.0):
     for attempt in range(1, retries + 1):
         try:
             init_db()
+            _load_admin_runtime_settings()
             return
         except Exception as err:
             last_err = err
@@ -922,7 +1052,14 @@ def auth(init: str) -> dict:
         now_ts = int(time.time())
         if now_ts - auth_date > 172800 or auth_date > now_ts + 60:
             raise ValueError
-        return json.loads(data["user"])
+        user_data = json.loads(data["user"])
+        user_id = int(user_data.get("id") or 0)
+        if user_id:
+            blocked_rows = run("SELECT is_blocked FROM users WHERE id=? LIMIT 1", (user_id,))
+            if blocked_rows and int(blocked_rows[0].get("is_blocked") or 0) == 1:
+                raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+            _current_ai_uid.set(user_id)
+        return user_data
     except Exception:
         raise HTTPException(401, "Откройте приложение из Telegram")
 
@@ -1333,21 +1470,25 @@ def _normalize_relay_ask_url(url: str) -> str:
 
 
 async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_ms: int, success: bool = True, provider: str = "AI"):
-    """Best-effort async telemetry. Queue one small insert without delaying the user response."""
+    """Best-effort per-user token and estimated-cost telemetry."""
     usage = usage or {}
+    prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+    completion_tokens = max(0, int(usage.get("completion_tokens") or 0))
+    input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
+    output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
+    estimated_cost = (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
     values = (
         int(time.time()), str(task or "other")[:24], str(provider or "AI")[:40], str(model or "")[:120],
-        max(0, int(usage.get("prompt_tokens") or 0)),
-        max(0, int(usage.get("completion_tokens") or 0)),
-        max(0, int(usage.get("total_tokens") or 0)),
+        prompt_tokens, completion_tokens, max(0, int(usage.get("total_tokens") or 0)),
         max(0, min(600000, int(duration_ms or 0))), 1 if success else 0,
+        max(0, int(_current_ai_uid.get() or 0)), float(estimated_cost),
     )
 
     async def _write():
         try:
             await arun(
-                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success,uid,estimated_cost_usd) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 values,
             )
         except Exception as exc:
@@ -1597,7 +1738,7 @@ async def _call_relay_chain(
     if not relay_list:
         raise RuntimeError("AI_RELAY_URL не задан")
     has_image = any("inline_data" in p for p in parts)
-    task_model = AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL
+    task_model = str(_get_admin_setting("vision_model" if has_image else "text_model", AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL) or (AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL))[:120]
     errs = []
     for _lbl, _k, _u, _configured_model in relay_list:
         try:
@@ -1942,6 +2083,10 @@ async def _call_gemini_raw(
     timeout_sec: float = 45.0,
     max_tokens: int = 900,
 ) -> str:
+    if not _get_admin_bool_setting("ai_enabled", True):
+        raise HTTPException(503, "AI-функции временно отключены администратором.")
+    if any("inline_data" in part for part in parts) and not _get_admin_bool_setting("vision_enabled", True):
+        raise HTTPException(503, "Распознавание изображений временно отключено.")
     # One end-to-end budget for the complete provider chain (including fallbacks).
     budget = min(max(float(timeout_sec), 1.0), 65.0)
     try:
@@ -2150,6 +2295,10 @@ def _local_food_fallback(text: str) -> list[dict]:
 
 
 async def ask_ai(text: str, image: str, label_mode: bool = False):
+    if not _get_admin_bool_setting("ai_enabled", True):
+        raise HTTPException(503, "AI-функции временно отключены администратором.")
+    if image and not _get_admin_bool_setting("vision_enabled", True):
+        raise HTTPException(503, "Распознавание изображений временно отключено.")
     prepared_img = split_image(image) if image else None
     img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
     norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
@@ -2633,36 +2782,46 @@ def ai_status(u):
     today_str = _today_moscow_str()
     pro = (u.get("pro_until") or 0) > now_ts
 
+    global_free_limit = _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT)
+    global_pro_limit = _get_admin_int_setting("pro_daily_limit", PRO_LIMIT)
+    global_pro_month_cap = _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP)
+    free_override = int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1)
+    pro_override = int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1)
+    free_limit = max(0, free_override if free_override >= 0 else global_free_limit)
+    pro_daily_limit = max(0, pro_override if pro_override >= 0 else global_pro_limit)
     trial_used = (u.get("trial_used") or 0) if (u.get("trial_month") or "") == cur_month else 0
-    trial_remaining = max(FREE_MONTHLY_LIMIT - trial_used, 0)
+    trial_remaining = max(free_limit - trial_used, 0)
 
     used_today = (u.get("ai_n") or 0) if (u.get("ai_day") or "") == today_str else 0
     pro_month_used = (u.get("pro_month_used") or 0) if (u.get("pro_month") or "") == cur_month else 0
-    pro_month_remaining = max(PRO_MONTHLY_REQUEST_CAP - pro_month_used, 0) if pro else 0
+    pro_month_remaining = max(global_pro_month_cap - pro_month_used, 0) if pro else 0
 
     free_mp_used = int(u.get("free_mealplan_used") or 0)
     free_mp_remaining = max(FREE_MEALPLAN_LIMIT - free_mp_used, 0)
 
-    daily_limit = PRO_LIMIT if pro else FREE_MONTHLY_LIMIT
-    remaining_daily_today = min(max(PRO_LIMIT - used_today, 0), pro_month_remaining) if pro else trial_remaining
+    daily_limit = pro_daily_limit if pro else free_limit
+    remaining_daily_today = min(max(pro_daily_limit - used_today, 0), pro_month_remaining) if pro else trial_remaining
     extra_credits = int(u.get("extra_ai_credits") or 0)
 
     return {
         "pro": pro,
         "is_pro": pro,
-        "trial_monthly_limit": FREE_MONTHLY_LIMIT,
+        "trial_monthly_limit": free_limit,
         "trial_month": cur_month,
         "trial_used": trial_used,
         "trial_remaining": trial_remaining,
         "trial_exhausted": (not pro) and (trial_remaining <= 0) and (extra_credits <= 0),
         "used": trial_used if not pro else used_today,
         "used_today": used_today,
-        "free_monthly_limit": FREE_MONTHLY_LIMIT,
-        "free_daily_limit": FREE_MONTHLY_LIMIT,
+        "free_monthly_limit": free_limit,
+        "free_daily_limit": free_limit,
         "daily_limit": daily_limit,
         "remaining_daily_today": remaining_daily_today,
-        "pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP,
+        "pro_monthly_cap": global_pro_month_cap,
+        "effective_pro_monthly_cap": global_pro_month_cap,
         "pro_daily_limit": PRO_LIMIT,
+        "effective_pro_daily_limit": pro_daily_limit,
+        "effective_pro_monthly_cap": global_pro_month_cap,
         "pro_month_used": pro_month_used,
         "pro_month_remaining": pro_month_remaining,
         "extra_ai_credits": extra_credits,
@@ -2681,34 +2840,40 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
     cur_month = _current_month_str()
     today_str = _today_moscow_str()
     now_ts = int(time.time())
+    global_pro_limit = _get_admin_int_setting("pro_daily_limit", PRO_LIMIT)
+    global_pro_month_cap = _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP)
 
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "SELECT pro_until, trial_month, trial_used, ai_day, ai_n, pro_month, pro_month_used, extra_ai_credits "
+                    "SELECT pro_until, trial_month, trial_used, ai_day, ai_n, pro_month, pro_month_used, extra_ai_credits, is_blocked, free_ai_limit_override, pro_ai_limit_override "
                     "FROM users WHERE id=? FOR UPDATE"
                 ),
                 (uid,),
             )
             row = cur.fetchone()
-            if not row:
+            if not row or int(row.get("is_blocked") or 0) == 1:
                 return "", ""
 
+            free_override = int(row.get("free_ai_limit_override") if row.get("free_ai_limit_override") is not None else -1)
+            pro_override = int(row.get("pro_ai_limit_override") if row.get("pro_ai_limit_override") is not None else -1)
+            effective_free_limit = max(0, free_override if free_override >= 0 else daily_limit)
+            effective_pro_limit = max(0, pro_override if pro_override >= 0 else global_pro_limit)
             is_pro = (row.get("pro_until") or 0) > now_ts
             t_used = (row.get("trial_used") or 0) if (row.get("trial_month") or "") == cur_month else 0
             a_n = (row.get("ai_n") or 0) if (row.get("ai_day") or "") == today_str else 0
             p_used = (row.get("pro_month_used") or 0) if (row.get("pro_month") or "") == cur_month else 0
             extra = int(row.get("extra_ai_credits") or 0)
 
-            if is_pro and a_n < PRO_LIMIT and p_used < PRO_MONTHLY_REQUEST_CAP:
+            if is_pro and a_n < effective_pro_limit and p_used < global_pro_month_cap:
                 cur.execute(
                     _pg_sql("UPDATE users SET ai_day=?, ai_n=?, pro_month=?, pro_month_used=? WHERE id=?"),
                     (today_str, a_n + 1, cur_month, p_used + 1, uid),
                 )
                 return "pro", cur_month
 
-            if (not is_pro) and t_used < daily_limit:
+            if (not is_pro) and t_used < effective_free_limit:
                 cur.execute(
                     _pg_sql("UPDATE users SET trial_month=?, trial_used=?, ai_day=?, ai_n=? WHERE id=?"),
                     (cur_month, t_used + 1, today_str, a_n + 1, uid),
@@ -2728,7 +2893,7 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
 
 
 def consume_ai_quota(uid: int) -> tuple[str, str]:
-    return consume_free_ai_quota(uid, daily_limit=FREE_MONTHLY_LIMIT)
+    return consume_free_ai_quota(uid, daily_limit=_get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT))
 
 
 def refund_free_ai_quota(uid: int, source: str, period_month: str):
@@ -2769,11 +2934,11 @@ def consume_mealplan_quota(uid: int) -> str:
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
-                _pg_sql("SELECT pro_until, mealplan_credits, free_mealplan_used FROM users WHERE id=? FOR UPDATE"),
+                _pg_sql("SELECT pro_until, mealplan_credits, free_mealplan_used, is_blocked FROM users WHERE id=? FOR UPDATE"),
                 (uid,),
             )
             row = cur.fetchone()
-            if not row:
+            if not row or int(row.get("is_blocked") or 0) == 1:
                 return ""
             if (row.get("pro_until") or 0) > now_ts:
                 return "pro"
@@ -3001,6 +3166,7 @@ def _serialize_admin_user(u: dict) -> dict:
         "username": u.get("username") or "",
         "name": u.get("name") or "",
         "is_pro": is_pro,
+        "subscription_status": "active" if is_pro else ("expired" if pro_until > 0 else "free"),
         "pro_until": pro_until,
         "pro_days_left": max(0, round((pro_until - now_ts) / 86400, 1)) if is_pro else 0,
         "extra_ai_credits": int(u.get("extra_ai_credits") or 0),
@@ -3015,6 +3181,12 @@ def _serialize_admin_user(u: dict) -> dict:
         "kcal": u.get("kcal"),
         "created_at": int(u.get("created_at") or 0),
         "last_seen": int(u.get("last_seen") or 0),
+        "is_blocked": int(u.get("is_blocked") or 0) == 1,
+        "free_ai_limit_override": int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1),
+        "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
+        "default_free_ai_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+        "default_pro_ai_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
 
@@ -3328,6 +3500,32 @@ def finalize_star_refund(charge_id: str) -> bool:
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+
+
+class BlockedUserMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        event_user = getattr(event, "from_user", None) or data.get("event_from_user")
+        if event_user:
+            try:
+                rows = await asyncio.to_thread(run, "SELECT is_blocked FROM users WHERE id=? LIMIT 1", (int(event_user.id),))
+                if rows and int(rows[0].get("is_blocked") or 0) == 1:
+                    if isinstance(event, Message):
+                        await event.answer("⛔ Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+                    elif isinstance(event, CallbackQuery):
+                        await event.answer("Доступ временно ограничен", show_alert=True)
+                    return None
+            except Exception as exc:
+                log.warning("Blocked-user check skipped: %s", _err(exc))
+        token = _current_ai_uid.set(int(event_user.id)) if event_user else None
+        try:
+            return await handler(event, data)
+        finally:
+            if token is not None:
+                _current_ai_uid.reset(token)
+
+
+dp.message.middleware(BlockedUserMiddleware())
+dp.callback_query.middleware(BlockedUserMiddleware())
 
 
 async def _check_user_in_channel(uid: int) -> bool:
@@ -3941,6 +4139,42 @@ async def reminder_loop():
             log.warning("reminder_loop error: %s", _err(e))
 
 
+
+async def broadcast_scheduler():
+    while True:
+        try:
+            now_ts = int(time.time())
+            rows = await arun(
+                "SELECT * FROM broadcast_campaigns WHERE status='scheduled' AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3",
+                (now_ts,),
+            )
+            for row in rows:
+                job_id = str(row["job_id"])
+                claimed = await arun_rc(
+                    "UPDATE broadcast_campaigns SET status='running' WHERE job_id=? AND status='scheduled'",
+                    (job_id,),
+                )
+                if not claimed:
+                    continue
+                job = {
+                    "job_id": job_id, "audience": row["audience"], "status": "running",
+                    "total": 0, "processed": 0, "sent": 0, "failed": 0,
+        "blocked": 0,
+                    "started_at": now_ts, "finished_at": 0, "error": "",
+                }
+                _broadcast_jobs[job_id] = job
+                _prune_broadcast_jobs()
+                asyncio.create_task(_run_broadcast_job(
+                    job_id, int(row["admin_id"]), str(row["audience"]), str(row["message"]),
+                    str(row.get("photo_url") or ""), str(row.get("button_text") or ""), str(row.get("button_url") or "")
+                ))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("broadcast_scheduler error: %s", _err(exc))
+        await asyncio.sleep(10)
+
+
 @asynccontextmanager
 async def lifespan(app):
     global BOT_USERNAME
@@ -3968,14 +4202,17 @@ async def lifespan(app):
             )
         except Exception as e:
             log.error("webhook setup failed: %s", _err(e))
+    await arun("UPDATE broadcast_campaigns SET status='interrupted', error='Service restarted during delivery' WHERE status='running'")
     task = asyncio.create_task(reminder_loop())
     cleanup_task = asyncio.create_task(db_cleanup_loop())
+    broadcast_task = asyncio.create_task(broadcast_scheduler())
     try:
         yield
     finally:
         cleanup_task.cancel()
         task.cancel()
-        await asyncio.gather(cleanup_task, task, return_exceptions=True)
+        broadcast_task.cancel()
+        await asyncio.gather(cleanup_task, task, broadcast_task, return_exceptions=True)
         _close_pool()
         await bot.session.close()
 
@@ -4695,7 +4932,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
                 "workout_type": u.get("workout_type"),
                 "food_pref": u.get("food_pref"),
             },
-            use_ai=mealplan_uses_ai(mp_source),
+            use_ai=mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True),
         )
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
@@ -5147,16 +5384,19 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
     rows = await arun(
         "SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
         "COALESCE(SUM(completion_tokens),0) AS completion_tokens, COALESCE(SUM(total_tokens),0) AS total_tokens, "
-        "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd, COUNT(DISTINCT uid) FILTER (WHERE uid > 0) AS ai_users "
         "FROM ai_usage WHERE ts>=?", (now - 30 * 86400,)
     )
     today = await arun(
-        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens "
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
         "FROM ai_usage WHERE ts>=?", (now - (now % 86400),)
     )
     by_task = await arun(
         "SELECT task, provider, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
-        "COALESCE(AVG(duration_ms),0) AS avg_ms FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
+        "FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
         (now - 30 * 86400,)
     )
     with _ai_cache_lock:
@@ -5171,7 +5411,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "cache_hit_rate_pct": round(int(cache_stats["hits"]) / cache_total * 100, 1) if cache_total else 0.0,
         "avg_tokens_per_call": round(total_tokens_30d / calls_30d) if calls_30d else 0,
         "error_rate_pct": round(errors_30d / calls_30d * 100, 1) if calls_30d else 0.0,
-        "free_monthly_limit": FREE_MONTHLY_LIMIT,
+        "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
         "free_mealplan_uses_ai": False,
         "period_days": 30,
         "calls_30d": calls_30d,
@@ -5182,7 +5422,14 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "errors_30d": errors_30d,
         "calls_today": int(today[0]["calls"] or 0),
         "tokens_today": int(today[0]["tokens"] or 0),
-        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0))} for x in by_task],
+        "estimated_cost_today_usd": round(float(today[0]["estimated_cost_usd"] or 0), 6),
+        "estimated_cost_30d_usd": round(float(rows[0]["estimated_cost_usd"] or 0), 6),
+        "ai_users_30d": int(rows[0]["ai_users"] or 0),
+        "average_cost_per_user_usd": round(
+            float(rows[0]["estimated_cost_usd"] or 0) /
+            max(1, int(rows[0]["ai_users"] or 0)), 6
+        ),
+        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0)), "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6)} for x in by_task],
     }
     _ai_usage_admin_cache = (now, result)
     return result
@@ -5202,6 +5449,17 @@ async def admin_users(
     if filter == "pro":
         where.append("pro_until > ?")
         params.append(now_ts)
+    elif filter == "free":
+        where.append("COALESCE(pro_until, 0) <= ?")
+        params.append(now_ts)
+    elif filter == "expiring_7d":
+        where.append("pro_until > ? AND pro_until <= ?")
+        params.extend([now_ts, now_ts + 7 * 86400])
+    elif filter == "new_7d":
+        where.append("created_at >= ?")
+        params.append(now_ts - 7 * 86400)
+    elif filter == "blocked":
+        where.append("COALESCE(is_blocked,0) = 1")
     elif filter == "credits":
         where.append("(COALESCE(extra_ai_credits,0) > 0 OR COALESCE(mealplan_credits,0) > 0)")
     elif filter == "active_24h":
@@ -5238,9 +5496,11 @@ async def admin_users(
 
 class AdminSubActionReq(BaseModel):
     target: str = Field(min_length=1, max_length=80)
-    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits"]
+    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits", "block_user", "unblock_user", "set_ai_limits"]
     days: int = Field(30, ge=1, le=3650)
     amount: int = Field(0, ge=-10000, le=10000)
+    free_limit: int | None = Field(default=None, ge=0, le=10000)
+    pro_limit: int | None = Field(default=None, ge=0, le=10000)
     notify: bool = True
 
 
@@ -5285,6 +5545,19 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
     elif r.action == "reset_limits":
         await arun("UPDATE users SET trial_used=0, ai_n=0, ai_day='', pro_month_used=0, free_mealplan_used=0 WHERE id=?", (uid,))
         log_detail = "reset_limits"
+    elif r.action == "block_user":
+        await arun("UPDATE users SET is_blocked=1 WHERE id=?", (uid,))
+        notify_msg = "⛔ Доступ к SnapEat временно ограничен администрацией."
+        log_detail = "block_user"
+    elif r.action == "unblock_user":
+        await arun("UPDATE users SET is_blocked=0 WHERE id=?", (uid,))
+        notify_msg = "✅ Доступ к SnapEat восстановлен."
+        log_detail = "unblock_user"
+    elif r.action == "set_ai_limits":
+        if r.free_limit is None or r.pro_limit is None:
+            raise HTTPException(400, "Укажите оба лимита: Free и Premium.")
+        await arun("UPDATE users SET free_ai_limit_override=?, pro_ai_limit_override=? WHERE id=?", (r.free_limit, r.pro_limit, uid))
+        log_detail = f"set_ai_limits free={r.free_limit} premium={r.pro_limit}"
 
     global _admin_stats_cache
     _admin_stats_cache = None
@@ -5305,11 +5578,24 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
 
 
 class AdminBroadcastReq(BaseModel):
-    audience: Literal["all", "pro", "free"] = "all"
+    audience: Literal["all", "pro", "free", "inactive_7d", "inactive_30d", "new_7d", "expiring_7d"] = "all"
     message: str = Field(min_length=3, max_length=2000)
+    photo_url: str = Field("", max_length=1000)
+    button_text: str = Field("", max_length=64)
+    button_url: str = Field("", max_length=1000)
+    scheduled_at: int = Field(0, ge=0)
 
 
-async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_message: str):
+def _broadcast_markup(button_text: str = "", button_url: str = ""):
+    buttons = []
+    if button_text and button_url:
+        buttons.append(InlineKeyboardButton(text=button_text[:64], url=button_url))
+    if BASE_URL:
+        buttons.append(InlineKeyboardButton(text="🥗 Открыть SnapEat", web_app=WebAppInfo(url=BASE_URL)))
+    return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
+
+
+async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_message: str, photo_url: str = "", button_text: str = "", button_url: str = ""):
     job = _broadcast_jobs.get(job_id)
     if not job:
         return
@@ -5319,32 +5605,46 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
             rows = await arun("SELECT id FROM users WHERE pro_until > ? ORDER BY id", (now_ts,))
         elif audience == "free":
             rows = await arun("SELECT id FROM users WHERE COALESCE(pro_until, 0) <= ? ORDER BY id", (now_ts,))
+        elif audience == "inactive_7d":
+            rows = await arun("SELECT id FROM users WHERE COALESCE(last_seen,0) < ? ORDER BY id", (now_ts - 7 * 86400,))
+        elif audience == "inactive_30d":
+            rows = await arun("SELECT id FROM users WHERE COALESCE(last_seen,0) < ? ORDER BY id", (now_ts - 30 * 86400,))
+        elif audience == "new_7d":
+            rows = await arun("SELECT id FROM users WHERE created_at >= ? ORDER BY id", (now_ts - 7 * 86400,))
+        elif audience == "expiring_7d":
+            rows = await arun("SELECT id FROM users WHERE pro_until > ? AND pro_until <= ? ORDER BY id", (now_ts, now_ts + 7 * 86400,))
         else:
             rows = await arun("SELECT id FROM users ORDER BY id")
         job["total"] = len(rows)
+        await arun("UPDATE broadcast_campaigns SET total=?, status='running', started_at=? WHERE job_id=?", (len(rows), int(time.time()), job_id))
         safe_msg = html.escape(raw_message.strip())
-        kb = (
-            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🥗 Открыть SnapEat", web_app=WebAppInfo(url=BASE_URL))]])
-            if BASE_URL
-            else None
-        )
+        kb = _broadcast_markup(button_text, button_url)
         for row in rows:
             uid = int(row["id"])
             for _attempt in range(2):
                 try:
-                    await bot.send_message(uid, safe_msg, parse_mode="HTML", reply_markup=kb)
+                    if photo_url:
+                        await bot.send_photo(uid, photo=photo_url, caption=safe_msg, parse_mode="HTML", reply_markup=kb)
+                    else:
+                        await bot.send_message(uid, safe_msg, parse_mode="HTML", reply_markup=kb)
                     job["sent"] += 1
                     break
                 except TelegramRetryAfter as ra:
                     wait_s = min(float(getattr(ra, "retry_after", 2) or 2) + 0.2, 15.0)
                     await asyncio.sleep(wait_s)
-                except Exception:
-                    job["failed"] += 1
+                except Exception as send_exc:
+                    err_text = str(send_exc).lower()
+                    if "blocked by the user" in err_text or "bot was blocked" in err_text or "user is deactivated" in err_text:
+                        job["blocked"] += 1
+                    else:
+                        job["failed"] += 1
                     break
             job["processed"] += 1
             await asyncio.sleep(0.035)
         job["status"] = "completed"
         job["finished_at"] = int(time.time())
+        await arun("UPDATE broadcast_campaigns SET status='completed', total=?, processed=?, sent=?, failed=?, blocked=?, finished_at=? WHERE job_id=?",
+                   (job["total"], job["processed"], job["sent"], job["failed"], job["blocked"], job["finished_at"], job_id))
         await adb_log(
             "INFO",
             "admin_broadcast",
@@ -5355,6 +5655,8 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
         job["status"] = "error"
         job["error"] = _err(e)
         job["finished_at"] = int(time.time())
+        await arun("UPDATE broadcast_campaigns SET status='error', processed=?, sent=?, failed=?, blocked=?, error=?, finished_at=? WHERE job_id=?",
+                   (job["processed"], job["sent"], job["failed"], job["blocked"], job["error"][:500], job["finished_at"], job_id))
         await adb_log("ERROR", "admin_broadcast_err", _err(e), admin_id)
 
 
@@ -5366,9 +5668,40 @@ async def admin_broadcast_preview(audience: str = "all", init_data: str = "", x_
         cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE pro_until > ?", (now_ts,)))[0]["c"]
     elif audience == "free":
         cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE COALESCE(pro_until, 0) <= ?", (now_ts,)))[0]["c"]
+    elif audience == "inactive_7d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_seen,0) < ?", (now_ts - 7 * 86400,)))[0]["c"]
+    elif audience == "inactive_30d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_seen,0) < ?", (now_ts - 30 * 86400,)))[0]["c"]
+    elif audience == "new_7d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE created_at >= ?", (now_ts - 7 * 86400,)))[0]["c"]
+    elif audience == "expiring_7d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE pro_until > ? AND pro_until <= ?", (now_ts, now_ts + 7 * 86400)))[0]["c"]
     else:
         cnt = (await arun("SELECT COUNT(*) AS c FROM users"))[0]["c"]
     return {"audience": audience, "count": int(cnt or 0)}
+
+
+
+@app.post("/api/admin/broadcast/test")
+async def admin_broadcast_test(r: AdminBroadcastReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    if r.photo_url and not r.photo_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка на фото должна начинаться с http:// или https://")
+    if r.button_url and not r.button_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка кнопки должна начинаться с http:// или https://")
+    if bool(r.button_text.strip()) != bool(r.button_url.strip()):
+        raise HTTPException(400, "Для кнопки укажите и текст, и ссылку")
+    safe_msg = html.escape(r.message.strip())
+    markup = _broadcast_markup(r.button_text, r.button_url)
+    try:
+        if r.photo_url:
+            await bot.send_photo(int(admin["id"]), photo=r.photo_url, caption=safe_msg, parse_mode="HTML", reply_markup=markup)
+        else:
+            await bot.send_message(int(admin["id"]), safe_msg, parse_mode="HTML", reply_markup=markup)
+    except Exception as exc:
+        raise HTTPException(502, f"Тестовая отправка не удалась: {_err(exc)}")
+    await adb_log("INFO", "admin_broadcast_test", f"admin={admin['id']} photo={bool(r.photo_url)}", int(admin["id"]))
+    return {"ok": True}
 
 
 @app.get("/api/admin/broadcast/status")
@@ -5376,29 +5709,56 @@ async def admin_broadcast_status(job_id: str = "", init_data: str = "", x_init_d
     require_admin(x_init_data or init_data)
     if job_id and job_id in _broadcast_jobs:
         return {"job": _broadcast_jobs[job_id]}
+    if job_id:
+        rows = await arun("SELECT * FROM broadcast_campaigns WHERE job_id=? LIMIT 1", (job_id,))
+        return {"job": rows[0] if rows else None}
     latest = next(reversed(list(_broadcast_jobs.values())), None)
-    return {"job": latest}
+    if latest:
+        return {"job": latest}
+    rows = await arun("SELECT * FROM broadcast_campaigns ORDER BY scheduled_at DESC LIMIT 1")
+    return {"job": rows[0] if rows else None}
 
 
 @app.post("/api/admin/broadcast")
 async def admin_broadcast(r: AdminBroadcastReq, init_data: str = "", x_init_data: str = Header(default="")):
     admin = require_admin(x_init_data or init_data)
+    if r.photo_url and not r.photo_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка на фото должна начинаться с http:// или https://")
+    if r.button_url and not r.button_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка кнопки должна начинаться с http:// или https://")
+    if bool(r.button_text.strip()) != bool(r.button_url.strip()):
+        raise HTTPException(400, "Для кнопки укажите и текст, и ссылку")
+    now_ts = int(time.time())
+    if r.scheduled_at and r.scheduled_at > now_ts + 30 * 86400:
+        raise HTTPException(400, "Нельзя планировать рассылку дальше чем на 30 дней")
+    scheduled = r.scheduled_at > now_ts + 30
     job_id = uuid.uuid4().hex[:12]
+    status = "scheduled" if scheduled else "running"
     job = {
         "job_id": job_id,
         "audience": r.audience,
-        "status": "running",
+        "status": status,
         "total": 0,
         "processed": 0,
         "sent": 0,
         "failed": 0,
-        "started_at": int(time.time()),
+        "blocked": 0,
+        "started_at": 0 if scheduled else now_ts,
         "finished_at": 0,
+        "scheduled_at": int(r.scheduled_at or now_ts),
         "error": "",
     }
+    await arun(
+        "INSERT INTO broadcast_campaigns(job_id,admin_id,audience,message,photo_url,button_text,button_url,scheduled_at,status,started_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (job_id, int(admin["id"]), r.audience, r.message, r.photo_url, r.button_text, r.button_url,
+         int(r.scheduled_at or now_ts), status, job["started_at"]),
+    )
     _broadcast_jobs[job_id] = job
     _prune_broadcast_jobs()
-    asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message))
+    if not scheduled:
+        asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message, r.photo_url, r.button_text, r.button_url))
+    await adb_log("INFO", "admin_broadcast_created", f"admin={admin['id']} audience={r.audience} status={status} job={job_id}", int(admin["id"]))
     return {"ok": True, "job_id": job_id, "job": job, "sent": 0, "failed": 0}
 
 
@@ -5548,9 +5908,30 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         raise HTTPException(404, "Пользователь не найден")
     pays = await arun("SELECT * FROM payments WHERE uid=? ORDER BY ts DESC LIMIT 15", (uid,))
     reqs = await arun("SELECT * FROM support_requests WHERE uid=? ORDER BY created_at DESC LIMIT 15", (uid,))
-    actions = await arun("SELECT * FROM admin_actions WHERE target_uid=? ORDER BY ts DESC LIMIT 15", (uid,))
+    actions = await arun("SELECT * FROM admin_actions WHERE target_uid=? ORDER BY ts DESC LIMIT 30", (uid,))
+    promo_history = await arun(
+        "SELECT r.code, r.redeemed_at, p.reward_type, p.reward_value FROM promo_redemptions r "
+        "LEFT JOIN promocodes p ON p.code=r.code WHERE r.uid=? ORDER BY r.redeemed_at DESC LIMIT 30",
+        (uid,),
+    )
+    ai_activity = await arun(
+        "SELECT src, COUNT(*) AS calls, MAX(ts)/1000 AS last_ts FROM entries "
+        "WHERE uid=? AND src IN ('text','photo','bot_chat','voice') GROUP BY src ORDER BY calls DESC",
+        (uid,),
+    )
+    ai_usage_rows = await arun(
+        "SELECT task, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd, COALESCE(AVG(duration_ms),0) AS avg_ms "
+        "FROM ai_usage WHERE uid=? GROUP BY task ORDER BY tokens DESC",
+        (uid,),
+    )
+    ai_usage_total = await arun(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd FROM ai_usage WHERE uid=?",
+        (uid,),
+    )
     last_ai = await arun(
-        "SELECT MAX(ts) AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
+        "SELECT MAX(ts)/1000 AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
         (uid,),
     )
     u_row = rows[0]
@@ -5565,8 +5946,59 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "last_ai_ts": int((last_ai[0] or {}).get("last_ai_ts") or 0),
         "payments": pays,
         "requests": reqs,
+        "promo_history": promo_history,
+        "ai_activity": ai_activity,
+        "ai_usage": ai_usage_rows,
+        "ai_usage_total": ai_usage_total[0] if ai_usage_total else {"calls": 0, "tokens": 0, "estimated_cost_usd": 0},
         "admin_actions": actions,
     }
+
+
+
+class AdminAISettingsReq(BaseModel):
+    free_monthly_limit: int = Field(5, ge=0, le=10000)
+    pro_daily_limit: int = Field(40, ge=0, le=10000)
+    pro_monthly_cap: int = Field(100, ge=0, le=100000)
+    ai_enabled: bool = True
+    vision_enabled: bool = True
+    mealplan_ai_enabled: bool = True
+    input_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
+    output_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
+    text_model: str = Field(AI_RELAY_TEXT_MODEL, min_length=1, max_length=120)
+    vision_model: str = Field(AI_RELAY_VISION_MODEL, min_length=1, max_length=120)
+
+
+@app.get("/api/admin/ai-settings")
+async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    return {
+        "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+        "pro_daily_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        "pro_monthly_cap": _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+        "ai_enabled": _get_admin_bool_setting("ai_enabled", True),
+        "vision_enabled": _get_admin_bool_setting("vision_enabled", True),
+        "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
+        "input_cost_usd_per_1m": _get_admin_float_setting("input_cost_usd_per_1m", 0.0),
+        "output_cost_usd_per_1m": _get_admin_float_setting("output_cost_usd_per_1m", 0.0),
+        "text_model": _get_admin_setting("text_model", AI_RELAY_TEXT_MODEL),
+        "vision_model": _get_admin_setting("vision_model", AI_RELAY_VISION_MODEL),
+    }
+
+
+@app.post("/api/admin/ai-settings")
+async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    values = r.model_dump()
+    await asyncio.to_thread(_save_admin_runtime_settings, values, int(admin["id"]))
+    await arun(
+        "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
+        (int(time.time()), int(admin["id"]), int(admin["id"]), "ai_settings_update",
+         json.dumps(values, ensure_ascii=False)[:300]),
+    )
+    await adb_log("WARNING", "admin_ai_settings_update", json.dumps(values, ensure_ascii=False)[:300], int(admin["id"]))
+    global _ai_usage_admin_cache
+    _ai_usage_admin_cache = None
+    return {"ok": True, **values}
 
 
 @app.get("/api/admin/ai-health")
@@ -5804,6 +6236,15 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
             exp_at = int(promo.get("expires_at") or 0)
             if exp_at > 0 and now_ts > exp_at:
                 return ("expired", None)
+            personal_uid = int(promo.get("personal_uid") or 0)
+            if personal_uid > 0 and personal_uid != uid:
+                return ("not_personal", None)
+            if int(promo.get("new_users_only") or 0) == 1:
+                cur.execute(_pg_sql("SELECT created_at FROM users WHERE id=?"), (uid,))
+                user_row = cur.fetchone()
+                created_at = int((user_row or {}).get("created_at") or 0)
+                if created_at <= 0 or created_at < now_ts - 7 * 86400:
+                    return ("new_users_only", None)
             max_u = int(promo.get("max_uses") or 0)
             used_c = int(promo.get("used_count") or 0)
             if max_u > 0 and used_c >= max_u:
@@ -5859,6 +6300,10 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
         raise HTTPException(400, "Лимит активаций этого промокода исчерпан")
     if status == "already_used":
         raise HTTPException(400, "Вы уже активировали этот промокод")
+    if status == "not_personal":
+        raise HTTPException(403, "Этот промокод предназначен для другого пользователя")
+    if status == "new_users_only":
+        raise HTTPException(400, "Этот промокод доступен только новым пользователям в первые 7 дней")
     if status != "ok":
         raise HTTPException(400, "Не удалось активировать промокод")
 
@@ -5884,6 +6329,8 @@ class AdminPromoCreateReq(BaseModel):
     reward_value: int = Field(30, ge=1, le=3650)
     max_uses: int = Field(10, ge=1, le=100000)
     valid_hours: int = Field(0, ge=0, le=87600)
+    new_users_only: bool = False
+    personal_uid: int = Field(0, ge=0)
 
 
 @app.get("/api/admin/promos")
@@ -5891,6 +6338,14 @@ async def admin_list_promos(init_data: str = "", x_init_data: str = Header(defau
     require_admin(x_init_data or init_data)
     now_ts = int(time.time())
     rows = await arun("SELECT * FROM promocodes ORDER BY created_at DESC LIMIT 100")
+    revenue_rows = await arun(
+        "SELECT r.code, COUNT(DISTINCT r.uid) AS redeemers, "
+        "COALESCE(SUM(p.amount_rub),0) AS revenue_rub, COALESCE(SUM(p.stars),0) AS revenue_stars "
+        "FROM promo_redemptions r LEFT JOIN payments p ON p.uid=r.uid AND p.status='succeeded' AND p.ts>=r.redeemed_at "
+        "AND NOT EXISTS (SELECT 1 FROM promo_redemptions r2 WHERE r2.uid=r.uid AND r2.redeemed_at>r.redeemed_at AND r2.redeemed_at<=p.ts) "
+        "GROUP BY r.code"
+    )
+    revenue_by_code = {str(x["code"]): x for x in revenue_rows}
     out = []
     for r in rows:
         exp_at = int(r.get("expires_at") or 0)
@@ -5905,6 +6360,9 @@ async def admin_list_promos(init_data: str = "", x_init_data: str = Header(defau
             "is_expired": expired,
             "is_exhausted": exhausted,
             "is_valid_now": is_act and (not expired) and (not exhausted),
+            "redeemers": int(revenue_by_code.get(str(r["code"]), {}).get("redeemers") or 0),
+            "revenue_rub": float(revenue_by_code.get(str(r["code"]), {}).get("revenue_rub") or 0),
+            "revenue_stars": int(revenue_by_code.get(str(r["code"]), {}).get("revenue_stars") or 0),
         })
     return {"promos": out}
 
@@ -5918,20 +6376,24 @@ async def admin_create_promo(r: AdminPromoCreateReq, init_data: str = "", x_init
     existing = await arun("SELECT code FROM promocodes WHERE code=?", (clean_code,))
     if existing:
         raise HTTPException(409, f"Промокод {clean_code} уже существует")
+    if int(r.personal_uid or 0) > 0:
+        target_user = await arun("SELECT id FROM users WHERE id=? LIMIT 1", (int(r.personal_uid),))
+        if not target_user:
+            raise HTTPException(404, "Пользователь для персонального промокода не найден")
 
     now_ts = int(time.time())
     expires_at = (now_ts + int(r.valid_hours) * 3600) if int(r.valid_hours or 0) > 0 else 0
     await arun(
-        "INSERT INTO promocodes(code, reward_type, reward_value, max_uses, used_count, expires_at, is_active, created_by, created_at) "
-        "VALUES(?,?,?,?,0,?,1,?,?)",
-        (clean_code, r.reward_type, int(r.reward_value), int(r.max_uses), expires_at, int(admin["id"]), now_ts),
+        "INSERT INTO promocodes(code, reward_type, reward_value, max_uses, used_count, expires_at, is_active, created_by, created_at, new_users_only, personal_uid) "
+        "VALUES(?,?,?,?,0,?,1,?,?,?,?)",
+        (clean_code, r.reward_type, int(r.reward_value), int(r.max_uses), expires_at, int(admin["id"]), now_ts, 1 if r.new_users_only else 0, int(r.personal_uid or 0)),
     )
     global _admin_stats_cache
     _admin_stats_cache = None
     await adb_log(
         "INFO",
         "admin_promo_created",
-        f"admin={admin['id']} code={clean_code} type={r.reward_type} val={r.reward_value} uses={r.max_uses} hours={r.valid_hours}",
+        f"admin={admin['id']} code={clean_code} type={r.reward_type} val={r.reward_value} uses={r.max_uses} hours={r.valid_hours} new_only={r.new_users_only} personal_uid={r.personal_uid}",
         int(admin["id"]),
     )
     return {"ok": True, "code": clean_code}
@@ -6020,6 +6482,62 @@ async def index_head():
 @app.get("/")
 async def index():
     return FileResponse(_resolve_static_file("index.html", "index_3.html", "index_2.html", "index2.html"), headers={"Cache-Control": "no-cache"})
+
+
+
+@app.get("/api/admin/finance")
+async def admin_finance(period: str = "month", init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    now_ts = int(time.time())
+    period_days = {"day": 1, "week": 7, "month": 30, "year": 365}.get(period, 30)
+    start_ts = now_ts - period_days * 86400
+    pay = (await arun(
+        "SELECT COUNT(*) AS total, "
+        "COUNT(*) FILTER (WHERE status='succeeded') AS succeeded, "
+        "COUNT(*) FILTER (WHERE status='failed') AS failed, "
+        "COUNT(*) FILTER (WHERE status='canceled') AS canceled, "
+        "COUNT(*) FILTER (WHERE status='refunded') AS refunded, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_rub, "
+        "COALESCE(SUM(stars) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_stars, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status='refunded'),0) AS refunds_rub "
+        "FROM payments WHERE ts >= ?", (start_ts,)
+    ))[0]
+    users = (await arun(
+        "SELECT COUNT(*) AS total, "
+        "COUNT(*) FILTER (WHERE pro_until > ?) AS active, "
+        "COUNT(*) FILTER (WHERE pro_until > ? AND pro_until <= ?) AS expiring, "
+        "COUNT(*) FILTER (WHERE pro_until > 0 AND pro_until <= ?) AS expired "
+        "FROM users",
+        (now_ts, now_ts, now_ts + 7 * 86400, now_ts)
+    ))[0]
+    trend_rows = await arun(
+        "SELECT TO_CHAR(TO_TIMESTAMP(ts) AT TIME ZONE 'UTC','YYYY-MM') AS month, "
+        "COUNT(*) FILTER (WHERE status='succeeded' AND provider <> 'manual') AS paid_orders, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_rub "
+        "FROM payments WHERE ts >= ? GROUP BY month ORDER BY month",
+        (now_ts - 365 * 86400,)
+    )
+    total_users = int(users.get("total") or 0)
+    active_subs = int(users.get("active") or 0)
+    succeeded = int(pay.get("succeeded") or 0)
+    revenue = float(pay.get("revenue_rub") or 0)
+    return {
+        "period": period,
+        "period_days": period_days,
+        "payments": {k: int(pay.get(k) or 0) for k in ("total","succeeded","failed","canceled","refunded")},
+        "revenue_rub": revenue,
+        "revenue_stars": int(pay.get("revenue_stars") or 0),
+        "refunds_rub": float(pay.get("refunds_rub") or 0),
+        "net_revenue_rub": revenue - float(pay.get("refunds_rub") or 0),
+        "active_subscriptions": active_subs,
+        "expiring_subscriptions": int(users.get("expiring") or 0),
+        "expired_subscriptions": int(users.get("expired") or 0),
+        "premium_conversion_pct": round(active_subs / total_users * 100, 2) if total_users else 0,
+        "average_revenue_per_user": round(revenue / total_users, 2) if total_users else 0,
+        "total_users": total_users,
+        "trend": [{"month": r["month"], "paid_orders": int(r["paid_orders"] or 0), "revenue_rub": float(r["revenue_rub"] or 0)} for r in trend_rows],
+        "note": "Историческая динамика активных подписок не хранится отдельно; график показывает успешные платные заказы по месяцам."
+    }
 
 
 @app.get("/admin")
