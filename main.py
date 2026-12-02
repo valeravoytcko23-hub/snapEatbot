@@ -1462,7 +1462,7 @@ async def _call_openai_compatible(
         headers["X-Title"] = "SnapEat"
 
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as cl:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0)) as cl:
         try:
             r = await cl.post(clean_url, headers=headers, json=payload)
         except Exception as e:
