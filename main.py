@@ -27,7 +27,7 @@ from analytics import build_analytics
 
 install_access_log_redaction()
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -507,6 +507,9 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_subscribed INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_prompt_shown INT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_ai_limit_override INT DEFAULT -1")
 
     run(
         """CREATE TABLE IF NOT EXISTS entries(
@@ -922,7 +925,13 @@ def auth(init: str) -> dict:
         now_ts = int(time.time())
         if now_ts - auth_date > 172800 or auth_date > now_ts + 60:
             raise ValueError
-        return json.loads(data["user"])
+        user_data = json.loads(data["user"])
+        user_id = int(user_data.get("id") or 0)
+        if user_id:
+            blocked_rows = run("SELECT is_blocked FROM users WHERE id=? LIMIT 1", (user_id,))
+            if blocked_rows and int(blocked_rows[0].get("is_blocked") or 0) == 1:
+                raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+        return user_data
     except Exception:
         raise HTTPException(401, "Откройте приложение из Telegram")
 
@@ -2633,8 +2642,12 @@ def ai_status(u):
     today_str = _today_moscow_str()
     pro = (u.get("pro_until") or 0) > now_ts
 
+    free_override = int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1)
+    pro_override = int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1)
+    free_limit = max(0, free_override if free_override >= 0 else FREE_MONTHLY_LIMIT)
+    pro_daily_limit = max(0, pro_override if pro_override >= 0 else PRO_LIMIT)
     trial_used = (u.get("trial_used") or 0) if (u.get("trial_month") or "") == cur_month else 0
-    trial_remaining = max(FREE_MONTHLY_LIMIT - trial_used, 0)
+    trial_remaining = max(free_limit - trial_used, 0)
 
     used_today = (u.get("ai_n") or 0) if (u.get("ai_day") or "") == today_str else 0
     pro_month_used = (u.get("pro_month_used") or 0) if (u.get("pro_month") or "") == cur_month else 0
@@ -2643,26 +2656,26 @@ def ai_status(u):
     free_mp_used = int(u.get("free_mealplan_used") or 0)
     free_mp_remaining = max(FREE_MEALPLAN_LIMIT - free_mp_used, 0)
 
-    daily_limit = PRO_LIMIT if pro else FREE_MONTHLY_LIMIT
+    daily_limit = pro_daily_limit if pro else free_limit
     remaining_daily_today = min(max(PRO_LIMIT - used_today, 0), pro_month_remaining) if pro else trial_remaining
     extra_credits = int(u.get("extra_ai_credits") or 0)
 
     return {
         "pro": pro,
         "is_pro": pro,
-        "trial_monthly_limit": FREE_MONTHLY_LIMIT,
+        "trial_monthly_limit": free_limit,
         "trial_month": cur_month,
         "trial_used": trial_used,
         "trial_remaining": trial_remaining,
         "trial_exhausted": (not pro) and (trial_remaining <= 0) and (extra_credits <= 0),
         "used": trial_used if not pro else used_today,
         "used_today": used_today,
-        "free_monthly_limit": FREE_MONTHLY_LIMIT,
-        "free_daily_limit": FREE_MONTHLY_LIMIT,
+        "free_monthly_limit": free_limit,
+        "free_daily_limit": free_limit,
         "daily_limit": daily_limit,
         "remaining_daily_today": remaining_daily_today,
         "pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP,
-        "pro_daily_limit": PRO_LIMIT,
+        "pro_daily_limit": pro_daily_limit,
         "pro_month_used": pro_month_used,
         "pro_month_remaining": pro_month_remaining,
         "extra_ai_credits": extra_credits,
@@ -2686,29 +2699,33 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "SELECT pro_until, trial_month, trial_used, ai_day, ai_n, pro_month, pro_month_used, extra_ai_credits "
+                    "SELECT pro_until, trial_month, trial_used, ai_day, ai_n, pro_month, pro_month_used, extra_ai_credits, is_blocked, free_ai_limit_override, pro_ai_limit_override "
                     "FROM users WHERE id=? FOR UPDATE"
                 ),
                 (uid,),
             )
             row = cur.fetchone()
-            if not row:
+            if not row or int(row.get("is_blocked") or 0) == 1:
                 return "", ""
 
+            free_override = int(row.get("free_ai_limit_override") if row.get("free_ai_limit_override") is not None else -1)
+            pro_override = int(row.get("pro_ai_limit_override") if row.get("pro_ai_limit_override") is not None else -1)
+            effective_free_limit = max(0, free_override if free_override >= 0 else daily_limit)
+            effective_pro_limit = max(0, pro_override if pro_override >= 0 else PRO_LIMIT)
             is_pro = (row.get("pro_until") or 0) > now_ts
             t_used = (row.get("trial_used") or 0) if (row.get("trial_month") or "") == cur_month else 0
             a_n = (row.get("ai_n") or 0) if (row.get("ai_day") or "") == today_str else 0
             p_used = (row.get("pro_month_used") or 0) if (row.get("pro_month") or "") == cur_month else 0
             extra = int(row.get("extra_ai_credits") or 0)
 
-            if is_pro and a_n < PRO_LIMIT and p_used < PRO_MONTHLY_REQUEST_CAP:
+            if is_pro and a_n < effective_pro_limit and p_used < PRO_MONTHLY_REQUEST_CAP:
                 cur.execute(
                     _pg_sql("UPDATE users SET ai_day=?, ai_n=?, pro_month=?, pro_month_used=? WHERE id=?"),
                     (today_str, a_n + 1, cur_month, p_used + 1, uid),
                 )
                 return "pro", cur_month
 
-            if (not is_pro) and t_used < daily_limit:
+            if (not is_pro) and t_used < effective_free_limit:
                 cur.execute(
                     _pg_sql("UPDATE users SET trial_month=?, trial_used=?, ai_day=?, ai_n=? WHERE id=?"),
                     (cur_month, t_used + 1, today_str, a_n + 1, uid),
@@ -2769,11 +2786,11 @@ def consume_mealplan_quota(uid: int) -> str:
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
-                _pg_sql("SELECT pro_until, mealplan_credits, free_mealplan_used FROM users WHERE id=? FOR UPDATE"),
+                _pg_sql("SELECT pro_until, mealplan_credits, free_mealplan_used, is_blocked FROM users WHERE id=? FOR UPDATE"),
                 (uid,),
             )
             row = cur.fetchone()
-            if not row:
+            if not row or int(row.get("is_blocked") or 0) == 1:
                 return ""
             if (row.get("pro_until") or 0) > now_ts:
                 return "pro"
@@ -3015,6 +3032,9 @@ def _serialize_admin_user(u: dict) -> dict:
         "kcal": u.get("kcal"),
         "created_at": int(u.get("created_at") or 0),
         "last_seen": int(u.get("last_seen") or 0),
+        "is_blocked": int(u.get("is_blocked") or 0) == 1,
+        "free_ai_limit_override": int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1),
+        "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
         "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
@@ -3329,6 +3349,27 @@ def finalize_star_refund(charge_id: str) -> bool:
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+
+
+class BlockedUserMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        event_user = getattr(event, "from_user", None) or data.get("event_from_user")
+        if event_user:
+            try:
+                rows = await asyncio.to_thread(run, "SELECT is_blocked FROM users WHERE id=? LIMIT 1", (int(event_user.id),))
+                if rows and int(rows[0].get("is_blocked") or 0) == 1:
+                    if isinstance(event, Message):
+                        await event.answer("⛔ Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+                    elif isinstance(event, CallbackQuery):
+                        await event.answer("Доступ временно ограничен", show_alert=True)
+                    return None
+            except Exception as exc:
+                log.warning("Blocked-user check skipped: %s", _err(exc))
+        return await handler(event, data)
+
+
+dp.message.middleware(BlockedUserMiddleware())
+dp.callback_query.middleware(BlockedUserMiddleware())
 
 
 async def _check_user_in_channel(uid: int) -> bool:
@@ -5242,9 +5283,11 @@ async def admin_users(
 
 class AdminSubActionReq(BaseModel):
     target: str = Field(min_length=1, max_length=80)
-    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits"]
+    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits", "block_user", "unblock_user", "set_ai_limits"]
     days: int = Field(30, ge=1, le=3650)
     amount: int = Field(0, ge=-10000, le=10000)
+    free_limit: int | None = Field(default=None, ge=0, le=10000)
+    pro_limit: int | None = Field(default=None, ge=0, le=10000)
     notify: bool = True
 
 
@@ -5289,6 +5332,19 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
     elif r.action == "reset_limits":
         await arun("UPDATE users SET trial_used=0, ai_n=0, ai_day='', pro_month_used=0, free_mealplan_used=0 WHERE id=?", (uid,))
         log_detail = "reset_limits"
+    elif r.action == "block_user":
+        await arun("UPDATE users SET is_blocked=1 WHERE id=?", (uid,))
+        notify_msg = "⛔ Доступ к SnapEat временно ограничен администрацией."
+        log_detail = "block_user"
+    elif r.action == "unblock_user":
+        await arun("UPDATE users SET is_blocked=0 WHERE id=?", (uid,))
+        notify_msg = "✅ Доступ к SnapEat восстановлен."
+        log_detail = "unblock_user"
+    elif r.action == "set_ai_limits":
+        if r.free_limit is None or r.pro_limit is None:
+            raise HTTPException(400, "Укажите оба лимита: Free и Premium.")
+        await arun("UPDATE users SET free_ai_limit_override=?, pro_ai_limit_override=? WHERE id=?", (r.free_limit, r.pro_limit, uid))
+        log_detail = f"set_ai_limits free={r.free_limit} premium={r.pro_limit}"
 
     global _admin_stats_cache
     _admin_stats_cache = None
