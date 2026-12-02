@@ -3036,6 +3036,8 @@ def _serialize_admin_user(u: dict) -> dict:
         "is_blocked": int(u.get("is_blocked") or 0) == 1,
         "free_ai_limit_override": int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1),
         "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
+        "default_free_ai_limit": FREE_MONTHLY_LIMIT,
+        "default_pro_ai_limit": PRO_LIMIT,
         "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
