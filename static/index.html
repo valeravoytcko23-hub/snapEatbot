@@ -742,6 +742,12 @@
         .replace(/'/g, "&#39;");
     }
 
+    // Encode untrusted values as a JavaScript string AND an HTML attribute value.
+    // HTML escaping alone is insufficient inside inline event-handler JavaScript.
+    function jsArg(v) {
+      return esc(JSON.stringify(String(v == null ? "" : v)));
+    }
+
     function toast(msg) {
       const el = document.getElementById("toast");
       if (!el) return;
@@ -991,8 +997,7 @@
 
     function openEditEntrySheet(id, name, grams) {
       openSheet(`
-        <h3 class="title" style="margin-bottom:4px;">Изменить порцию</h3>
-        <p class="sub">${esc(name)}</p>
+        <h3 class="title" style="margin-bottom:4px;">Изменить порцию</h3>        <p class="sub">${esc(name)}</p>
         <label>Новый вес порции (граммы)</label>
         <input id="editGramsInput" type="number" step="1" min="1" max="5000" value="${Math.round(num(grams, 100))}" />
         <div class="chips" style="margin-top:10px;">
@@ -1129,8 +1134,8 @@
               </div>
               <p class="sub">${esc(item.desc || "")}</p>
               <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap;">
-                <button class="btn sm gold f1" onclick="buyStars('${esc(item.id)}')">⭐ Оплатить Stars (${num(item.price_stars)})</button>
-                ${ykReady ? `<button class="btn sm secondary f1" onclick="buyYooKassa('${esc(item.id)}', 'bank_card', this)">💳 Карта (${Math.round(num(item.price_rub))} ₽)</button><button class="btn sm secondary f1" onclick="buyYooKassa('${esc(item.id)}', 'sbp', this)">⚡ СБП (${Math.round(num(item.price_rub))} ₽)</button>` : ""}
+                <button class="btn sm gold f1" onclick="buyStars(${jsArg(item.id)})">⭐ Оплатить Stars (${num(item.price_stars)})</button>
+                ${ykReady ? `<button class="btn sm secondary f1" onclick="buyYooKassa(${jsArg(item.id)}, 'bank_card', this)">💳 Карта (${Math.round(num(item.price_rub))} ₽)</button><button class="btn sm secondary f1" onclick="buyYooKassa(${jsArg(item.id)}, 'sbp', this)">⚡ СБП (${Math.round(num(item.price_rub))} ₽)</button>` : ""}
               </div>
             </div>
           `;
@@ -1275,13 +1280,13 @@
                 <div class="meal-entries">
                   ${mEntries.map(e => `
                     <div class="meal-item">
-                      <div class="f1" onclick="openEditEntrySheet(${Number(e.id)}, '${esc(e.name || "Блюдо")}', ${num(e.grams)})" style="cursor:pointer;">
+                      <div class="f1" onclick="openEditEntrySheet(${Number(e.id)}, ${jsArg(e.name || "Блюдо")}, ${num(e.grams)})" style="cursor:pointer;">
                         <div class="meal-name">${esc(e.name || "Блюдо")} ${num(e.grams) > 0 ? `<span class="sub" style="display:inline;">· ${Math.round(num(e.grams))} г</span>` : ""}</div>
                         <div class="meal-meta">${Math.round(num(e.kcal))} ккал · Б ${Math.round(num(e.p))} · Ж ${Math.round(num(e.f))} · У ${Math.round(num(e.c))}</div>
                       </div>
                       <div class="row-tight" style="gap:5px;flex-wrap:nowrap;">
                         <button class="icon-btn gold" title="В избранное" onclick="triggerQuickSaveFav('${registerQuickItem({ name: e.name, grams: num(e.grams), kcal: num(e.kcal), p: num(e.p), f: num(e.f), c: num(e.c) })}')">★</button>
-                        <button class="icon-btn" title="Изменить граммы" onclick="openEditEntrySheet(${Number(e.id)}, '${esc(e.name || "Блюдо")}', ${num(e.grams)})">✎</button>
+                        <button class="icon-btn" title="Изменить граммы" onclick="openEditEntrySheet(${Number(e.id)}, ${jsArg(e.name || "Блюдо")}, ${num(e.grams)})">✎</button>
                         <button class="icon-btn danger" title="Удалить" onclick="delEntry(${Number(e.id)})">✕</button>
                       </div>
                     </div>
@@ -1664,8 +1669,8 @@
                   </div>
                   <p class="sub">${esc(item.desc || "")}</p>
                   <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap;">
-                    <button class="btn sm gold f1" onclick="buyStars('${esc(item.id)}')">⭐ Оплатить Stars (${num(item.price_stars)})</button>
-                    ${ykReady ? `<button class="btn sm secondary f1" onclick="buyYooKassa('${esc(item.id)}', 'bank_card', this)">💳 Карта (${Math.round(num(item.price_rub))} ₽)</button><button class="btn sm secondary f1" onclick="buyYooKassa('${esc(item.id)}', 'sbp', this)">⚡ СБП (${Math.round(num(item.price_rub))} ₽)</button>` : ""}
+                    <button class="btn sm gold f1" onclick="buyStars(${jsArg(item.id)})">⭐ Оплатить Stars (${num(item.price_stars)})</button>
+                    ${ykReady ? `<button class="btn sm secondary f1" onclick="buyYooKassa(${jsArg(item.id)}, 'bank_card', this)">💳 Карта (${Math.round(num(item.price_rub))} ₽)</button><button class="btn sm secondary f1" onclick="buyYooKassa(${jsArg(item.id)}, 'sbp', this)">⚡ СБП (${Math.round(num(item.price_rub))} ₽)</button>` : ""}
                   </div>
                 </div>
               `;
@@ -1991,8 +1996,7 @@
       const g = Math.max(1, num(row.grams, 100));
       row._base100 = {
         kcal: (num(row.kcal, 0) * 100) / g,
-        p: (num(row.p, 0) * 100) / g,
-        f: (num(row.f, 0) * 100) / g,
+        p: (num(row.p, 0) * 100) / g,        f: (num(row.f, 0) * 100) / g,
         c: (num(row.c, 0) * 100) / g,
       };
     }
