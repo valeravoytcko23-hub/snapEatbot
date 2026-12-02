@@ -301,6 +301,7 @@
     let LOG_QUERY = "";
     let AI_HEALTH = null;
     let AI_USAGE = null;
+    let AI_SETTINGS = null;
     let AI_TEST_RES = null;
     let BROADCAST_JOB = null;
     let BROADCAST_PREVIEW_CNT = null;
@@ -616,11 +617,27 @@
     async function loadAiHealth() {
       const results = await Promise.allSettled([
         api("/api/admin/ai-health"),
-        api("/api/admin/ai-usage")
+        api("/api/admin/ai-usage"),
+        api("/api/admin/ai-settings")
       ]);
       if (results[0].status === "fulfilled") AI_HEALTH = results[0].value;
       if (results[1].status === "fulfilled") AI_USAGE = results[1].value;
+      if (results[2].status === "fulfilled") AI_SETTINGS = results[2].value;
       render();
+    }
+
+    async function saveAiSettings() {
+      const payload = {
+        free_monthly_limit: num(document.getElementById("aiFreeLimit")?.value, 5),
+        pro_daily_limit: num(document.getElementById("aiProDaily")?.value, 40),
+        pro_monthly_cap: num(document.getElementById("aiProMonthly")?.value, 100),
+        ai_enabled: Boolean(document.getElementById("aiEnabled")?.checked),
+        vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
+        mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked)
+      };
+      await api("/api/admin/ai-settings", { method: "POST", body: JSON.stringify(payload) });
+      toast("Настройки AI сохранены");
+      await loadAiHealth();
     }
 
     async function runAiTest() {
@@ -1031,6 +1048,7 @@
 
       if (TAB === "ai") {
         const h = AI_HEALTH || {};
+        const cfg = AI_SETTINGS || {};
         const t = AI_TEST_RES;
         app.innerHTML = topBar + `
           <div class="card-emerald">
@@ -1045,6 +1063,22 @@
             ` : ""}
             ${h.last_success ? `<div class="sub mono" style="margin-top:8px;">Последний успех: ${esc(h.last_success.provider)} (${esc(h.last_success.model)}, ${esc(h.last_success.mode)}) · ${fmtTs(h.last_success.ts)}</div>` : ""}
             ${h.last_error ? `<div class="sub mono" style="color:var(--danger);">Последняя ошибка: ${esc(h.last_error.provider)} · ${esc(h.last_error.error)} · ${fmtTs(h.last_error.ts)}</div>` : ""}
+          </div>
+
+          <div class="card">
+            <div class="row"><h3 class="h3" style="margin:0;">Управление AI и лимитами</h3><span class="pill gold">Глобальные настройки</span></div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Free · запросов в месяц</label><input id="aiFreeLimit" type="number" min="0" max="10000" value="${num(cfg.free_monthly_limit, 5)}" /></div>
+              <div class="f1"><label>Premium · запросов в день</label><input id="aiProDaily" type="number" min="0" max="10000" value="${num(cfg.pro_daily_limit, 40)}" /></div>
+              <div class="f1"><label>Premium · запросов в месяц</label><input id="aiProMonthly" type="number" min="0" max="100000" value="${num(cfg.pro_monthly_cap, 100)}" /></div>
+            </div>
+            <div class="row-tight" style="margin-top:10px;">
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiEnabled" type="checkbox" ${cfg.ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Все AI-функции</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="visionEnabled" type="checkbox" ${cfg.vision_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Vision / фото</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="mealplanAIEnabled" type="checkbox" ${cfg.mealplan_ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> AI-рационы</label>
+            </div>
+            <div class="sub" style="margin-top:8px;">Изменения сохраняются в PostgreSQL и применяются без перезапуска сервиса. Индивидуальные лимиты пользователя имеют приоритет над глобальными.</div>
+            <button class="btn gold" style="margin-top:10px;" onclick="saveAiSettings()">Сохранить настройки AI</button>
           </div>
 
           <div class="card-emerald">
