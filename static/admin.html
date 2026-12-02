@@ -1041,6 +1041,7 @@
                   </div>
                 </div>
                 <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}${p.new_users_only ? " · Только новые" : ""}${num(p.personal_uid) ? " · ID " + num(p.personal_uid) : ""}</div>
+                <div class="sub">Активаций: ${num(p.used_count)} · Привлечено: ${num(p.redeemers)} · Выручка после активации: ${num(p.revenue_rub).toFixed(2)} ₽ / ${num(p.revenue_stars)} ⭐</div>
               </div>
             `).join("") || `<p class="sub">Промокодов пока нет</p>`}
           </div>
