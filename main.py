@@ -1469,21 +1469,15 @@ async def _call_openai_compatible(
         headers["X-Title"] = "SnapEat"
 
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(24.0, connect=7.0)) as cl:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as cl:
         # Fail over to the next provider rather than retrying the same slow endpoint.
         for attempt in range(1):
             try:
                 r = await cl.post(clean_url, headers=headers, json=payload)
             except Exception as e:
-                if attempt == 1:
-                    task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-                    await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
-                    raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
-                await asyncio.sleep(0.6)
-                continue
-            if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                await asyncio.sleep(0.8)
-                continue
+                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+                raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
             if r.status_code >= 400:
                 err_snippet = _err(r.text[:240])
                 task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
