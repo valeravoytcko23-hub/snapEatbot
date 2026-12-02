@@ -294,9 +294,22 @@
 
     function getInitData() {
       const tg = initTg();
-      if (tg && typeof tg.initData === "string" && tg.initData.length > 0) return tg.initData;
       const qs = new URLSearchParams(window.location.search);
-      if (qs.get("init_data")) return qs.get("init_data");
+      const queryInitData = qs.get("init_data") || "";
+      if (queryInitData) {
+        try { sessionStorage.setItem("snapeat_init_data", queryInitData); } catch (_) {}
+        try {
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete("init_data");
+          history.replaceState(history.state, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+        } catch (_) {}
+      }
+      if (tg && typeof tg.initData === "string" && tg.initData.length > 0) return tg.initData;
+      if (queryInitData) return queryInitData;
+      try {
+        const saved = sessionStorage.getItem("snapeat_init_data") || "";
+        if (saved) return saved;
+      } catch (_) {}
       const h = window.location.hash || "";
       const m = h.match(/tgWebAppData=([^&]+)/);
       if (m) {
@@ -339,7 +352,6 @@
     async function api(path, opts = {}) {
       const initData = getInitData();
       const url = new URL(path, window.location.origin);
-      if (initData) url.searchParams.set("init_data", initData);
       const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
       if (initData) headers["X-Init-Data"] = initData;
 
@@ -358,9 +370,8 @@
 
     function backToApp() {
       const initData = getInitData();
-      const url = new URL("/", window.location.origin);
-      if (initData) url.searchParams.set("init_data", initData);
-      window.location.href = url.toString();
+      try { if (initData) sessionStorage.setItem("snapeat_init_data", initData); } catch (_) {}
+      window.location.href = "/";
     }
 
     async function downloadCsv(path) {
