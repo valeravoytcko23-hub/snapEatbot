@@ -997,8 +997,7 @@ def suggest(rem, mode="", seed=0):
         if g < 20:
             continue
         m = {"kcal": k * g / 100, "p": p * g / 100, "f": f * g / 100, "c": c * g / 100}
-        gain = (
-            (6 if mode == "protein" else 3) * min(m["p"], max(rem["p"], 0))
+        gain = (            (6 if mode == "protein" else 3) * min(m["p"], max(rem["p"], 0))
             + min(m["f"], max(rem["f"], 0))
             + min(m["c"], max(rem["c"], 0))
         )
@@ -1998,7 +1997,6 @@ def _local_food_fallback(text: str) -> list[dict]:
         )
     return items
 
-
 async def ask_ai(text: str, image: str, label_mode: bool = False):
     prepared_img = split_image(image) if image else None
     img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
@@ -2997,8 +2995,7 @@ async def on_pre_checkout(q: PreCheckoutQuery):
 
 async def _notify_payment_admins_and_user(
     uid: int, item_id: str, provider: str, stars: int = 0, amount_rub: float = 0.0, notify_user: bool = False
-):
-    it = CATALOG.get(item_id)
+):    it = CATALOG.get(item_id)
     if not it:
         return
     u = await asyncio.to_thread(get_user, uid)
@@ -3997,8 +3994,7 @@ async def add_water(r: WaterReq, init_data: str = "", x_init_data: str = Header(
     new_ml = max(0, min(10000, (cur[0]["ml"] if cur else 0) + r.ml))
     await arun(
         "INSERT INTO water(uid,day,ml) VALUES(?,?,?) ON CONFLICT(uid,day) DO UPDATE SET ml=EXCLUDED.ml",
-        (tu["id"], day, new_ml),
-    )
+        (tu["id"], day, new_ml),    )
     return {"water": new_ml}
 
 
@@ -4997,7 +4993,6 @@ async def admin_ai_test(init_data: str = "", x_init_data: str = Header(default="
     t0 = time.monotonic()
     text_items = await ask_ai("1 варёное яйцо 55 г и огурец 100 г", "", label_mode=False)
     elapsed_ms = round((time.monotonic() - t0) * 1000)
-
     tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     v0 = time.monotonic()
     vision_ok = True
