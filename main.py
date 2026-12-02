@@ -781,6 +781,26 @@ def init_db():
     run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_uid_ts ON ai_usage(uid, ts DESC)")
+    run("""CREATE TABLE IF NOT EXISTS broadcast_campaigns(
+        job_id VARCHAR(24) PRIMARY KEY,
+        admin_id BIGINT NOT NULL,
+        audience VARCHAR(24) NOT NULL,
+        message TEXT NOT NULL,
+        photo_url TEXT DEFAULT '',
+        button_text VARCHAR(64) DEFAULT '',
+        button_url TEXT DEFAULT '',
+        scheduled_at BIGINT DEFAULT 0,
+        status VARCHAR(20) NOT NULL DEFAULT 'scheduled',
+        total INT DEFAULT 0,
+        processed INT DEFAULT 0,
+        sent INT DEFAULT 0,
+        failed INT DEFAULT 0,
+        started_at BIGINT DEFAULT 0,
+        finished_at BIGINT DEFAULT 0,
+        error TEXT DEFAULT ''
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_broadcast_campaigns_due ON broadcast_campaigns(status, scheduled_at)")
+
     run("""CREATE TABLE IF NOT EXISTS admin_settings(
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -4112,6 +4132,41 @@ async def reminder_loop():
             log.warning("reminder_loop error: %s", _err(e))
 
 
+
+async def broadcast_scheduler():
+    while True:
+        try:
+            now_ts = int(time.time())
+            rows = await arun(
+                "SELECT * FROM broadcast_campaigns WHERE status='scheduled' AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 3",
+                (now_ts,),
+            )
+            for row in rows:
+                job_id = str(row["job_id"])
+                claimed = await arun_rc(
+                    "UPDATE broadcast_campaigns SET status='running' WHERE job_id=? AND status='scheduled'",
+                    (job_id,),
+                )
+                if not claimed:
+                    continue
+                job = {
+                    "job_id": job_id, "audience": row["audience"], "status": "running",
+                    "total": 0, "processed": 0, "sent": 0, "failed": 0,
+                    "started_at": now_ts, "finished_at": 0, "error": "",
+                }
+                _broadcast_jobs[job_id] = job
+                _prune_broadcast_jobs()
+                asyncio.create_task(_run_broadcast_job(
+                    job_id, int(row["admin_id"]), str(row["audience"]), str(row["message"]),
+                    str(row.get("photo_url") or ""), str(row.get("button_text") or ""), str(row.get("button_url") or "")
+                ))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("broadcast_scheduler error: %s", _err(exc))
+        await asyncio.sleep(10)
+
+
 @asynccontextmanager
 async def lifespan(app):
     global BOT_USERNAME
@@ -4139,14 +4194,17 @@ async def lifespan(app):
             )
         except Exception as e:
             log.error("webhook setup failed: %s", _err(e))
+    await arun("UPDATE broadcast_campaigns SET status='interrupted', error='Service restarted during delivery' WHERE status='running'")
     task = asyncio.create_task(reminder_loop())
     cleanup_task = asyncio.create_task(db_cleanup_loop())
+    broadcast_task = asyncio.create_task(broadcast_scheduler())
     try:
         yield
     finally:
         cleanup_task.cancel()
         task.cancel()
-        await asyncio.gather(cleanup_task, task, return_exceptions=True)
+        broadcast_task.cancel()
+        await asyncio.gather(cleanup_task, task, broadcast_task, return_exceptions=True)
         _close_pool()
         await bot.session.close()
 
@@ -5517,6 +5575,7 @@ class AdminBroadcastReq(BaseModel):
     photo_url: str = Field("", max_length=1000)
     button_text: str = Field("", max_length=64)
     button_url: str = Field("", max_length=1000)
+    scheduled_at: int = Field(0, ge=0)
 
 
 def _broadcast_markup(button_text: str = "", button_url: str = ""):
@@ -5549,6 +5608,7 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
         else:
             rows = await arun("SELECT id FROM users ORDER BY id")
         job["total"] = len(rows)
+        await arun("UPDATE broadcast_campaigns SET total=?, status='running', started_at=? WHERE job_id=?", (len(rows), int(time.time()), job_id))
         safe_msg = html.escape(raw_message.strip())
         kb = _broadcast_markup(button_text, button_url)
         for row in rows:
@@ -5571,6 +5631,8 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
             await asyncio.sleep(0.035)
         job["status"] = "completed"
         job["finished_at"] = int(time.time())
+        await arun("UPDATE broadcast_campaigns SET status='completed', total=?, processed=?, sent=?, failed=?, finished_at=? WHERE job_id=?",
+                   (job["total"], job["processed"], job["sent"], job["failed"], job["finished_at"], job_id))
         await adb_log(
             "INFO",
             "admin_broadcast",
@@ -5581,6 +5643,8 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
         job["status"] = "error"
         job["error"] = _err(e)
         job["finished_at"] = int(time.time())
+        await arun("UPDATE broadcast_campaigns SET status='error', processed=?, sent=?, failed=?, error=?, finished_at=? WHERE job_id=?",
+                   (job["processed"], job["sent"], job["failed"], job["error"][:500], job["finished_at"], job_id))
         await adb_log("ERROR", "admin_broadcast_err", _err(e), admin_id)
 
 
