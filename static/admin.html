@@ -591,7 +591,8 @@
         message: (document.getElementById("bcMessage")?.value || "").trim(),
         photo_url: (document.getElementById("bcPhoto")?.value || "").trim(),
         button_text: (document.getElementById("bcButtonText")?.value || "").trim(),
-        button_url: (document.getElementById("bcButtonUrl")?.value || "").trim()
+        button_url: (document.getElementById("bcButtonUrl")?.value || "").trim(),
+        scheduled_at: document.getElementById("bcSchedule")?.value ? Math.floor(new Date(document.getElementById("bcSchedule").value).getTime() / 1000) : 0
       };
     }
 
@@ -619,9 +620,9 @@
         body: JSON.stringify(payload)
       });
       BROADCAST_JOB = res.job;
-      toast("Рассылка запущена в фоне");
+      toast(res.job.status === "scheduled" ? "Рассылка запланирована" : "Рассылка запущена в фоне");
       render();
-      pollBroadcast(res.job_id);
+      if (res.job.status === "running") pollBroadcast(res.job_id);
     }
 
     function pollBroadcast(jobId) {
@@ -1072,6 +1073,7 @@
             <label>Текст сообщения</label>
             <textarea id="bcMessage" rows="4" placeholder="Введите текст рассылки..." oninput="renderBroadcastPreview()"></textarea>
             <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Запланировать на (пусто = сразу)</label><input id="bcSchedule" type="datetime-local" /></div>
               <div class="f1"><label>Фото URL (необязательно)</label><input id="bcPhoto" placeholder="https://..." oninput="renderBroadcastPreview()" /></div>
               <div class="f1"><label>Текст кнопки</label><input id="bcButtonText" placeholder="Например: Открыть предложение" oninput="renderBroadcastPreview()" /></div>
               <div class="f1"><label>Ссылка кнопки</label><input id="bcButtonUrl" placeholder="https://..." oninput="renderBroadcastPreview()" /></div>
@@ -1084,7 +1086,7 @@
 
             ${j ? `
               <div class="item-row" style="margin-top:12px;">
-                <div class="row"><b>Статус: ${esc(j.status)}</b><span class="mono">${num(j.processed)}/${num(j.total)}</span></div>
+                <div class="row"><b>Статус: ${esc(j.status === "scheduled" ? "Запланирована" : j.status)}</b><span class="mono">${num(j.processed)}/${num(j.total)}</span></div>
                 <div class="sub mono">Отправлено: ${num(j.sent)} · Ошибок: ${num(j.failed)}</div>
               </div>
             ` : ""}
