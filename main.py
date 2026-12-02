@@ -5556,12 +5556,12 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         (uid,),
     )
     ai_activity = await arun(
-        "SELECT src, COUNT(*) AS calls, MAX(ts) AS last_ts FROM entries "
+        "SELECT src, COUNT(*) AS calls, MAX(ts)/1000 AS last_ts FROM entries "
         "WHERE uid=? AND src IN ('text','photo','bot_chat','voice') GROUP BY src ORDER BY calls DESC",
         (uid,),
     )
     last_ai = await arun(
-        "SELECT MAX(ts) AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
+        "SELECT MAX(ts)/1000 AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
         (uid,),
     )
     u_row = rows[0]
