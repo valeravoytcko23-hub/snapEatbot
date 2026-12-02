@@ -5250,6 +5250,14 @@ async def admin_users(
     elif filter == "free":
         where.append("COALESCE(pro_until, 0) <= ?")
         params.append(now_ts)
+    elif filter == "expiring_7d":
+        where.append("pro_until > ? AND pro_until <= ?")
+        params.extend([now_ts, now_ts + 7 * 86400])
+    elif filter == "new_7d":
+        where.append("created_at >= ?")
+        params.append(now_ts - 7 * 86400)
+    elif filter == "blocked":
+        where.append("COALESCE(is_blocked,0) = 1")
     elif filter == "credits":
         where.append("(COALESCE(extra_ai_credits,0) > 0 OR COALESCE(mealplan_credits,0) > 0)")
     elif filter == "active_24h":
