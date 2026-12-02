@@ -1655,6 +1655,44 @@
       `);
     }
 
+    function renderGamificationPage(g) {
+      const lv = g.level || {}, tasks = Array.isArray(g.tasks) ? g.tasks : [];
+      const ch = g.weekly_challenge || {}, ach = Array.isArray(g.achievements) ? g.achievements : [];
+      const rec = g.records || {}, report = g.weekly_report || {}, cur = report.current || {}, prev = report.previous || {};
+      const rows = Array.isArray(report.days) ? report.days : [];
+      const done = Number(g.tasks_done || 0), total = Number(g.tasks_total || tasks.length);
+      const congrats = total && done === total
+        ? '<div class="game-congrats"><b>🎉 Великолепно! Все задания на сегодня выполнены.</b><p>Ты уделил(а) внимание питанию, воде и своим целям. Так формируется привычка — без гонки за идеалом.</p></div>'
+        : done > 0 ? '<div class="game-congrats"><b>✨ Отличный старт — '+done+' из '+total+' заданий уже позади!</b><p>Каждый небольшой шаг засчитывается. Продолжай в комфортном темпе.</p></div>' : '';
+      const taskHtml = tasks.map(function(t) {
+        const action = t.id === 'water' ? "setTab('today')" : "quickAddToMeal('" + (t.id === 'meals' ? 'lunch' : t.id === 'protein' ? 'snack' : 'breakfast') + "')";
+        const pct = t.unit === '%' ? Number(t.progress || 0) : Math.round(Number(t.progress || 0) / Math.max(1,Number(t.target || 1))*100);
+        const label = t.unit === '%' ? Number(t.progress || 0)+'%' : Number(t.progress || 0)+'/'+Number(t.target || 1);
+        return '<div class="game-task '+(t.done?'done':'')+'"><div class="game-task-icon">'+(t.done?'✓':esc(t.icon || '✦'))+'</div><div class="f1"><div class="game-task-title">'+esc(t.title)+'</div><div class="game-task-copy">'+esc(t.done?'Готово — так держать!':t.description || '')+' · '+label+'</div><div class="game-task-progress"><i style="width:'+Math.max(0,Math.min(100,pct))+'%;"></i></div></div><div style="text-align:right;"><div class="game-task-xp">+'+Number(t.xp || 0)+' XP</div>'+(t.done?'<span class="pill accent" style="margin-top:5px;">Готово</span>':'<button class="pill" style="margin-top:5px;" onclick="'+action+'">Открыть</button>')+'</div></div>';
+      }).join('');
+      const achievementHtml = ach.map(function(a) {
+        return '<div class="game-achievement '+(a.unlocked?'':'locked')+'"><div class="game-achievement-icon">'+esc(a.icon || '🏅')+'</div><div class="game-achievement-title">'+esc(a.title)+'</div><div class="game-achievement-copy">'+esc(a.description)+'</div><div class="game-task-xp" style="margin-top:7px;">'+(a.unlocked?'✓ Получено':'+'+Number(a.xp || 0)+' XP')+'</div></div>';
+      }).join('');
+      const activeDays = new Set(rows.map(function(row){return row.day;}));
+      const start = new Date((report.week_start || localIsoDate(0))+'T12:00:00');
+      const names = ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'];
+      const weekStrip = names.map(function(name,i){
+        const d = new Date(start); d.setDate(start.getDate()+i);
+        const iso = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+        const logged = activeDays.has(iso);
+        return '<div class="game-week-day '+(logged?'active':'')+'"><b>'+name+'</b><span>'+(logged?'✓ Есть запись':'—')+'</span></div>';
+      }).join('');
+      const kcalDiff = Number(cur.avg_kcal || 0)-Number(prev.avg_kcal || 0);
+      const proteinDiff = Number(cur.avg_protein || 0)-Number(prev.avg_protein || 0);
+      return '<div class="card-emerald game-hero"><div class="game-eyebrow">ТВОЙ ПУТЬ В SNAPEAT</div><div class="game-title">'+esc(lv.title || 'Новичок')+' · уровень '+Number(lv.level || 1)+'</div><div class="sub">Опыт начисляется за реальные полезные привычки — без ручных отметок и накрутки.</div><div class="game-level"><div class="game-level-badge">'+Number(lv.level || 1)+'</div><div class="f1"><div class="row"><b style="font-size:12px;">'+Number(lv.xp || 0).toLocaleString('ru-RU')+' XP</b><span class="sub">'+Number(lv.remaining_xp || 100)+' XP до следующего уровня</span></div><div class="game-xp-track"><div class="game-xp-fill" style="width:'+Math.max(0,Math.min(100,Number(lv.progress_pct || 0)))+'%;"></div></div><div class="sub">'+Number(lv.current_xp || 0)+' / 100 XP на текущем уровне</div></div></div></div>'+
+      '<div class="game-stats"><div class="game-stat"><strong>🔥 '+Number(g.streak || 0)+'</strong><span>Дней подряд</span></div><div class="game-stat"><strong>🏆 '+Number(g.best_streak || 0)+'</strong><span>Личный рекорд</span></div><div class="game-stat"><strong>⭐ '+Number(g.unlocked_count || 0)+'</strong><span>Достижений</span></div></div>'+congrats+
+      '<section class="card"><div class="game-section-head"><div><h3 class="h3" style="margin:0;">Задания на сегодня</h3><div class="sub">Выполняй в своём темпе и получай опыт</div></div><span class="pill accent">'+done+'/'+total+'</span></div>'+(taskHtml || '<div class="sub">Задания появятся после загрузки дневника.</div>')+'</section>'+
+      '<section class="card game-challenge"><div class="row"><div><div class="game-eyebrow" style="color:#8dd8ff;">НЕДЕЛЬНЫЙ ЧЕЛЛЕНДЖ</div><h3 class="h3" style="margin:5px 0 0;">'+esc(ch.title || 'Пять дней в ритме')+'</h3></div><span style="font-size:25px;">🎯</span></div><div class="sub">'+esc(ch.description || 'Записывай питание минимум в 5 разных дней этой недели.')+'</div><div class="game-challenge-track"><i style="width:'+Math.min(100,Math.round(Number(ch.progress || 0)/Math.max(1,Number(ch.target || 5))*100))+'%;"></i></div><div class="row" style="margin-top:8px;"><b style="font-size:12px;">'+Number(ch.progress || 0)+' / '+Number(ch.target || 5)+' дней</b><span class="game-task-xp">'+(ch.done?'✓ Выполнено':'Награда: +'+Number(ch.xp || 60)+' XP')+'</span></div></section>'+
+      '<section class="card"><div class="game-section-head"><div><h3 class="h3" style="margin:0;">Мои достижения</h3><div class="sub">'+Number(g.unlocked_count || 0)+' из '+Number(g.achievement_count || ach.length)+' открыто</div></div><span style="font-size:22px;">🏅</span></div><div class="game-achievements">'+achievementHtml+'</div></section>'+
+      '<section class="card"><div class="game-section-head"><div><h3 class="h3" style="margin:0;">Личные рекорды</h3><div class="sub">Твои результаты за всё время</div></div><span style="font-size:22px;">💎</span></div><div class="game-records"><div class="game-record"><strong>🔥 '+Number(rec.best_streak || 0)+' дн.</strong><span>Самая длинная серия</span></div><div class="game-record"><strong>📅 '+Number(rec.diary_days || 0)+'</strong><span>Дней с дневником</span></div><div class="game-record"><strong>🍽️ '+Number(rec.best_meals || 0)+'</strong><span>Приёмов пищи за день</span></div><div class="game-record"><strong>💪 '+Number(rec.best_protein || 0)+' г</strong><span>Лучший результат по белку</span></div><div class="game-record" style="grid-column:1/-1;"><strong>💧 '+Number(rec.best_water || 0).toLocaleString('ru-RU')+' мл</strong><span>Максимум воды за день</span></div></div></section>'+
+      '<section class="card"><div class="game-section-head"><div><h3 class="h3" style="margin:0;">Отчёт за неделю</h3><div class="sub">'+esc(report.week_start || '')+' — '+esc(report.week_end || '')+'</div></div><span style="font-size:22px;">📊</span></div><div class="game-stats" style="margin:0;"><div class="game-stat"><strong>'+Number(cur.days_logged || 0)+'/7</strong><span>Дней в дневнике</span></div><div class="game-stat"><strong>'+Number(cur.meals || 0)+'</strong><span>Приёмов пищи</span></div><div class="game-stat"><strong>'+Number(cur.avg_protein || 0)+' г</strong><span>Белка в среднем</span></div></div><div class="game-week-days">'+weekStrip+'</div><div class="item-row" style="margin-top:12px;"><div class="row"><span class="sub" style="margin:0;">Средняя калорийность</span><b>'+Number(cur.avg_kcal || 0)+' ккал/день</b></div><div class="row" style="margin-top:7px;"><span class="sub" style="margin:0;">К прошлой неделе</span><b style="color:'+(kcalDiff>0?'var(--gold)':'var(--accent)')+';">'+(prev.days_logged?(kcalDiff>0?'+':'')+kcalDiff+' ккал · белок '+(proteinDiff>0?'+':'')+proteinDiff+' г':'Собираем первую неделю')+'</b></div></div><div class="sub" style="margin-top:9px;">Отчёт обновляется автоматически по записям в дневнике. Цифры помогают видеть привычки, а не оценивать себя.</div></section>';
+    }
+
     function render() {
       const app = document.getElementById("app");
       const nav = document.getElementById("nav");
@@ -1700,7 +1738,7 @@
               ${num(ai.extra_ai_credits) > 0 ? `<span class="pill gold" onclick="openTariffsSheet()">⚡ +${num(ai.extra_ai_credits)}</span>` : ""}
             </div>
             <div class="row-tight">
-              <span class="pill">🔥 ${num(S.streak)} дн.</span>
+              <span class="pill" onclick="setTab('progress')" title="Открыть достижения">🔥 ${num(S.streak)} дн.</span>
               ${S.is_admin ? `<button type="button" class="pill" onclick="openAdminPanel()" title="Админ-панель">🛡️</button>` : ""}
               <button class="pill" onclick="load()" title="Обновить">↻</button>
             </div>
@@ -1708,6 +1746,11 @@
           ${TAB === "today" ? buildWeekStripHtml() : ""}
         </div>
       `;
+
+      if (TAB === "progress") {
+        app.innerHTML = headerCard + renderGamificationPage(S.gamification || {});
+        return;
+      }
 
       if (TAB === "today") {
         const ringR = 46;
