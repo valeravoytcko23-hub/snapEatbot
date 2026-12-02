@@ -324,6 +324,15 @@ async def _check_user_in_channel_cached(uid: int) -> bool:
 
 _pool: ConnectionPool | None = None
 _pool_lock = threading.Lock()
+_gamification_cache: dict[tuple[int, str], tuple[float, dict]] = {}
+_gamification_cache_lock = threading.Lock()
+_GAMIFICATION_CACHE_TTL_SEC = 30
+
+
+def _invalidate_gamification_cache(uid: int) -> None:
+    with _gamification_cache_lock:
+        for key in [key for key in _gamification_cache if key[0] == int(uid)]:
+            _gamification_cache.pop(key, None)
 
 
 def _err(msg) -> str:
@@ -3031,7 +3040,14 @@ def calc_streak(uid, today):
 
 def _build_gamification(uid: int, today: str, user: dict) -> dict:
     """Award one-time XP and build the user's daily/weekly progress snapshot."""
-    today_d = date.fromisoformat(norm_day(today))
+    today = norm_day(today)
+    cache_key = (int(uid), today)
+    now_mono = time.monotonic()
+    with _gamification_cache_lock:
+        cached = _gamification_cache.get(cache_key)
+        if cached and cached[0] > now_mono:
+            return cached[1]
+    today_d = date.fromisoformat(today)
     today_s = today_d.isoformat()
     now_ts = int(time.time())
     water_goal_ml = water_goal(user.get("weight"), user.get("workouts_per_week") or 0)
@@ -3149,7 +3165,7 @@ def _build_gamification(uid: int, today: str, user: dict) -> dict:
          "unlocked_at": unlocked[item["id"]]["unlocked_at"] if item["id"] in unlocked else None}
         for item in ACHIEVEMENTS
     ]
-    return {
+    result = {
         "today": today_s,
         "tasks": tasks,
         "tasks_done": sum(1 for task in tasks if task["done"]),
@@ -3185,6 +3201,9 @@ def _build_gamification(uid: int, today: str, user: dict) -> dict:
             "days": week_rows,
         },
     }
+    with _gamification_cache_lock:
+        _gamification_cache[cache_key] = (time.monotonic() + _GAMIFICATION_CACHE_TTL_SEC, result)
+    return result
 
 
 def parse_payload(payload):
@@ -3670,6 +3689,7 @@ async def on_addfood_cb(cb: CallbackQuery):
                 rec["meal"],
             ),
         )
+    _invalidate_gamification_cache(int(cb.from_user.id))
     await cb.answer("Добавлено в дневник!")
     try:
         await cb.message.edit_reply_markup(reply_markup=None)
@@ -4324,6 +4344,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
         "INSERT INTO weights(uid,day,weight) VALUES(?,?,?) ON CONFLICT(uid,day) DO UPDATE SET weight=EXCLUDED.weight",
         (tu["id"], date.today().isoformat(), p.weight),
     )
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"norm": n, "ai_note": ai_note, "name": clean_name}
 
 
@@ -4345,6 +4366,7 @@ async def log_weight(r: WeightLogReq, init_data: str = "", x_init_data: str = He
         await arun("UPDATE users SET weight=?, start_weight=?, last_seen=? WHERE id=?", (r.weight, r.weight, int(time.time()), tu["id"]))
     else:
         await arun("UPDATE users SET weight=?, last_seen=? WHERE id=?", (r.weight, int(time.time()), tu["id"]))
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True, "weight": r.weight}
 
 
@@ -4366,6 +4388,7 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
             (tu["id"], day, it.name, it.grams, it.kcal, it.p, it.f, it.c, r.src, int(time.time() * 1000) + i, r.meal),
         )
     await arun("UPDATE users SET last_seen=? WHERE id=?", (int(time.time()), tu["id"]))
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True}
 
 
@@ -4389,6 +4412,7 @@ async def copy_meal(r: CopyMealReq, init_data: str = "", x_init_data: str = Head
             "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (tu["id"], td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", int(time.time() * 1000) + i, r.meal),
         )
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True, "count": len(rows)}
 
 
@@ -4409,6 +4433,7 @@ async def edit_entry(eid: int, r: EditReq, init_data: str = "", x_init_data: str
         "UPDATE entries SET grams=?,kcal=?,p=?,f=?,c=? WHERE id=? AND uid=?",
         (round(r.grams, 1), new_kcal, new_p, new_f, new_c, eid, tu["id"]),
     )
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True}
 
 
@@ -4416,6 +4441,7 @@ async def edit_entry(eid: int, r: EditReq, init_data: str = "", x_init_data: str
 async def del_entry(eid: int, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
     await arun("DELETE FROM entries WHERE id=? AND uid=?", (eid, tu["id"]))
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True}
 
 
@@ -4434,6 +4460,7 @@ async def add_water(r: WaterReq, init_data: str = "", x_init_data: str = Header(
         "INSERT INTO water(uid,day,ml) VALUES(?,?,?) ON CONFLICT(uid,day) DO UPDATE SET ml=EXCLUDED.ml",
         (tu["id"], day, new_ml),
     )
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"water": new_ml}
 
 
@@ -4725,6 +4752,7 @@ async def apply_combo(cid: int, r: ComboApplyReq, init_data: str = "", x_init_da
             (tu["id"], day_str, parsed_it["name"], parsed_it["grams"], parsed_it["kcal"], parsed_it["p"], parsed_it["f"], parsed_it["c"], "combo", int(time.time() * 1000) + idx, target_meal),
         )
     await arun("UPDATE user_combos SET uses_count=COALESCE(uses_count,0)+1 WHERE id=? AND uid=?", (cid, tu["id"]))
+    _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True, "added": len(it_list)}
 
 
