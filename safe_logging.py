@@ -4,26 +4,25 @@ import logging
 import re
 
 
-class AccessLogQueryRedactionFilter(logging.Filter):
-    """Remove query strings from Uvicorn access-log records.
+def redact_request_target(value: str) -> str:
+    """Remove query strings and Telegram webhook secrets from request targets."""
+    clean_path = (value or "").partition("?")[0]
+    return re.sub(r"(?<=/webhook/)[^/?]+", "[REDACTED]", clean_path)
 
-    Query parameters can contain Telegram WebApp init_data, signed tokens,
-    personal data, and other credentials. Keep method, path, status, and timing
-    visibility without persisting the query string.
-    """
+
+class AccessLogQueryRedactionFilter(logging.Filter):
+    """Remove credentials from Uvicorn access-log records."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
         if isinstance(args, tuple) and len(args) >= 3:
             request_target = args[2]
             if isinstance(request_target, str):
-                clean_path = request_target.partition("?")[0]
-                clean_path = re.sub(
-                    r"(?<=/webhook/)[^/?]+",
-                    "[REDACTED]",
-                    clean_path,
+                record.args = (
+                    *args[:2],
+                    redact_request_target(request_target),
+                    *args[3:],
                 )
-                record.args = (*args[:2], clean_path, *args[3:])
         return True
 
 
