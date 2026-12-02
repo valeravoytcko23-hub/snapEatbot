@@ -4325,6 +4325,69 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     return {"items": items, "source": source, "ai": ai_status(updated_u)}
 
 
+class CoachReq(BaseModel):
+    day: str = Field("", max_length=10)
+
+
+@app.post("/api/ai/coach")
+async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not check_flood(tu["id"], "coach"):
+        raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
+    u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if u.get("kcal") is None:
+        raise HTTPException(400, "Сначала заполните профиль и рассчитайте КБЖУ")
+    day = norm_day(r.day)
+    _, totals = await asyncio.to_thread(day_totals, u["id"], day)
+    targets = {k: round(float(u.get(k) or 0), 1) for k in ("kcal", "p", "f", "c")}
+    remaining = {k: round(targets[k] - float(totals.get(k) or 0), 1) for k in targets}
+    context = {"date": day, "targets": targets, "consumed": totals, "remaining": remaining,
+               "goal": u.get("goal") or "keep", "food_pref": u.get("food_pref") or "balanced"}
+    cache_key = "coach:" + hashlib.sha256(
+        json.dumps({"uid": tu["id"], **context}, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()[:28]
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        updated_u = await asyncio.to_thread(get_user, u["id"])
+        return {**cached, "source": "cache", "ai": ai_status(updated_u)}
+    source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
+    if not source:
+        raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите пакет или PRO либо напишите {SUPPORT_HANDLE}.")
+    schema = {"type": "OBJECT", "required": ["title", "message", "action", "cta"], "properties": {
+        "title": {"type": "STRING"}, "message": {"type": "STRING"},
+        "action": {"type": "STRING"}, "cta": {"type": "STRING"}}}
+    prompt = (
+        "Дай одну короткую, доброжелательную и практичную рекомендацию для дневника питания. "
+        "Учитывай только предоставленные данные КБЖУ и цель пользователя. Не ставь диагнозы, "
+        "не обещай медицинских результатов, не стыди пользователя, не советуй голодать, пропускать еду "
+        "или резко ограничивать калории. Если дневник пустой — предложи записать первый приём пищи. "
+        "Верни JSON: title (до 55 символов), message (до 220 символов), action и cta (до 30 символов). "
+        "action строго одно из: meal, water. На русском языке. Данные: "
+        + json.dumps(context, ensure_ascii=False)
+    )
+    try:
+        raw = await _call_gemini_raw(
+            "Ты — бережный AI-коуч по пищевым привычкам SnapEat. Давай только безопасные, реалистичные рекомендации.",
+            [{"text": prompt}], schema, temp=0.35, timeout_sec=18.0, max_tokens=260,
+        )
+        data = _extract_json_obj(raw)
+        action = str(data.get("action") or "meal").strip().lower()
+        if action not in ("meal", "water"):
+            action = "meal"
+        result = {
+            "title": str(data.get("title") or "Твой следующий шаг").strip()[:55],
+            "message": str(data.get("message") or "Продолжай вести дневник в комфортном темпе.").strip()[:220],
+            "action": action,
+            "cta": str(data.get("cta") or ("Добавить еду" if action == "meal" else "+250 мл воды")).strip()[:30],
+        }
+        _cache_set(cache_key, result)
+    except BaseException:
+        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+        raise
+    updated_u = await asyncio.to_thread(get_user, u["id"])
+    return {**result, "source": source, "ai": ai_status(updated_u)}
+
+
 class MealPlanReq(BaseModel):
     day: str = ""
     prefs: str = Field("", max_length=300)
