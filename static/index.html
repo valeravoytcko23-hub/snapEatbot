@@ -2572,7 +2572,10 @@
           </div>
 
           <div class="card" id="tariffsSection">
-            <h3 class="h3">👑 SnapEat Pro и пакеты запросов</h3>
+            <div class="row" style="gap:8px;align-items:center;">
+              <h3 class="h3" style="margin:0;">👑 SnapEat Pro и пакеты запросов</h3>
+              <button class="chip" onclick="openTariffsSheet()">Сравнить Free / Pro</button>
+            </div>
             <p class="sub">Выберите подписку Pro или разовый пакет запросов. Доступны Stars и оплата картой / СБП через ЮKassa.</p>
             ${(S.catalog || []).map(item => {
               const isFeatured = item.id === "sub_30d" || item.badge === "Основной" || item.badge === "Популярный";
