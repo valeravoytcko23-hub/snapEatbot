@@ -2128,14 +2128,6 @@
               <div class="f1"><label>Рост (см)</label><input id="qHeight" type="number" min="100" max="250" value="175" /></div>
               <div class="f1"><label>Вес (кг)</label><input id="qWeight" type="number" step="0.1" min="30" max="300" value="72" /></div>
             </div>
-            <div class="row">
-              <div class="f1">
-                <label>Предпочтения питания</label>
-              <select id="profileFoodPref"><option value="balanced" ${(p.food_pref || "balanced")==="balanced"?"selected":""}>Сбалансированное</option><option value="high_protein" ${p.food_pref==="high_protein"?"selected":""}>Больше белка</option><option value="low_sweet" ${p.food_pref==="low_sweet"?"selected":""}>Меньше сладкого</option><option value="low_carb" ${p.food_pref==="low_carb"?"selected":""}>Меньше углеводов</option></select>
-              <label>Тип тренировок</label>
-              <select id="profileWorkoutType"><option value="mixed" ${(p.workout_type || "mixed")==="mixed"?"selected":""}>Смешанные</option><option value="strength" ${p.workout_type==="strength"?"selected":""}>Силовые</option><option value="cardio" ${p.workout_type==="cardio"?"selected":""}>Кардио</option></select>
-              <label>Аллергии и продукты-исключения</label>
-              <textarea id="profileAllergies" rows="2" maxlength="500" placeholder="Например: арахис, морепродукты, лактоза...">${esc(p.allergies || "")}</textarea>
               <label>Активность</label>
                 <select id="qAct">
                   <option value="1.2">Минимальная</option>
@@ -2733,6 +2725,12 @@
                 <div class="f1"><label>Цель по весу (кг)</label><input id="pTargetWeight" type="number" step="0.1" value="${p.target_weight != null ? num(p.target_weight, 68) : ""}" placeholder="Например: 68" /></div>
                 <div class="f1"><label>Тренировок / нед</label><input id="pWorkouts" type="number" min="0" max="14" value="${num(p.workouts_per_week, 2)}" /></div>
               </div>
+              <label>Предпочтения питания</label>
+              <select id="profileFoodPref"><option value="balanced" ${(p.food_pref || "balanced")==="balanced"?"selected":""}>Сбалансированное</option><option value="high_protein" ${p.food_pref==="high_protein"?"selected":""}>Больше белка</option><option value="low_sweet" ${p.food_pref==="low_sweet"?"selected":""}>Меньше сладкого</option><option value="low_carb" ${p.food_pref==="low_carb"?"selected":""}>Меньше углеводов</option></select>
+              <label>Тип тренировок</label>
+              <select id="profileWorkoutType"><option value="mixed" ${(p.workout_type || "mixed")==="mixed"?"selected":""}>Смешанные</option><option value="strength" ${p.workout_type==="strength"?"selected":""}>Силовые</option><option value="cardio" ${p.workout_type==="cardio"?"selected":""}>Кардио</option></select>
+              <label>Аллергии и продукты-исключения</label>
+              <textarea id="profileAllergies" rows="2" maxlength="500" placeholder="Например: арахис, морепродукты, лактоза...">${esc(p.allergies || "")}</textarea>
               <label>Активность</label>
               <select id="pAct">
                 <option value="1.2" ${num(p.act, 1.375) === 1.2 ? "selected" : ""}>Минимальная (1.2)</option>
