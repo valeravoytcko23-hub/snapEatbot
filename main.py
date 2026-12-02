@@ -1814,9 +1814,12 @@ async def _call_gemini_raw_impl(
             async def _groq_call():
                 try:
                     async with _ai_sem:
-                        return await _call_openai_compatible(
-                            GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
-                            system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
+                        return await asyncio.wait_for(
+                            _call_openai_compatible(
+                                GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
+                                system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
+                            ),
+                            timeout=7.0,
                         )
                 except Exception:
                     _set_provider_cooldown(groq_cd, 60)
