@@ -1463,15 +1463,13 @@ async def _call_openai_compatible(
 
     started_at = time.monotonic()
     async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as cl:
-        # Fail over to the next provider rather than retrying the same slow endpoint.
-        for attempt in range(1):
-            try:
-                r = await cl.post(clean_url, headers=headers, json=payload)
-            except Exception as e:
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
-                raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
-            if r.status_code in (400, 422) and "response_format" in payload:
+        try:
+            r = await cl.post(clean_url, headers=headers, json=payload)
+        except Exception as e:
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+            await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+            raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
+        if r.status_code in (400, 422) and "response_format" in payload:
                 err_lower = (r.text or "").lower()
                 if any(marker in err_lower for marker in ("response_format", "json_object", "json mode", "structured output")):
                     log.info("%s does not support JSON response_format; retrying once with JSON-only prompt", provider_name)
@@ -1491,8 +1489,17 @@ async def _call_openai_compatible(
                 )
                 raise RuntimeError(f"{provider_name} {r.status_code}: {err_snippet}")
 
-            data = r.json()
-            msg_obj = ((data.get("choices") or [{}])[0].get("message") or {})
+            try:
+                data = r.json()
+            except Exception:
+                raise RuntimeError(f"{provider_name} вернул некорректный JSON")
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"{provider_name} вернул пустой список choices")
+            choice = choices[0] or {}
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError(f"{provider_name} обрезал ответ по лимиту max_tokens")
+            msg_obj = choice.get("message") or {}
             raw_content = msg_obj.get("content")
             if isinstance(raw_content, list):
                 txt = "".join(seg.get("text", "") for seg in raw_content if isinstance(seg, dict)).strip()
@@ -4269,7 +4276,9 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower()}, sort_keys=True).encode()).hexdigest()[:24]
     cached = _cache_get(cache_key)
     if cached is not None:
-        return json.loads(json.dumps(cached))
+        cached_result = json.loads(json.dumps(cached))
+        cached_result["plan_source"] = "cache"
+        return cached_result
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
     if not mp_source:
         raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
