@@ -2311,6 +2311,9 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
             f"Ж {norm_rem['f']} г, У {norm_rem['c']} г. "
             f"{ctx_line}"
             f"Пожелания: {clean_prefs or 'простые доступные продукты'}. "
+            "Составь полноценный план на остаток дня из 2–4 отдельных приёмов пищи; не ограничивайся одним блюдом. "
+            "В каждом приёме должно быть минимум 2 продукта с граммовками и КБЖУ. "
+            "Верни полный JSON целиком, не пропускай приёмы пищи и не обрывай массивы. "
             f"meal: breakfast|lunch|dinner|snack."
         )
         try:
@@ -2332,10 +2335,10 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                                 valid_items.append(normalized_item)
                         except Exception:
                             continue
-                if valid_items:
+                if len(valid_items) >= 2:
                     meals.append({"meal": m_key, "title": str(ml.get("title") or m_key)[:60], "items": valid_items})
-            if not meals:
-                raise ValueError("No valid meals generated")
+            if len(meals) < 2:
+                raise ValueError(f"Incomplete meal plan: only {len(meals)} complete meals generated")
 
             # Independently audit the model's claimed daily totals. Keep the menu
             # available, but make material deviations visible in server logs.
