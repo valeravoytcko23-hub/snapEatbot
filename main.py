@@ -1439,21 +1439,25 @@ def _normalize_relay_ask_url(url: str) -> str:
 
 
 async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_ms: int, success: bool = True, provider: str = "AI"):
-    """Best-effort async telemetry. Queue one small insert without delaying the user response."""
+    """Best-effort per-user token and estimated-cost telemetry."""
     usage = usage or {}
+    prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
+    completion_tokens = max(0, int(usage.get("completion_tokens") or 0))
+    input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
+    output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
+    estimated_cost = (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
     values = (
         int(time.time()), str(task or "other")[:24], str(provider or "AI")[:40], str(model or "")[:120],
-        max(0, int(usage.get("prompt_tokens") or 0)),
-        max(0, int(usage.get("completion_tokens") or 0)),
-        max(0, int(usage.get("total_tokens") or 0)),
+        prompt_tokens, completion_tokens, max(0, int(usage.get("total_tokens") or 0)),
         max(0, min(600000, int(duration_ms or 0))), 1 if success else 0,
+        max(0, int(_current_ai_uid.get() or 0)), float(estimated_cost),
     )
 
     async def _write():
         try:
             await arun(
-                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success,uid,estimated_cost_usd) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 values,
             )
         except Exception as exc:
