@@ -66,10 +66,10 @@ AI_KEY = (
     or os.getenv("AI_KEY_1")
     or ""
 ).strip()
-AI_MODEL = (os.getenv("AI_MODEL") or "gemini-2.5-flash").strip()
+AI_MODEL = (os.getenv("AI_MODEL") or "gemini-3.5-flash-lite").strip()
 AI_FALLBACK_MODELS = [
     m.strip()
-    for m in (os.getenv("AI_FALLBACK_MODELS") or "gemini-2.5-flash,gemini-2.0-flash").split(",")
+    for m in (os.getenv("AI_FALLBACK_MODELS") or "gemini-3.8-flash").split(",")
     if m.strip()
 ]
 
@@ -1708,107 +1708,133 @@ async def _call_gemini_raw_impl(
     models = _model_candidates() if AI_KEY else []
 
     async with _ai_sem:
-        # Gemini credentials in this deployment currently resolve to 404 for both
-        # configured model IDs. Avoid spending a full timeout on a known-bad route
-        # when ProxyAPI is explicitly the primary provider.
-        if models and not PROXYAPI_PRIORITY:
-            async with httpx.AsyncClient(timeout=timeout_sec) as cl:
+        # Gemini is an independent fallback after the priority ProxyAPI route.
+        # Old Gemini 2.5/2.0 IDs are retired; current defaults use Flash-Lite first.
+        if models:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(min(float(timeout_sec), 16.0), connect=5.0)
+            ) as cl:
                 for model in models:
+                    cooldown_key = f"Gemini:{model}"
+                    if _is_provider_on_cooldown(cooldown_key):
+                        log.info("Skipping Gemini model %s during provider cooldown", model)
+                        continue
+
+                    model_body = json.loads(json.dumps(body))
+                    generation = model_body["generationConfig"]
+                    # Gemini 3.x uses thinking_level; avoid obsolete sampling controls.
+                    generation.pop("temperature", None)
+                    generation["thinkingConfig"] = {
+                        "thinkingLevel": "minimal" if "flash-lite" in model else "low"
+                    }
                     url = AI_URL.format(model)
-                    for attempt in range(2):
-                        r = None
-                        for mode in modes:
-                            headers, params = {"Content-Type": "application/json"}, {}
-                            if mode == "bearer":
-                                headers["Authorization"] = f"Bearer {AI_KEY}"
-                            else:
-                                params["key"] = AI_KEY
-                            try:
-                                r = await cl.post(url, headers=headers, params=params, json=body)
-                            except Exception as e:
-                                last_err = f"Gemini сеть ({model}): {type(e).__name__}"
-                                if not primary_err:
-                                    primary_err = last_err
-                                log.warning("Gemini request failed (%s, %s): %s", model, mode, _err(e))
-                                r = None
-                                break
-                            if r.status_code not in (401, 403):
-                                break
-
-                        if r is None:
-                            if attempt == 0:
-                                await asyncio.sleep(0.5)
-                                continue
-                            break
-
-                        if r.status_code in (429, 500, 502, 503, 504):
-                            try:
-                                msg = r.json()["error"]["message"]
-                            except Exception:
-                                msg = r.text[:120]
-                            err_txt = f"Gemini {r.status_code} ({model}): {_err(msg)}"
-                            if not primary_err:
-                                primary_err = err_txt
-                            last_err = err_txt
-                            log.warning("Transient %s on %s (attempt %d): %s", r.status_code, model, attempt + 1, _err(msg))
-                            if attempt == 0:
-                                await asyncio.sleep(0.7)
-                                continue
-                            break
-
-                        if r.status_code == 404:
-                            if not primary_err:
-                                last_err = f"Модель {model} недоступна (404)"
-                            log.warning("Model 404: %s", model)
-                            break
-
-                        if r.status_code >= 400:
-                            try:
-                                msg = r.json()["error"]["message"]
-                            except Exception:
-                                msg = r.text[:160]
-                            err_txt = f"Gemini {r.status_code}: {_err(msg)}"
-                            if not primary_err:
-                                primary_err = err_txt
-                            last_err = err_txt
-                            log.error("Gemini HTTP %s (%s): %s", r.status_code, model, _err(r.text[:500]))
-                            if has_any_fallback:
-                                break
-                            await adb_log("ERROR", "ai_http_error", err_txt)
-                            raise HTTPException(502, "ИИ временно недоступен. Попробуйте через пару минут.")
-
+                    r = None
+                    for mode in modes:
+                        headers, params = {"Content-Type": "application/json"}, {}
+                        if mode == "bearer":
+                            headers["Authorization"] = f"Bearer {AI_KEY}"
+                        else:
+                            params["key"] = AI_KEY
                         try:
-                            data = r.json()
-                            cands = data.get("candidates") or []
-                            if not cands:
-                                raise ValueError(f"no candidates: {data.get('promptFeedback')}")
-                            raw = "".join(
-                                p.get("text", "")
-                                for p in (cands[0].get("content") or {}).get("parts", [])
-                                if not p.get("thought")
-                            )
-                            if not raw.strip():
-                                raise ValueError("empty text")
-                            _extract_json_obj(raw)
-                            has_img = any("inline_data" in p for p in parts)
-                            mode = "vision" if has_img else "text"
-                            _record_ai_success("Gemini", model, mode)
-                            meta = data.get("usageMetadata") or {}
-                            usage = {
-                                "prompt_tokens": meta.get("promptTokenCount", 0),
-                                "completion_tokens": meta.get("candidatesTokenCount", 0),
-                                "total_tokens": meta.get("totalTokenCount", 0),
-                            }
-                            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-                            await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider="Gemini")
-                            return raw
+                            r = await cl.post(url, headers=headers, params=params, json=model_body)
                         except Exception as e:
-                            err_txt = f"Gemini ответ ({model}): {_err(e)}"
+                            last_err = f"Gemini сеть ({model}): {type(e).__name__}"
                             if not primary_err:
-                                primary_err = err_txt
-                            last_err = err_txt
-                            log.warning("Bad response payload from %s: %s", model, _err(e))
+                                primary_err = last_err
+                            _set_provider_cooldown(cooldown_key, 45)
+                            log.warning("Gemini request failed (%s, %s): %s", model, mode, _err(e))
+                            r = None
                             break
+                        if r.status_code not in (401, 403):
+                            break
+
+                    if r is None:
+                        continue
+                    if r.status_code in (429, 500, 502, 503, 504):
+                        try:
+                            msg = r.json()["error"]["message"]
+                        except Exception:
+                            msg = r.text[:120]
+                        err_txt = f"Gemini {r.status_code} ({model}): {_err(msg)}"
+                        if not primary_err:
+                            primary_err = err_txt
+                        last_err = err_txt
+                        _set_provider_cooldown(cooldown_key, 60 if r.status_code == 429 else 45)
+                        log.warning("Transient %s on %s; failing over: %s", r.status_code, model, _err(msg))
+                        continue
+
+                    if r.status_code == 404:
+                        _set_provider_cooldown(cooldown_key, 3600)
+                        last_err = f"Модель {model} недоступна (404)"
+                        log.warning("Model 404: %s", model)
+                        continue
+
+                    if r.status_code in (400, 422):
+                        err_lower = (r.text or "").lower()
+                        if any(marker in err_lower for marker in ("responseschema", "response_schema", "responsemimetype", "response_mime_type")):
+                            log.info("Gemini %s rejected structured-output schema; retrying once with JSON-only prompt", model)
+                            fallback_body = json.loads(json.dumps(model_body))
+                            fallback_body["generationConfig"].pop("responseMimeType", None)
+                            fallback_body["generationConfig"].pop("responseSchema", None)
+                            try:
+                                r = await cl.post(url, headers=headers, params=params, json=fallback_body)
+                            except Exception as e:
+                                _set_provider_cooldown(cooldown_key, 45)
+                                log.warning("Gemini JSON fallback failed (%s): %s", model, _err(e))
+                                continue
+
+                    if r.status_code >= 400:
+                        try:
+                            msg = r.json()["error"]["message"]
+                        except Exception:
+                            msg = r.text[:160]
+                        err_txt = f"Gemini {r.status_code} ({model}): {_err(msg)}"
+                        if not primary_err:
+                            primary_err = err_txt
+                        last_err = err_txt
+                        log.warning("Gemini HTTP %s (%s): %s", r.status_code, model, _err(msg))
+                        if has_any_fallback:
+                            continue
+                        await adb_log("ERROR", "ai_http_error", err_txt)
+                        raise HTTPException(502, "ИИ временно недоступен. Попробуйте через пару минут.")
+
+                    try:
+                        data = r.json()
+                        cands = data.get("candidates") or []
+                        if not cands:
+                            raise ValueError(f"no candidates: {data.get('promptFeedback')}")
+                        candidate = cands[0]
+                        finish_reason = candidate.get("finishReason")
+                        if finish_reason == "MAX_TOKENS":
+                            raise ValueError("Gemini response truncated at maxOutputTokens")
+                        raw = "".join(
+                            p.get("text", "")
+                            for p in (candidate.get("content") or {}).get("parts", [])
+                            if not p.get("thought")
+                        )
+                        if not raw.strip():
+                            raise ValueError("empty text")
+                        _extract_json_obj(raw)
+                        has_img = any("inline_data" in p for p in parts)
+                        mode = "vision" if has_img else "text"
+                        _record_ai_success("Gemini", model, mode)
+                        meta = data.get("usageMetadata") or {}
+                        usage = {
+                            "prompt_tokens": meta.get("promptTokenCount", 0),
+                            "completion_tokens": meta.get("candidatesTokenCount", 0),
+                            "total_tokens": meta.get("totalTokenCount", 0),
+                        }
+                        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+                        await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider="Gemini")
+                        return raw
+                    except Exception as e:
+                        err_txt = f"Gemini ответ ({model}): {_err(e)}"
+                        if not primary_err:
+                            primary_err = err_txt
+                        last_err = err_txt
+                        _set_provider_cooldown(cooldown_key, 30)
+                        log.warning("Bad response payload from %s: %s", model, _err(e))
+                        continue
 
         if has_free:
             try:
