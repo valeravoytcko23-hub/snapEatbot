@@ -5760,6 +5760,17 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "WHERE uid=? AND src IN ('text','photo','bot_chat','voice') GROUP BY src ORDER BY calls DESC",
         (uid,),
     )
+    ai_usage_rows = await arun(
+        "SELECT task, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd, COALESCE(AVG(duration_ms),0) AS avg_ms "
+        "FROM ai_usage WHERE uid=? GROUP BY task ORDER BY tokens DESC",
+        (uid,),
+    )
+    ai_usage_total = await arun(
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd FROM ai_usage WHERE uid=?",
+        (uid,),
+    )
     last_ai = await arun(
         "SELECT MAX(ts)/1000 AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
         (uid,),
@@ -5778,6 +5789,8 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "requests": reqs,
         "promo_history": promo_history,
         "ai_activity": ai_activity,
+        "ai_usage": ai_usage_rows,
+        "ai_usage_total": ai_usage_total[0] if ai_usage_total else {"calls": 0, "tokens": 0, "estimated_cost_usd": 0},
         "admin_actions": actions,
     }
 
