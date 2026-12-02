@@ -795,10 +795,12 @@ def init_db():
         processed INT DEFAULT 0,
         sent INT DEFAULT 0,
         failed INT DEFAULT 0,
+        blocked INT DEFAULT 0,
         started_at BIGINT DEFAULT 0,
         finished_at BIGINT DEFAULT 0,
         error TEXT DEFAULT ''
     )""")
+    run("ALTER TABLE broadcast_campaigns ADD COLUMN IF NOT EXISTS blocked INT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_broadcast_campaigns_due ON broadcast_campaigns(status, scheduled_at)")
 
     run("""CREATE TABLE IF NOT EXISTS admin_settings(
@@ -4152,6 +4154,7 @@ async def broadcast_scheduler():
                 job = {
                     "job_id": job_id, "audience": row["audience"], "status": "running",
                     "total": 0, "processed": 0, "sent": 0, "failed": 0,
+        "blocked": 0,
                     "started_at": now_ts, "finished_at": 0, "error": "",
                 }
                 _broadcast_jobs[job_id] = job
@@ -5625,15 +5628,19 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
                 except TelegramRetryAfter as ra:
                     wait_s = min(float(getattr(ra, "retry_after", 2) or 2) + 0.2, 15.0)
                     await asyncio.sleep(wait_s)
-                except Exception:
-                    job["failed"] += 1
+                except Exception as send_exc:
+                    err_text = str(send_exc).lower()
+                    if "blocked by the user" in err_text or "bot was blocked" in err_text or "user is deactivated" in err_text:
+                        job["blocked"] += 1
+                    else:
+                        job["failed"] += 1
                     break
             job["processed"] += 1
             await asyncio.sleep(0.035)
         job["status"] = "completed"
         job["finished_at"] = int(time.time())
-        await arun("UPDATE broadcast_campaigns SET status='completed', total=?, processed=?, sent=?, failed=?, finished_at=? WHERE job_id=?",
-                   (job["total"], job["processed"], job["sent"], job["failed"], job["finished_at"], job_id))
+        await arun("UPDATE broadcast_campaigns SET status='completed', total=?, processed=?, sent=?, failed=?, blocked=?, finished_at=? WHERE job_id=?",
+                   (job["total"], job["processed"], job["sent"], job["failed"], job["blocked"], job["finished_at"], job_id))
         await adb_log(
             "INFO",
             "admin_broadcast",
@@ -5644,8 +5651,8 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
         job["status"] = "error"
         job["error"] = _err(e)
         job["finished_at"] = int(time.time())
-        await arun("UPDATE broadcast_campaigns SET status='error', processed=?, sent=?, failed=?, error=?, finished_at=? WHERE job_id=?",
-                   (job["processed"], job["sent"], job["failed"], job["error"][:500], job["finished_at"], job_id))
+        await arun("UPDATE broadcast_campaigns SET status='error', processed=?, sent=?, failed=?, blocked=?, error=?, finished_at=? WHERE job_id=?",
+                   (job["processed"], job["sent"], job["failed"], job["blocked"], job["error"][:500], job["finished_at"], job_id))
         await adb_log("ERROR", "admin_broadcast_err", _err(e), admin_id)
 
 
