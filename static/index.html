@@ -1099,6 +1099,9 @@
     let ADD_SUBTAB = "ai";
     let AI_PREVIEW = [];
     let AI_PREVIEW_SRC = "text";
+    let SAVED_COMBOS = [];
+    let SAVED_COMBOS_LOADING = false;
+    let SAVED_COMBOS_LOADED = false;
     let LABEL_MODE = false;
     let MEALPLAN_DATA = null;
     let WEEK_MENU_DATA = null;
@@ -1919,7 +1922,7 @@
 
             <div class="seg">
               <button class="${ADD_SUBTAB === "ai" ? "on" : ""}" onclick="ADD_SUBTAB='ai';render()">✨ ИИ / Фото</button>
-              <button class="${ADD_SUBTAB === "quick" ? "on" : ""}" onclick="ADD_SUBTAB='quick';render()">★ Моё и Идеи</button>
+              <button class="${ADD_SUBTAB === "quick" ? "on" : ""}" onclick="openQuickTab()">★ Моё и Идеи</button>
               <button class="${ADD_SUBTAB === "manual" ? "on" : ""}" onclick="ADD_SUBTAB='manual';render()">✍️ Вручную</button>
             </div>
 
@@ -1964,6 +1967,7 @@
                   const totP = Math.round(selItems.reduce((a, b) => a + num(b.p), 0) * 10) / 10;
                   const totF = Math.round(selItems.reduce((a, b) => a + num(b.f), 0) * 10) / 10;
                   const totC = Math.round(selItems.reduce((a, b) => a + num(b.c), 0) * 10) / 10;
+                  const confidence = AI_PREVIEW.reduce((min, item) => Math.min(min, num(item._confidence, 0.5)), 1);
                   return `
                   <div style="margin-top:14px;border-top:1px solid var(--border);padding-top:10px;">
                     <div class="row">
@@ -1976,7 +1980,8 @@
                       Ж ${totF}г ·
                       У ${totC}г
                     </div>
-                    ${AI_PREVIEW.some(x => num(x._confidence, 1) < 0.65 || x._needs_clarification) ? `<div class="sub" style="color:var(--gold);margin-top:7px;">⚠️ ИИ не уверен в распознавании. Проверьте состав и вес; при необходимости исправьте позиции вручную.</div>` : ""}
+                    <div class="sub" style="margin-top:7px;">Оценка примерная. Уверенность AI: <b>${Math.round(confidence * 100)}%</b> — субъективная оценка модели, не гарантия точности.</div>
+                    ${AI_PREVIEW.some(x => num(x._confidence, 0.5) < 0.65 || x._needs_clarification) ? `<div class="sub" style="color:var(--gold);margin-top:7px;">⚠️ ИИ не уверен в распознавании. Проверьте состав, скрытые ингредиенты (масло/соусы) и вес порции.</div>` : ""}
                     ${AI_PREVIEW.map((it, idx) => `
                       <div class="meal-item" style="align-items:flex-start;gap:8px;">
                         <input type="checkbox" ${it._selected !== false ? "checked" : ""} onchange="AI_PREVIEW[${idx}]._selected=this.checked;render()" style="width:18px;height:18px;margin-top:4px;accent-color:var(--accent);" />
@@ -1991,7 +1996,8 @@
                         <button class="icon-btn danger" onclick="AI_PREVIEW.splice(${idx},1);render()">✕</button>
                       </div>
                     `).join("")}
-                    <button class="btn" style="margin-top:10px;" ${!selItems.length ? "disabled" : ""} onclick="saveAiPreview()">Добавить выбранные (${selItems.length}) в ${mealLabel(SELECTED_MEAL).toLowerCase()}</button>
+                    <button class="btn secondary" type="button" style="margin-top:10px;width:100%;" ${!selItems.length ? "disabled" : ""} onclick="saveAiPreviewAsCombo()">★ Сохранить выбранное блюдо в избранное</button>
+                    <button class="btn" style="margin-top:8px;" ${!selItems.length ? "disabled" : ""} onclick="saveAiPreview()">Добавить выбранные (${selItems.length}) в ${mealLabel(SELECTED_MEAL).toLowerCase()}</button>
                   </div>
                 `;
                 })() : ""}
@@ -2031,6 +2037,31 @@
 
             ${ADD_SUBTAB === "quick" ? `
               <div style="margin-top:10px;">
+                ${SAVED_COMBOS_LOADING ? `<p class="sub">Загружаем избранные блюда…</p>` : SAVED_COMBOS.length ? `
+                  <div class="card" style="margin-top:10px;">
+                    <h3 class="h3">★ Избранные блюда (${SAVED_COMBOS.length})</h3>
+                    ${SAVED_COMBOS.map(combo => {
+                      const comboItems = Array.isArray(combo.items) ? combo.items : [];
+                      const macros = comboItems.reduce((sum, item) => ({
+                        kcal: sum.kcal + num(item.kcal), p: sum.p + num(item.p),
+                        f: sum.f + num(item.f), c: sum.c + num(item.c)
+                      }), { kcal: 0, p: 0, f: 0, c: 0 });
+                      return `
+                        <div class="meal-item">
+                          <div class="f1">
+                            <div class="meal-name">${esc(combo.title)}</div>
+                            <div class="meal-meta">${Math.round(macros.kcal)} ккал · Б ${macros.p.toFixed(1)} г · Ж ${macros.f.toFixed(1)} г · У ${macros.c.toFixed(1)} г</div>
+                            <div class="sub">${comboItems.map(item => `${esc(item.name)} · ${Math.round(num(item.grams))} г`).join(" / ")}</div>
+                          </div>
+                          <div class="row-tight" style="gap:6px;flex-wrap:nowrap;">
+                            <button class="icon-btn danger" type="button" onclick="deleteSavedCombo(${Number(combo.id)})">✕</button>
+                            <button class="plus-circle" type="button" style="width:32px;height:32px;font-size:18px;" onclick="applySavedCombo(${Number(combo.id)})">+</button>
+                          </div>
+                        </div>
+                      `;
+                    }).join("")}
+                  </div>
+                ` : `<div class="card" style="margin-top:10px;"><h3 class="h3">★ Избранные блюда</h3><p class="sub">Сохраняйте распознанные блюда целиком — ингредиенты и граммовки останутся вместе.</p></div>`}
                 <div class="h3">🎯 Подобрано под остаток КБЖУ</div>
                 <div class="chips" style="margin-bottom:8px;">
                   <button class="chip ${SUGGEST_MODE === "" ? "on" : ""}" onclick="loadSmartSuggest('')">Баланс</button>
@@ -2681,6 +2712,83 @@
         toast(`Добавлено блюд: ${selected.length}`);
         setTab("today");
         await load();
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function openQuickTab() {
+      ADD_SUBTAB = "quick";
+      render();
+      await loadSavedCombos();
+    }
+
+    async function loadSavedCombos(force = false) {
+      if (SAVED_COMBOS_LOADING || (SAVED_COMBOS_LOADED && !force)) return;
+      SAVED_COMBOS_LOADING = true;
+      if (TAB === "add" && ADD_SUBTAB === "quick") render();
+      try {
+        const res = await api("/api/combos");
+        SAVED_COMBOS = Array.isArray(res.combos) ? res.combos : [];
+        SAVED_COMBOS_LOADED = true;
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        SAVED_COMBOS_LOADING = false;
+        if (TAB === "add" && ADD_SUBTAB === "quick") render();
+      }
+    }
+
+    async function saveAiPreviewAsCombo() {
+      const selected = AI_PREVIEW
+        .filter(item => item._selected !== false)
+        .map(item => ({
+          name: String(item.name || "Блюдо"),
+          grams: num(item.grams, 100),
+          kcal: num(item.kcal),
+          p: num(item.p),
+          f: num(item.f),
+          c: num(item.c)
+        }));
+      if (!selected.length) return toast("Выберите хотя бы одно блюдо");
+      const title = selected.length === 1
+        ? selected[0].name
+        : selected.slice(0, 3).map(item => item.name).join(" + ") + (selected.length > 3 ? ` + ещё ${selected.length - 3}` : "");
+      try {
+        await api("/api/combos", {
+          method: "POST",
+          body: JSON.stringify({ title: title.slice(0, 80), meal: SELECTED_MEAL, items: selected })
+        });
+        SAVED_COMBOS_LOADED = false;
+        haptic("success");
+        toast("Блюдо сохранено в избранное ★");
+        await loadSavedCombos(true);
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function applySavedCombo(id) {
+      try {
+        const res = await api(`/api/combos/${Number(id)}/apply`, {
+          method: "POST",
+          body: JSON.stringify({ day: SELECTED_DAY, meal: SELECTED_MEAL })
+        });
+        haptic("success");
+        toast(`Блюдо добавлено в дневник (${num(res.added)} поз.)`);
+        setTab("today");
+        await load();
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function deleteSavedCombo(id) {
+      try {
+        await api(`/api/combos/${Number(id)}`, { method: "DELETE" });
+        SAVED_COMBOS = SAVED_COMBOS.filter(combo => Number(combo.id) !== Number(id));
+        toast("Блюдо удалено из избранного");
+        render();
       } catch (e) {
         toast(e.message);
       }
