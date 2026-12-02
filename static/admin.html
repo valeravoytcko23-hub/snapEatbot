@@ -68,6 +68,31 @@
       box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
     }
 
+    /* Subtle premium interaction polish; preserve SnapEat's emerald palette and radii. */
+    .card, .card-emerald {
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease;
+    }
+    .btn, .pill, .tab-btn {
+      transition: transform .16s ease, filter .16s ease, border-color .16s ease, background-color .16s ease;
+    }
+    .btn:focus-visible, .pill:focus-visible, .tab-btn:focus-visible,
+    input:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .card:hover, .card-emerald:hover {
+        border-color: rgba(61, 220, 151, 0.18);
+        box-shadow: 0 16px 34px rgba(0, 0, 0, 0.3);
+      }
+      .btn:hover, .pill:hover, .tab-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+    }
+
     .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .row-tight { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
     .f1 { flex: 1; min-width: 0; }
@@ -966,11 +991,16 @@
           <div class="card-emerald">
             <div class="row"><h3 class="h3" style="margin:0;">Расход ИИ за 30 дней</h3><button class="btn sm secondary" onclick="loadAiHealth()">↻ Обновить</button></div>
             ${AI_USAGE ? `
-              <div class="item-row" style="margin-top:10px;"><b>${num(AI_USAGE.tokens_today).toLocaleString("ru-RU")}</b><div class="sub">Токенов сегодня</div></div>
-              <div class="item-row"><b>${num(AI_USAGE.total_tokens_30d).toLocaleString("ru-RU")}</b><div class="sub">Токенов за 30 дней</div></div>
+              <div class="kpi-grid" style="margin-top:10px;">
+                <div class="kpi-box"><div class="kpi-lbl">Токенов сегодня</div><div class="kpi-val">${num(AI_USAGE.tokens_today).toLocaleString("ru-RU")}</div></div>
+                <div class="kpi-box"><div class="kpi-lbl">Токенов за 30 дней</div><div class="kpi-val">${num(AI_USAGE.total_tokens_30d).toLocaleString("ru-RU")}</div></div>
+                <div class="kpi-box"><div class="kpi-lbl">В среднем на запрос</div><div class="kpi-val">${num(AI_USAGE.avg_tokens_per_call).toLocaleString("ru-RU")}</div></div>
+                <div class="kpi-box"><div class="kpi-lbl">Ошибки ИИ</div><div class="kpi-val" style="color:${num(AI_USAGE.error_rate_pct) > 10 ? "var(--danger)" : "var(--text)"};">${num(AI_USAGE.error_rate_pct)}%</div></div>
+              </div>
               <div class="item-row"><b>${num(AI_USAGE.calls_30d)} запросов · ${num(AI_USAGE.avg_ms_30d)} мс</b><div class="sub">Количество и среднее время за 30 дней</div></div>
               <div class="sub" style="margin-top:8px;">Вход: ${num(AI_USAGE.prompt_tokens_30d).toLocaleString("ru-RU")} · Выход: ${num(AI_USAGE.completion_tokens_30d).toLocaleString("ru-RU")} · Ошибки: ${num(AI_USAGE.errors_30d)}</div>
-              <div class="sub">Кэш с перезапуска: ${num(AI_USAGE.cache_hits_since_restart)} попаданий / ${num(AI_USAGE.cache_misses_since_restart)} промахов</div>
+              <div class="sub">Кэш: ${num(AI_USAGE.cache_hits_since_restart)} попаданий / ${num(AI_USAGE.cache_misses_since_restart)} промахов · эффективность ${num(AI_USAGE.cache_hit_rate_pct)}%</div>
+              <div class="sub" style="margin-top:8px;">Free: ${num(AI_USAGE.free_monthly_limit)} платных AI-запросов в месяц. Первый бесплатный рацион рассчитывается локально — без расхода токенов.</div>
               ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз.</b></div>`).join("")}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
           </div>
