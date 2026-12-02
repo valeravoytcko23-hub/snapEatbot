@@ -6349,6 +6349,10 @@ async def admin_create_promo(r: AdminPromoCreateReq, init_data: str = "", x_init
     existing = await arun("SELECT code FROM promocodes WHERE code=?", (clean_code,))
     if existing:
         raise HTTPException(409, f"Промокод {clean_code} уже существует")
+    if int(r.personal_uid or 0) > 0:
+        target_user = await arun("SELECT id FROM users WHERE id=? LIMIT 1", (int(r.personal_uid),))
+        if not target_user:
+            raise HTTPException(404, "Пользователь для персонального промокода не найден")
 
     now_ts = int(time.time())
     expires_at = (now_ts + int(r.valid_hours) * 3600) if int(r.valid_hours or 0) > 0 else 0
