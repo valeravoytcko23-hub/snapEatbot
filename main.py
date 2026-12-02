@@ -1563,8 +1563,8 @@ async def _call_relay_chain(
                 max_tokens=max_tokens,
             )
         except Exception as e:
-            errs.append(f"AI Relay/{mod or 'default'}: {_err(e)}")
-            log.warning("Relay target failed (%s): %s", mod or "default", _err(e))
+            errs.append(f"AI Relay/{task_model or 'default'}: {_err(e)}")
+            log.warning("Relay target failed (%s): %s", task_model or "default", _err(e))
     raise RuntimeError(" | ".join(errs))
 
 
