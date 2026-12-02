@@ -1374,7 +1374,7 @@ async def _call_relay_ask(
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 20.0), connect=5.0)) as cl:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 60.0), connect=5.0)) as cl:
         try:
             r = await cl.post(endpoint, headers=headers, json=payload)
         except Exception as e:
@@ -1467,7 +1467,7 @@ async def _call_openai_compatible(
         headers["X-Title"] = "SnapEat"
 
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0)) as cl:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0 if max_tokens > 1200 else 10.0, connect=4.0)) as cl:
         try:
             r = await cl.post(clean_url, headers=headers, json=payload)
         except Exception as e:
@@ -1642,7 +1642,7 @@ async def _call_gemini_model_once(
     parts: list,
     schema: dict,
     temp: float = 0.2,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 45.0,
     max_tokens: int = 900,
 ) -> str:
     """Call one Gemini model with strict JSON validation and bounded latency."""
@@ -1665,7 +1665,7 @@ async def _call_gemini_model_once(
 
     async with _ai_sem:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(min(max(float(timeout_sec), 1.0), 12.0), connect=4.0)
+            timeout=httpx.Timeout(min(max(float(timeout_sec), 1.0), 55.0), connect=4.0)
         ) as cl:
             response = None
             for mode in modes:
@@ -1796,7 +1796,7 @@ async def _call_gemini_raw_impl(
     if relay_targets and not PROXYAPI_PRIORITY:
         try:
             return await _call_relay_chain(
-                system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 20.0), max_tokens=max_tokens
+                system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 60.0), max_tokens=max_tokens
             )
         except Exception as exc:
             primary_err = f"AI Relay: {_err(exc)}"
@@ -1819,7 +1819,7 @@ async def _call_gemini_raw_impl(
                                 GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
                                 system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
                             ),
-                            timeout=7.0,
+                            timeout=35.0 if max_tokens > 1200 else 7.0,
                         )
                 except Exception:
                     _set_provider_cooldown(groq_cd, 60)
@@ -1832,7 +1832,7 @@ async def _call_gemini_raw_impl(
             f"Gemini/{first_gemini}",
             _call_gemini_model_once(
                 first_gemini, system_prompt, parts, schema, temp=temp,
-                timeout_sec=min(timeout_sec, 12.0), max_tokens=max_tokens,
+                timeout_sec=min(timeout_sec, 55.0), max_tokens=max_tokens,
             ),
         ))
 
@@ -1912,7 +1912,7 @@ async def _call_gemini_raw(
     max_tokens: int = 900,
 ) -> str:
     # One end-to-end budget for the complete provider chain (including fallbacks).
-    budget = min(max(float(timeout_sec), 1.0), 22.0)
+    budget = min(max(float(timeout_sec), 1.0), 65.0)
     try:
         return await asyncio.wait_for(
             _call_gemini_raw_impl(
@@ -2315,7 +2315,7 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
         )
         try:
             raw = await _call_gemini_raw(
-                PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, max_tokens=1200
+                PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, timeout_sec=50.0, max_tokens=4096
             )
             data = _extract_json_obj(raw)
             meals = []
@@ -2462,41 +2462,55 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
     try:
         raw = await _call_gemini_raw(
             "Ты составляешь практичный рацион питания. Не выдавай медицинских обещаний. Возвращай только JSON по схеме.",
-            [{"text": prompt}], schema, temp=0.2, timeout_sec=22.0, max_tokens=1800,
+            [{"text": prompt}], schema, temp=0.2, timeout_sec=65.0, max_tokens=8192,
         )
     except Exception as exc:
         log.warning("Weekly mealplan AI failed; using local fallback: %s", _err(exc))
         fallback = _local_weekly_mealplan_fallback(targets)
         _cache_set(cache_key, fallback)
         return fallback
-    data = _extract_json_obj(raw)
-    days = []
-    grocery = {}
-    for day in (data.get("days") or [])[:7]:
-        if not isinstance(day, dict):
-            continue
-        meals = []
-        for meal in (day.get("meals") or [])[:3]:
-            if not isinstance(meal, dict):
+    try:
+        data = _extract_json_obj(raw)
+        days = []
+        grocery = {}
+        for day in (data.get("days") or [])[:7]:
+            if not isinstance(day, dict):
                 continue
-            meal_key = meal.get("meal") if meal.get("meal") in ("breakfast", "lunch", "dinner", "snack") else "snack"
-            items = []
-            for raw_item in (meal.get("items") or [])[:4]:
-                item = _normalize_ai_item(raw_item)
-                if not item:
+            meals = []
+            for meal in (day.get("meals") or [])[:3]:
+                if not isinstance(meal, dict):
                     continue
-                items.append(item)
-                grocery[item["name"]] = round(grocery.get(item["name"], 0) + float(item["grams"]), 1)
-            if items:
-                meals.append({"meal": meal_key, "title": str(meal.get("title") or meal_key)[:60], "items": items})
-        if meals:
-            totals = {k: round(sum(float(i.get(k) or 0) for m in meals for i in m["items"]), 1) for k in ("kcal", "p", "f", "c")}
-            deviations = {k: round((totals[k] - float(targets[k])) / max(float(targets[k]), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
-            deviation = deviations["kcal"]
-            days.append({"day": str(day.get("day") or f"День {len(days)+1}")[:12], "meals": meals, "totals": totals, "kcal_deviation_pct": deviation, "deviation_pct": deviations, "needs_review": any(abs(v) > 25 for v in deviations.values())})
-    if len(days) != 7:
-        raise HTTPException(502, "ИИ вернул неполное недельное меню. Попробуйте ещё раз.")
-    result = {"days": days, "grocery": [{"name": k, "grams": v} for k, v in sorted(grocery.items())], "tip": str(data.get("tip") or "")[:240]}
+                meal_key = meal.get("meal") if meal.get("meal") in ("breakfast", "lunch", "dinner", "snack") else "snack"
+                items = []
+                for raw_item in (meal.get("items") or [])[:4]:
+                    item = _normalize_ai_item(raw_item)
+                    if item:
+                        items.append(item)
+                if len(items) >= 2:
+                    meals.append({"meal": meal_key, "title": str(meal.get("title") or meal_key)[:60], "items": items})
+                    for item in items:
+                        grocery[item["name"]] = round(grocery.get(item["name"], 0) + float(item["grams"]), 1)
+            if len(meals) == 3:
+                totals = {k: round(sum(float(i.get(k) or 0) for m in meals for i in m["items"]), 1) for k in ("kcal", "p", "f", "c")}
+                deviations = {k: round((totals[k] - float(targets[k])) / max(float(targets[k]), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
+                days.append({
+                    "day": str(day.get("day") or f"День {len(days)+1}")[:12],
+                    "meals": meals,
+                    "totals": totals,
+                    "kcal_deviation_pct": deviations["kcal"],
+                    "deviation_pct": deviations,
+                    "needs_review": any(abs(v) > 25 for v in deviations.values()),
+                })
+        if len(days) != 7:
+            raise ValueError(f"Incomplete weekly meal plan: {len(days)} complete days")
+        result = {
+            "days": days,
+            "grocery": [{"name": k, "grams": v} for k, v in sorted(grocery.items())],
+            "tip": str(data.get("tip") or "")[:240],
+        }
+    except Exception as exc:
+        log.warning("Weekly mealplan response invalid; using complete local fallback: %s", _err(exc))
+        result = _local_weekly_mealplan_fallback(targets)
     _cache_set(cache_key, result)
     return result
 
