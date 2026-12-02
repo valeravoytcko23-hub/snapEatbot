@@ -5576,6 +5576,7 @@ class AdminBroadcastReq(BaseModel):
     button_text: str = Field("", max_length=64)
     button_url: str = Field("", max_length=1000)
     scheduled_at: int = Field(0, ge=0)
+    scheduled_at: int = Field(0, ge=0)
 
 
 def _broadcast_markup(button_text: str = "", button_url: str = ""):
@@ -5697,8 +5698,14 @@ async def admin_broadcast_status(job_id: str = "", init_data: str = "", x_init_d
     require_admin(x_init_data or init_data)
     if job_id and job_id in _broadcast_jobs:
         return {"job": _broadcast_jobs[job_id]}
+    if job_id:
+        rows = await arun("SELECT * FROM broadcast_campaigns WHERE job_id=? LIMIT 1", (job_id,))
+        return {"job": rows[0] if rows else None}
     latest = next(reversed(list(_broadcast_jobs.values())), None)
-    return {"job": latest}
+    if latest:
+        return {"job": latest}
+    rows = await arun("SELECT * FROM broadcast_campaigns ORDER BY scheduled_at DESC LIMIT 1")
+    return {"job": rows[0] if rows else None}
 
 
 @app.post("/api/admin/broadcast")
@@ -5710,22 +5717,36 @@ async def admin_broadcast(r: AdminBroadcastReq, init_data: str = "", x_init_data
         raise HTTPException(400, "Ссылка кнопки должна начинаться с http:// или https://")
     if bool(r.button_text.strip()) != bool(r.button_url.strip()):
         raise HTTPException(400, "Для кнопки укажите и текст, и ссылку")
+    now_ts = int(time.time())
+    if r.scheduled_at and r.scheduled_at > now_ts + 30 * 86400:
+        raise HTTPException(400, "Нельзя планировать рассылку дальше чем на 30 дней")
+    scheduled = r.scheduled_at > now_ts + 30
     job_id = uuid.uuid4().hex[:12]
+    status = "scheduled" if scheduled else "running"
     job = {
         "job_id": job_id,
         "audience": r.audience,
-        "status": "running",
+        "status": status,
         "total": 0,
         "processed": 0,
         "sent": 0,
         "failed": 0,
-        "started_at": int(time.time()),
+        "started_at": 0 if scheduled else now_ts,
         "finished_at": 0,
+        "scheduled_at": int(r.scheduled_at or now_ts),
         "error": "",
     }
+    await arun(
+        "INSERT INTO broadcast_campaigns(job_id,admin_id,audience,message,photo_url,button_text,button_url,scheduled_at,status,started_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (job_id, int(admin["id"]), r.audience, r.message, r.photo_url, r.button_text, r.button_url,
+         int(r.scheduled_at or now_ts), status, job["started_at"]),
+    )
     _broadcast_jobs[job_id] = job
     _prune_broadcast_jobs()
-    asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message, r.photo_url, r.button_text, r.button_url))
+    if not scheduled:
+        asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message, r.photo_url, r.button_text, r.button_url))
+    await adb_log("INFO", "admin_broadcast_created", f"admin={admin['id']} audience={r.audience} status={status} job={job_id}", int(admin["id"]))
     return {"ok": True, "job_id": job_id, "job": job, "sent": 0, "failed": 0}
 
 
