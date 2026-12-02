@@ -581,9 +581,8 @@
       const aud = document.getElementById("bcAudience")?.value || "all";
       const p = await api(`/api/admin/broadcast/preview?audience=${encodeURIComponent(aud)}`);
       BROADCAST_PREVIEW_CNT = p.count;
-      const st = await api("/api/admin/broadcast/status");
-      BROADCAST_JOB = st.job || null;
-      render();
+      const countNode = document.getElementById("bcRecipientCount");
+      if (countNode) countNode.textContent = String(BROADCAST_PREVIEW_CNT);
     }
 
     function getBroadcastPayload() {
@@ -1067,7 +1066,7 @@
                 </select>
               </div>
               <div style="padding-top:22px;">
-                <span class="pill accent">Получателей: ${BROADCAST_PREVIEW_CNT != null ? BROADCAST_PREVIEW_CNT : "—"}</span>
+                <span class="pill accent">Получателей: <span id="bcRecipientCount">${BROADCAST_PREVIEW_CNT != null ? BROADCAST_PREVIEW_CNT : "—"}</span></span>
               </div>
             </div>
             <label>Текст сообщения</label>
