@@ -3135,6 +3135,7 @@ def _serialize_admin_user(u: dict) -> dict:
         "username": u.get("username") or "",
         "name": u.get("name") or "",
         "is_pro": is_pro,
+        "subscription_status": "active" if is_pro else ("expired" if pro_until > 0 else "free"),
         "pro_until": pro_until,
         "pro_days_left": max(0, round((pro_until - now_ts) / 86400, 1)) if is_pro else 0,
         "extra_ai_credits": int(u.get("extra_ai_credits") or 0),
