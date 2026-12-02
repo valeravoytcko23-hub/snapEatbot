@@ -1469,20 +1469,15 @@ async def _call_openai_compatible(
         headers["X-Title"] = "SnapEat"
 
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=45) as cl:
-        for attempt in range(2):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as cl:
+        # Fail over to the next provider rather than retrying the same slow endpoint.
+        for attempt in range(1):
             try:
                 r = await cl.post(clean_url, headers=headers, json=payload)
             except Exception as e:
-                if attempt == 1:
-                    task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-                    await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
-                    raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
-                await asyncio.sleep(0.6)
-                continue
-            if r.status_code in (429, 500, 502, 503, 504) and attempt == 0:
-                await asyncio.sleep(0.8)
-                continue
+                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+                raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
             if r.status_code >= 400:
                 err_snippet = _err(r.text[:240])
                 task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
@@ -1650,10 +1645,13 @@ async def _call_gemini_raw(
     started_at = time.monotonic()
     last_err = "ИИ временно перегружен, попробуйте через минуту"
 
-    if has_relay:
+    # If ProxyAPI is configured as the primary provider, call it directly.
+    # The Render relay has repeatedly failed to connect to the same upstream and
+    # adds two long network attempts before the bot can reach its working fallbacks.
+    if has_relay and not PROXYAPI_PRIORITY:
         try:
             return await _call_relay_chain(
-                system_prompt, parts, temp=temp, timeout_sec=max(timeout_sec, 85.0), max_tokens=max_tokens
+                system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 30.0), max_tokens=max_tokens
             )
         except Exception as re_err:
             err_txt = f"AI Relay: {_err(re_err)}"
@@ -1663,6 +1661,10 @@ async def _call_gemini_raw(
             log.warning("AI Relay failed: %s", _err(re_err))
 
     for _lbl, p_key, p_url, p_mod in proxy_targets:
+        cooldown_key = f"priority:ProxyAPI:{p_mod}"
+        if _is_provider_on_cooldown(cooldown_key):
+            log.info("Skipping ProxyAPI model %s during provider cooldown", p_mod)
+            continue
         try:
             return await _call_openai_compatible(
                 p_url,
@@ -1676,6 +1678,7 @@ async def _call_gemini_raw(
                 max_tokens=max_tokens,
             )
         except Exception as pe:
+            _set_provider_cooldown(cooldown_key, 60)
             err_txt = f"ProxyAPI/{p_mod}: {_err(pe)}"
             if not primary_err:
                 primary_err = err_txt
@@ -1696,7 +1699,10 @@ async def _call_gemini_raw(
     models = _model_candidates() if AI_KEY else []
 
     async with _ai_sem:
-        if models:
+        # Gemini credentials in this deployment currently resolve to 404 for both
+        # configured model IDs. Avoid spending a full timeout on a known-bad route
+        # when ProxyAPI is explicitly the primary provider.
+        if models and not PROXYAPI_PRIORITY:
             async with httpx.AsyncClient(timeout=timeout_sec) as cl:
                 for model in models:
                     url = AI_URL.format(model)
@@ -2102,6 +2108,50 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
     return [dict(x) for x in res]
 
 
+def _local_mealplan_fallback(target: dict) -> dict:
+    """Fast offline meal plan from the bundled food table when every AI provider fails."""
+    wanted = (
+        ("Овсяная каша", "Греческий йогурт", "Банан"),
+        ("Куриная грудка", "Рис варёный", "Огурцы", "Помидоры", "Растительное масло"),
+        ("Белая рыба (минтай/треска)", "Картофель отварной", "Брокколи", "Растительное масло"),
+    )
+    titles = ("Овсянка с йогуртом и бананом", "Курица с рисом и овощами", "Рыба с картофелем и брокколи")
+    meal_keys = ("breakfast", "lunch", "dinner")
+    by_name = {str(row.get("name")): row for row in _LOCAL_FOOD_DB}
+    meal_targets = (0.30, 0.40, 0.30)
+    meals = []
+    for names, title, meal_key, share in zip(wanted, titles, meal_keys, meal_targets):
+        rows = [by_name[name] for name in names if name in by_name]
+        base_kcal = sum(float(row.get("kcal_100") or 0) * float(row.get("default_g") or 100) / 100 for row in rows)
+        desired_kcal = max(100.0, float(target.get("kcal") or 1800) * share)
+        scale = min(1.8, max(0.65, desired_kcal / max(base_kcal, 1.0)))
+        items = []
+        for row in rows:
+            grams = round(float(row.get("default_g") or 100) * scale, 1)
+            ratio = grams / 100.0
+            items.append(Item(
+                name=row["name"], grams=grams,
+                kcal=float(row.get("kcal_100") or 0) * ratio,
+                p=float(row.get("p_100") or 0) * ratio,
+                f=float(row.get("f_100") or 0) * ratio,
+                c=float(row.get("c_100") or 0) * ratio,
+            ).model_dump())
+        if items:
+            meals.append({"meal": meal_key, "title": title, "items": items})
+    totals = {key: round(sum(float(item.get(key) or 0) for meal in meals for item in meal["items"]), 1) for key in ("kcal", "p", "f", "c")}
+    deviations = {key: round((totals[key] - float(target.get(key) or 0)) / max(float(target.get(key) or 1), 1) * 100, 1) for key in totals}
+    return {
+        "meals": meals,
+        "tip": "Резервный вариант: рацион рассчитан по встроенной таблице продуктов; значения ориентировочные, проверьте порции и состав.",
+        "totals": totals,
+        "target": target,
+        "deviation_pct": deviations,
+        "needs_review": any(abs(value) > 20 for value in deviations.values()),
+        "auto_adjusted": False,
+        "fallback": True,
+    }
+
+
 async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = None):
     ctx = user_ctx or {}
     clean_prefs = re.sub(r"\s+", " ", (prefs or "").strip())[:300]
@@ -2160,10 +2210,10 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
             f"Пожелания: {clean_prefs or 'простые доступные продукты'}. "
             f"meal: breakfast|lunch|dinner|snack."
         )
-        raw = await _call_gemini_raw(
-            PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.35, max_tokens=900
-        )
         try:
+            raw = await _call_gemini_raw(
+                PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, max_tokens=650
+            )
             data = _extract_json_obj(raw)
             meals = []
             for ml in (data.get("meals") or [])[:4]:
@@ -2216,8 +2266,12 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
             _cache_set(cache_key, res)
             return res
         except Exception as e:
-            log.error("Mealplan JSON error: %s", _err(e))
-            await adb_log("ERROR", "mealplan_bad_json", _err(e))
+            log.warning("Mealplan AI failed; using local fallback: %s", _err(e))
+            await adb_log("WARNING", "mealplan_fallback", _err(e))
+            fallback = _local_mealplan_fallback(norm_rem)
+            if fallback.get("meals"):
+                _cache_set(cache_key, fallback)
+                return fallback
             raise HTTPException(502, "Не удалось сгенерировать рацион, попробуйте ещё раз")
 
     res = await _run_singleflight(cache_key, _compute)
