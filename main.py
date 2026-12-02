@@ -5314,7 +5314,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
         "COALESCE(SUM(completion_tokens),0) AS completion_tokens, COALESCE(SUM(total_tokens),0) AS total_tokens, "
         "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors, "
-        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd, COUNT(DISTINCT uid) FILTER (WHERE uid > 0) AS ai_users "
         "FROM ai_usage WHERE ts>=?", (now - 30 * 86400,)
     )
     today = await arun(
@@ -5353,9 +5353,10 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "tokens_today": int(today[0]["tokens"] or 0),
         "estimated_cost_today_usd": round(float(today[0]["estimated_cost_usd"] or 0), 6),
         "estimated_cost_30d_usd": round(float(rows[0]["estimated_cost_usd"] or 0), 6),
+        "ai_users_30d": int(rows[0]["ai_users"] or 0),
         "average_cost_per_user_usd": round(
             float(rows[0]["estimated_cost_usd"] or 0) /
-            max(1, int((await arun("SELECT COUNT(*) AS c FROM users"))[0]["c"] or 0)), 6
+            max(1, int(rows[0]["ai_users"] or 0)), 6
         ),
         "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0)), "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6)} for x in by_task],
     }
