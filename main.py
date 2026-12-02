@@ -1450,6 +1450,11 @@ async def _call_openai_compatible(
             {"role": "user", "content": content},
         ],
     }
+    if "groq" in provider_name.lower() and model.startswith("openai/gpt-oss"):
+        # Groq supports explicit low reasoning effort for GPT-OSS; hide internal
+        # reasoning tokens so the response budget is spent on the requested JSON.
+        payload["reasoning_effort"] = "low"
+        payload["reasoning_format"] = "hidden"
     if use_json_format and not has_image:
         payload["response_format"] = {"type": "json_object"}
 
@@ -1590,7 +1595,7 @@ async def _call_free_fallback(
     errs = []
     active_targets = [t for t in targets if not _is_provider_on_cooldown(f"free:{t[0]}:{t[3]}")]
     if not active_targets:
-        active_targets = targets
+        raise RuntimeError("Все бесплатные резервные провайдеры временно на паузе")
     for label, key, url, model in active_targets:
         cd_key = f"free:{label}:{model}"
         try:
