@@ -730,9 +730,13 @@ def init_db():
         expires_at BIGINT DEFAULT 0,
         is_active INT NOT NULL DEFAULT 1,
         created_by BIGINT DEFAULT 0,
-        created_at BIGINT NOT NULL
+        created_at BIGINT NOT NULL,
+        new_users_only INT NOT NULL DEFAULT 0,
+        personal_uid BIGINT NOT NULL DEFAULT 0
     )"""
     )
+    run("ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS new_users_only INT NOT NULL DEFAULT 0")
+    run("ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS personal_uid BIGINT NOT NULL DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_promocodes_created ON promocodes(created_at DESC)")
 
     run(
@@ -6075,6 +6079,15 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
             exp_at = int(promo.get("expires_at") or 0)
             if exp_at > 0 and now_ts > exp_at:
                 return ("expired", None)
+            personal_uid = int(promo.get("personal_uid") or 0)
+            if personal_uid > 0 and personal_uid != uid:
+                return ("not_personal", None)
+            if int(promo.get("new_users_only") or 0) == 1:
+                cur.execute(_pg_sql("SELECT created_at FROM users WHERE id=?"), (uid,))
+                user_row = cur.fetchone()
+                created_at = int((user_row or {}).get("created_at") or 0)
+                if created_at <= 0 or created_at < now_ts - 7 * 86400:
+                    return ("new_users_only", None)
             max_u = int(promo.get("max_uses") or 0)
             used_c = int(promo.get("used_count") or 0)
             if max_u > 0 and used_c >= max_u:
@@ -6130,6 +6143,10 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
         raise HTTPException(400, "Лимит активаций этого промокода исчерпан")
     if status == "already_used":
         raise HTTPException(400, "Вы уже активировали этот промокод")
+    if status == "not_personal":
+        raise HTTPException(403, "Этот промокод предназначен для другого пользователя")
+    if status == "new_users_only":
+        raise HTTPException(400, "Этот промокод доступен только новым пользователям в первые 7 дней")
     if status != "ok":
         raise HTTPException(400, "Не удалось активировать промокод")
 
@@ -6155,6 +6172,8 @@ class AdminPromoCreateReq(BaseModel):
     reward_value: int = Field(30, ge=1, le=3650)
     max_uses: int = Field(10, ge=1, le=100000)
     valid_hours: int = Field(0, ge=0, le=87600)
+    new_users_only: bool = False
+    personal_uid: int = Field(0, ge=0)
 
 
 @app.get("/api/admin/promos")
@@ -6193,16 +6212,16 @@ async def admin_create_promo(r: AdminPromoCreateReq, init_data: str = "", x_init
     now_ts = int(time.time())
     expires_at = (now_ts + int(r.valid_hours) * 3600) if int(r.valid_hours or 0) > 0 else 0
     await arun(
-        "INSERT INTO promocodes(code, reward_type, reward_value, max_uses, used_count, expires_at, is_active, created_by, created_at) "
-        "VALUES(?,?,?,?,0,?,1,?,?)",
-        (clean_code, r.reward_type, int(r.reward_value), int(r.max_uses), expires_at, int(admin["id"]), now_ts),
+        "INSERT INTO promocodes(code, reward_type, reward_value, max_uses, used_count, expires_at, is_active, created_by, created_at, new_users_only, personal_uid) "
+        "VALUES(?,?,?,?,0,?,1,?,?,?,?)",
+        (clean_code, r.reward_type, int(r.reward_value), int(r.max_uses), expires_at, int(admin["id"]), now_ts, 1 if r.new_users_only else 0, int(r.personal_uid or 0)),
     )
     global _admin_stats_cache
     _admin_stats_cache = None
     await adb_log(
         "INFO",
         "admin_promo_created",
-        f"admin={admin['id']} code={clean_code} type={r.reward_type} val={r.reward_value} uses={r.max_uses} hours={r.valid_hours}",
+        f"admin={admin['id']} code={clean_code} type={r.reward_type} val={r.reward_value} uses={r.max_uses} hours={r.valid_hours} new_only={r.new_users_only} personal_uid={r.personal_uid}",
         int(admin["id"]),
     )
     return {"ok": True, "code": clean_code}
