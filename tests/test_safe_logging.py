@@ -72,6 +72,15 @@ class AccessLogQueryRedactionTests(unittest.TestCase):
         self.assertEqual(record.args[2], "/webhook/[REDACTED]")
         self.assertNotIn("sensitive-webhook-secret", record.getMessage())
 
+    def test_redact_helper_cleans_query_and_webhook_path(self):
+        from safe_logging import redact_request_target
+
+        self.assertEqual(
+            redact_request_target("/webhook/private-secret?update_id=123"),
+            "/webhook/[REDACTED]",
+        )
+        self.assertEqual(redact_request_target("/api/state?init_data=private"), "/api/state")
+
     def test_preserves_request_without_query_string(self):
         record = logging.LogRecord(
             "uvicorn.access",
