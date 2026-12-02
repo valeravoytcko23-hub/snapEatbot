@@ -832,6 +832,8 @@
                 </div>
                 <div class="sub" style="margin-top:8px;"><b>Использование AI по источникам</b></div>
                 ${(det.ai_activity || []).map(x => `<div class="row sub"><span>${esc(x.src)}</span><b>${num(x.calls)} · ${fmtTs(x.last_ts)}</b></div>`).join("") || `<div class="sub">Нет записей AI-активности</div>`}
+                <div class="sub" style="margin-top:8px;"><b>Токены и стоимость AI</b> · ${num(det.ai_usage_total?.calls)} выз. · ${num(det.ai_usage_total?.tokens).toLocaleString("ru-RU")} ток. · ${num(det.ai_usage_total?.estimated_cost_usd).toFixed(5)}</div>
+                ${(det.ai_usage || []).map(x => `<div class="row sub"><span>${esc(x.task)}</span><b>${num(x.calls)} выз. · ${num(x.tokens)} ток. · ${num(x.estimated_cost_usd).toFixed(5)}</b></div>`).join("") || `<div class="sub">Нет детальной AI-телеметрии</div>`}
               </div>
               <div class="item-row"><b>История промокодов</b>
                 ${(det.promo_history || []).map(x => `<div class="sub mono">${esc(x.code)} · ${esc(x.reward_type || "промокод")} +${num(x.reward_value)} · ${fmtTs(x.redeemed_at)}</div>`).join("") || `<div class="sub">Промокоды не активировались</div>`}
