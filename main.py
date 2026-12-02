@@ -21,6 +21,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from safe_logging import install_access_log_redaction, redact_request_target
+from ai_cost_policy import mealplan_uses_ai
 
 install_access_log_redaction()
 
@@ -2258,7 +2259,7 @@ def _local_mealplan_fallback(target: dict) -> dict:
     }
 
 
-async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = None):
+async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = None, use_ai: bool = True):
     ctx = user_ctx or {}
     clean_prefs = re.sub(r"\s+", " ", (prefs or "").strip())[:300]
     norm_rem = {
@@ -2268,11 +2269,18 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
         "c": max(round(float(rem.get("c") or 0) / 5) * 5, 10),
     }
     cache_key = "mealplan:" + hashlib.sha256(
-        json.dumps({"r": norm_rem, "p": clean_prefs.lower(), "c": ctx}, sort_keys=True, ensure_ascii=False).encode()
+        json.dumps({"r": norm_rem, "p": clean_prefs.lower(), "c": ctx, "ai": bool(use_ai)}, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:20]
     cached = _cache_get(cache_key)
     if cached is not None:
         return json.loads(json.dumps(cached))
+
+    # The one-time free meal plan is generated from the bundled nutrition table.
+    # This preserves the feature for Free users without spending paid model tokens.
+    if not use_ai:
+        fallback = _local_mealplan_fallback(norm_rem)
+        _cache_set(cache_key, fallback)
+        return json.loads(json.dumps(fallback))
 
     async def _compute():
         num = {"type": "NUMBER"}
@@ -4353,6 +4361,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
                 "workout_type": u.get("workout_type"),
                 "food_pref": u.get("food_pref"),
             },
+            use_ai=mealplan_uses_ai(mp_source),
         )
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
@@ -4814,16 +4823,25 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
     )
     with _ai_cache_lock:
         cache_stats = dict(_ai_cache_counters)
+    calls_30d = int(rows[0]["calls"] or 0)
+    total_tokens_30d = int(rows[0]["total_tokens"] or 0)
+    errors_30d = int(rows[0]["errors"] or 0)
+    cache_total = int(cache_stats["hits"]) + int(cache_stats["misses"])
     result = {
         "cache_hits_since_restart": int(cache_stats["hits"]),
         "cache_misses_since_restart": int(cache_stats["misses"]),
+        "cache_hit_rate_pct": round(int(cache_stats["hits"]) / cache_total * 100, 1) if cache_total else 0.0,
+        "avg_tokens_per_call": round(total_tokens_30d / calls_30d) if calls_30d else 0,
+        "error_rate_pct": round(errors_30d / calls_30d * 100, 1) if calls_30d else 0.0,
+        "free_monthly_limit": FREE_MONTHLY_LIMIT,
+        "free_mealplan_uses_ai": False,
         "period_days": 30,
-        "calls_30d": int(rows[0]["calls"] or 0),
+        "calls_30d": calls_30d,
         "prompt_tokens_30d": int(rows[0]["prompt_tokens"] or 0),
         "completion_tokens_30d": int(rows[0]["completion_tokens"] or 0),
-        "total_tokens_30d": int(rows[0]["total_tokens"] or 0),
+        "total_tokens_30d": total_tokens_30d,
         "avg_ms_30d": round(float(rows[0]["avg_ms"] or 0)),
-        "errors_30d": int(rows[0]["errors"] or 0),
+        "errors_30d": errors_30d,
         "calls_today": int(today[0]["calls"] or 0),
         "tokens_today": int(today[0]["tokens"] or 0),
         "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0))} for x in by_task],
