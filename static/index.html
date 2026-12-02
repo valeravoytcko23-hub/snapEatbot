@@ -2664,12 +2664,12 @@
           <div class="card-emerald profile-hero">
             <div class="row profile-identity">
               <div class="profile-main-avatar">
-                ${profileAvatar ? \`<img src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">\` : \`<span>${esc(profileInitials || "S")}</span>\`}
+                ${profileAvatar ? `<img src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">` : `<span>${esc(profileInitials || "S")}</span>`}
               </div>
               <div class="profile-main-heading">
                 <span class="profile-eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
                 <h2 class="title">Мой профиль</h2>
-                <p class="sub">${isPro ? \`SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}\` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
+                <p class="sub">${isPro ? `SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
               </div>
               <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "👑 PRO" : "Free"}</span>
             </div>
