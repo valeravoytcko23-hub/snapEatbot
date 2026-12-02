@@ -284,7 +284,7 @@ _current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
 _ADMIN_RUNTIME_SETTINGS_LOCK = threading.Lock()
 _ADMIN_SETTING_DEFAULTS = {
     "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
-    "pro_daily_limit": PRO_LIMIT,
+    "pro_daily_limit": pro_daily_limit,
     "pro_monthly_cap": global_pro_month_cap,
     "ai_enabled": True,
     "vision_enabled": True,
@@ -2786,7 +2786,7 @@ def ai_status(u):
         "free_daily_limit": free_limit,
         "daily_limit": daily_limit,
         "remaining_daily_today": remaining_daily_today,
-        "pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP,
+        "pro_monthly_cap": global_pro_month_cap,
         "effective_pro_monthly_cap": global_pro_month_cap,
         "pro_daily_limit": PRO_LIMIT,
         "effective_pro_daily_limit": pro_daily_limit,
