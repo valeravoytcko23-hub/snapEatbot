@@ -1094,6 +1094,7 @@
     <button data-tab="add" onclick="setTab('add')"><span style="font-size:17px;">📸</span><span>Еда и ИИ</span></button>
     <button data-tab="plan" onclick="setTab('plan')"><span style="font-size:17px;">✨</span><span>Рацион</span></button>
     <button data-tab="progress" onclick="setTab('progress')"><span style="font-size:17px;">🏆</span><span>Прогресс</span></button>
+    <button data-tab="analytics" onclick="setTab('analytics')"><span style="font-size:17px;">📊</span><span>Аналитика</span></button>
     <button data-tab="profile" onclick="setTab('profile')"><span style="font-size:17px;">👤</span><span>Профиль</span></button>
   </div>
 
@@ -1139,6 +1140,11 @@
     let COACH_LOADING = false;
     let COACH_DAY = "";
     let CHANNEL_BANNER_DISMISSED = false;
+    let ANALYTICS_DATA = null;
+    let ANALYTICS_PERIOD = 30;
+    let ANALYTICS_LOADING = false;
+    let ANALYTICS_INSIGHTS = null;
+    let ANALYTICS_INSIGHTS_LOADING = false;
 
     function initTelegramSdk() {
       const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
@@ -1325,6 +1331,7 @@
       haptic("light");
       render();
       if (tab === "today" && !WEEK_DATA) loadWeek();
+      if (tab === "analytics" && S && Boolean((S.ai || {}).is_pro || S.is_pro) && (!ANALYTICS_DATA || ANALYTICS_DATA.period_days !== ANALYTICS_PERIOD)) loadAnalytics(ANALYTICS_PERIOD);
     }
 
     function quickAddToMeal(mealKey) {
@@ -1746,6 +1753,11 @@
           ${TAB === "today" ? buildWeekStripHtml() : ""}
         </div>
       `;
+
+      if (TAB === "analytics") {
+        app.innerHTML = headerCard + renderAnalyticsPage();
+        return;
+      }
 
       if (TAB === "progress") {
         app.innerHTML = headerCard + renderGamificationPage(S.gamification || {});
