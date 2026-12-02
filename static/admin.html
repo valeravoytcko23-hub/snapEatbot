@@ -554,10 +554,12 @@
       const reward_value = num(document.getElementById("prVal")?.value, 30);
       const max_uses = num(document.getElementById("prUses")?.value, 10);
       const valid_hours = num(document.getElementById("prHours")?.value, 0);
+      const new_users_only = Boolean(document.getElementById("prNewUsersOnly")?.checked);
+      const personal_uid = num(document.getElementById("prPersonalUid")?.value, 0);
       if (code.length < 2) return toast("Введите промокод от 2 символов");
       await api("/api/admin/promos", {
         method: "POST",
-        body: JSON.stringify({ code, reward_type, reward_value, max_uses, valid_hours })
+        body: JSON.stringify({ code, reward_type, reward_value, max_uses, valid_hours, new_users_only, personal_uid })
       });
       toast(`Промокод ${code} создан`);
       await loadPromos();
@@ -994,6 +996,10 @@
               <div class="f1"><label>Макс. активаций</label><input id="prUses" type="number" value="50" /></div>
               <div class="f1"><label>Срок (часов, 0=бесср.)</label><input id="prHours" type="number" value="0" /></div>
             </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="prNewUsersOnly" type="checkbox" style="width:auto;margin:0;" /> Только новые пользователи (первые 7 дней)</label>
+              <div class="f1"><label>Персонально для Telegram ID (0 = для всех)</label><input id="prPersonalUid" type="number" min="0" value="0" /></div>
+            </div>
             <button class="btn" style="margin-top:12px;" onclick="createPromo()">Создать промокод</button>
           </div>
 
@@ -1009,7 +1015,7 @@
                     <button class="btn sm danger" onclick="deletePromo(${jsArg(p.code)})">✕</button>
                   </div>
                 </div>
-                <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}</div>
+                <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}${p.new_users_only ? " · Только новые" : ""}${num(p.personal_uid) ? " · ID " + num(p.personal_uid) : ""}</div>
               </div>
             `).join("") || `<p class="sub">Промокодов пока нет</p>`}
           </div>
