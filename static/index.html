@@ -723,9 +723,23 @@
 
     function getInitData() {
       const tg = initTelegramSdk();
-      if (tg && typeof tg.initData === "string" && tg.initData.length > 0) return tg.initData;
       const qs = new URLSearchParams(window.location.search);
-      return qs.get("init_data") || extractInitDataFromHash() || "";
+      const queryInitData = qs.get("init_data") || "";
+      if (queryInitData) {
+        try { sessionStorage.setItem("snapeat_init_data", queryInitData); } catch (_) {}
+        try {
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete("init_data");
+          history.replaceState(history.state, "", cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+        } catch (_) {}
+      }
+      if (tg && typeof tg.initData === "string" && tg.initData.length > 0) return tg.initData;
+      if (queryInitData) return queryInitData;
+      try {
+        const saved = sessionStorage.getItem("snapeat_init_data") || "";
+        if (saved) return saved;
+      } catch (_) {}
+      return extractInitDataFromHash() || "";
     }
 
     function num(v, d = 0) {
@@ -769,7 +783,6 @@
     async function api(path, opts = {}) {
       const initData = getInitData();
       const url = new URL(path, window.location.origin);
-      if (initData) url.searchParams.set("init_data", initData);
 
       const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
       if (initData) headers["X-Init-Data"] = initData;
@@ -2386,9 +2399,8 @@
 
     function openAdminPanel() {
       const initData = getInitData();
-      const url = new URL("/admin", window.location.origin);
-      if (initData) url.searchParams.set("init_data", initData);
-      window.location.href = url.toString();
+      try { if (initData) sessionStorage.setItem("snapeat_init_data", initData); } catch (_) {}
+      window.location.href = "/admin";
     }
 
     async function saveQuickWeight() {
