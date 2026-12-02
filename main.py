@@ -5579,7 +5579,6 @@ class AdminBroadcastReq(BaseModel):
     button_text: str = Field("", max_length=64)
     button_url: str = Field("", max_length=1000)
     scheduled_at: int = Field(0, ge=0)
-    scheduled_at: int = Field(0, ge=0)
 
 
 def _broadcast_markup(button_text: str = "", button_url: str = ""):
