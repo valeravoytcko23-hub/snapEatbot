@@ -128,15 +128,12 @@ PROXYAPI_PRIORITY = (
 PROXYAPI_BASE_URL = (
     os.getenv("PROXYAPI_BASE_URL") or "https://api.proxyapi.ru/v1/chat/completions"
 ).strip()
-PROXYAPI_MODELS = [
-    m.strip()
-    for m in (
-        os.getenv("PROXYAPI_MODELS")
-        or os.getenv("PROXYAPI_MODEL")
-        or "anthropic/claude-haiku-4-5"
-    ).split(",")
-    if m.strip()
-]
+# Keep text and image traffic on separate low-cost ProxyAPI models.
+# Deliberately do not inherit the legacy PROXYAPI_MODEL/PROXYAPI_MODELS values:
+# those may still point to an expensive model configured in Render.
+PROXYAPI_TEXT_MODEL = (os.getenv("PROXYAPI_TEXT_MODEL") or "inclusionai/ling-3.0-flash").strip()
+PROXYAPI_VISION_MODEL = (os.getenv("PROXYAPI_VISION_MODEL") or "inclusionai/ling-3.0-flash-vl").strip()
+PROXYAPI_MODELS = [PROXYAPI_TEXT_MODEL]
 
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
 OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
@@ -145,13 +142,11 @@ AI_RELAY_URL = (os.getenv("AI_RELAY_URL") or "").strip().strip('"').strip("'")
 RELAY_SECRET = (os.getenv("RELAY_SECRET") or "").strip().strip('"').strip("'")
 AI_RELAY_MODELS = [
     m.strip()
-    for m in (
-        os.getenv("AI_RELAY_MODELS")
-        or os.getenv("AI_RELAY_MODEL")
-        or ""
-    ).split(",")
+    for m in (os.getenv("AI_RELAY_MODELS") or os.getenv("AI_RELAY_MODEL") or "").split(",")
     if m.strip()
 ]
+AI_RELAY_TEXT_MODEL = (os.getenv("AI_RELAY_TEXT_MODEL") or PROXYAPI_TEXT_MODEL).strip()
+AI_RELAY_VISION_MODEL = (os.getenv("AI_RELAY_VISION_MODEL") or PROXYAPI_VISION_MODEL).strip()
 AI_RELAY_HEADER = (os.getenv("AI_RELAY_HEADER") or "X-Relay-Secret").strip()
 
 AI_CONCURRENCY = max(1, min(8, int(os.getenv("AI_CONCURRENCY", "3"))))
@@ -1521,16 +1516,17 @@ def _relay_targets() -> list[tuple[str, str, str, str]]:
     return [("AI Relay", RELAY_SECRET, AI_RELAY_URL, primary_model)]
 
 
-def _proxyapi_targets() -> list[tuple[str, str, str, str]]:
-    if not (PROXYAPI_API_KEY and PROXYAPI_BASE_URL and PROXYAPI_MODELS):
+def _proxyapi_targets(has_image: bool = False) -> list[tuple[str, str, str, str]]:
+    model = PROXYAPI_VISION_MODEL if has_image else PROXYAPI_TEXT_MODEL
+    if not (PROXYAPI_API_KEY and PROXYAPI_BASE_URL and model):
         return []
-    return [("ProxyAPI", PROXYAPI_API_KEY, PROXYAPI_BASE_URL, m) for m in PROXYAPI_MODELS]
+    return [("ProxyAPI", PROXYAPI_API_KEY, PROXYAPI_BASE_URL, model)]
 
 
-def _free_fallback_targets() -> list[tuple[str, str, str, str]]:
+def _free_fallback_targets(has_image: bool = False) -> list[tuple[str, str, str, str]]:
     targets: list[tuple[str, str, str, str]] = []
     if PROXYAPI_PRIORITY:
-        targets.extend(_proxyapi_targets())
+        targets.extend(_proxyapi_targets(has_image))
     for label, key, url, models in FREE_SLOTS:
         for m in models:
             targets.append((label, key, url, m))
@@ -1538,7 +1534,7 @@ def _free_fallback_targets() -> list[tuple[str, str, str, str]]:
         for m in GROQ_MODELS:
             targets.append(("Groq", GROQ_API_KEY, GROQ_BASE_URL, m))
     if not PROXYAPI_PRIORITY:
-        targets.extend(_proxyapi_targets())
+        targets.extend(_proxyapi_targets(has_image))
     return targets
 
 
@@ -1552,28 +1548,31 @@ async def _call_relay_chain(
     relay_list = _relay_targets()
     if not relay_list:
         raise RuntimeError("AI_RELAY_URL не задан")
+    has_image = any("inline_data" in p for p in parts)
+    task_model = AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL
     errs = []
-    for _lbl, _k, _u, mod in relay_list:
+    for _lbl, _k, _u, _configured_model in relay_list:
         try:
             return await _call_relay_ask(
                 system_prompt,
                 parts,
-                model=(mod or None),
+                model=task_model,
                 temp=temp,
                 json_mode=True,
                 timeout_sec=timeout_sec,
                 max_tokens=max_tokens,
             )
         except Exception as e:
-            errs.append(f"AI Relay/{mod or 'default'}: {_err(e)}")
-            log.warning("Relay target failed (%s): %s", mod or "default", _err(e))
+            errs.append(f"AI Relay/{task_model or 'default'}: {_err(e)}")
+            log.warning("Relay target failed (%s): %s", task_model or "default", _err(e))
     raise RuntimeError(" | ".join(errs))
 
 
 async def _call_free_fallback(
     system_prompt: str, parts: list, temp: float = 0.2, max_tokens: int = 900
 ) -> str:
-    targets = _free_fallback_targets()
+    has_image = any("inline_data" in p for p in parts)
+    targets = _free_fallback_targets(has_image)
     if not targets:
         raise RuntimeError("Бесплатные резервные провайдеры не настроены")
     errs = []
@@ -1628,9 +1627,10 @@ async def _call_gemini_raw(
     timeout_sec: float = 45.0,
     max_tokens: int = 900,
 ) -> str:
-    proxy_targets = _proxyapi_targets() if PROXYAPI_PRIORITY else []
+    has_image = any("inline_data" in p for p in parts)
+    proxy_targets = _proxyapi_targets(has_image) if PROXYAPI_PRIORITY else []
     has_relay = bool(_relay_targets())
-    has_free = bool(_free_fallback_targets())
+    has_free = bool(_free_fallback_targets(has_image))
     has_any_fallback = has_relay or has_free or bool(OPENAI_API_KEY) or bool(proxy_targets)
     if not AI_KEY and not has_any_fallback:
         raise HTTPException(
@@ -4963,8 +4963,9 @@ async def admin_ai_health(init_data: str = "", x_init_data: str = Header(default
     if AI_KEY:
         for mod in _model_candidates():
             providers.append({"name": "Gemini", "model": mod, "configured": True})
-    for label, _k, _u, mod in _relay_targets():
-        providers.append({"name": label, "model": mod or "default", "configured": True})
+    if _relay_targets():
+        providers.append({"name": "AI Relay (text)", "model": AI_RELAY_TEXT_MODEL, "configured": True})
+        providers.append({"name": "AI Relay (vision)", "model": AI_RELAY_VISION_MODEL, "configured": True})
     for label, _k, _u, mod in _free_fallback_targets():
         providers.append({"name": label, "model": mod, "configured": True})
     if OPENAI_API_KEY:
@@ -5369,7 +5370,10 @@ async def health():
         "gemini": bool(AI_KEY),
         "ai_relay": bool(AI_RELAY_URL),
         "ai_relay_url": _normalize_relay_ask_url(AI_RELAY_URL) if AI_RELAY_URL else "",
-        "ai_relay_models": AI_RELAY_MODELS if AI_RELAY_URL else [],
+        "ai_relay_models": (
+            {"text": AI_RELAY_TEXT_MODEL, "vision": AI_RELAY_VISION_MODEL}
+            if AI_RELAY_URL else {}
+        ),
         "proxyapi": bool(PROXYAPI_API_KEY),
         "proxyapi_priority": PROXYAPI_PRIORITY,
         "proxyapi_models": PROXYAPI_MODELS if PROXYAPI_API_KEY else [],
