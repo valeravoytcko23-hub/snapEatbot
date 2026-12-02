@@ -5514,9 +5514,21 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
 class AdminBroadcastReq(BaseModel):
     audience: Literal["all", "pro", "free", "inactive_7d", "inactive_30d", "new_7d", "expiring_7d"] = "all"
     message: str = Field(min_length=3, max_length=2000)
+    photo_url: str = Field("", max_length=1000)
+    button_text: str = Field("", max_length=64)
+    button_url: str = Field("", max_length=1000)
 
 
-async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_message: str):
+def _broadcast_markup(button_text: str = "", button_url: str = ""):
+    buttons = []
+    if button_text and button_url:
+        buttons.append(InlineKeyboardButton(text=button_text[:64], url=button_url))
+    if BASE_URL:
+        buttons.append(InlineKeyboardButton(text="🥗 Открыть SnapEat", web_app=WebAppInfo(url=BASE_URL)))
+    return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
+
+
+async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_message: str, photo_url: str = "", button_text: str = "", button_url: str = ""):
     job = _broadcast_jobs.get(job_id)
     if not job:
         return
@@ -5538,16 +5550,15 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
             rows = await arun("SELECT id FROM users ORDER BY id")
         job["total"] = len(rows)
         safe_msg = html.escape(raw_message.strip())
-        kb = (
-            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🥗 Открыть SnapEat", web_app=WebAppInfo(url=BASE_URL))]])
-            if BASE_URL
-            else None
-        )
+        kb = _broadcast_markup(button_text, button_url)
         for row in rows:
             uid = int(row["id"])
             for _attempt in range(2):
                 try:
-                    await bot.send_message(uid, safe_msg, parse_mode="HTML", reply_markup=kb)
+                    if photo_url:
+                        await bot.send_photo(uid, photo=photo_url, caption=safe_msg, parse_mode="HTML", reply_markup=kb)
+                    else:
+                        await bot.send_message(uid, safe_msg, parse_mode="HTML", reply_markup=kb)
                     job["sent"] += 1
                     break
                 except TelegramRetryAfter as ra:
@@ -5594,6 +5605,29 @@ async def admin_broadcast_preview(audience: str = "all", init_data: str = "", x_
     return {"audience": audience, "count": int(cnt or 0)}
 
 
+
+@app.post("/api/admin/broadcast/test")
+async def admin_broadcast_test(r: AdminBroadcastReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    if r.photo_url and not r.photo_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка на фото должна начинаться с http:// или https://")
+    if r.button_url and not r.button_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка кнопки должна начинаться с http:// или https://")
+    if bool(r.button_text.strip()) != bool(r.button_url.strip()):
+        raise HTTPException(400, "Для кнопки укажите и текст, и ссылку")
+    safe_msg = html.escape(r.message.strip())
+    markup = _broadcast_markup(r.button_text, r.button_url)
+    try:
+        if r.photo_url:
+            await bot.send_photo(int(admin["id"]), photo=r.photo_url, caption=safe_msg, parse_mode="HTML", reply_markup=markup)
+        else:
+            await bot.send_message(int(admin["id"]), safe_msg, parse_mode="HTML", reply_markup=markup)
+    except Exception as exc:
+        raise HTTPException(502, f"Тестовая отправка не удалась: {_err(exc)}")
+    await adb_log("INFO", "admin_broadcast_test", f"admin={admin['id']} photo={bool(r.photo_url)}", int(admin["id"]))
+    return {"ok": True}
+
+
 @app.get("/api/admin/broadcast/status")
 async def admin_broadcast_status(job_id: str = "", init_data: str = "", x_init_data: str = Header(default="")):
     require_admin(x_init_data or init_data)
@@ -5606,6 +5640,12 @@ async def admin_broadcast_status(job_id: str = "", init_data: str = "", x_init_d
 @app.post("/api/admin/broadcast")
 async def admin_broadcast(r: AdminBroadcastReq, init_data: str = "", x_init_data: str = Header(default="")):
     admin = require_admin(x_init_data or init_data)
+    if r.photo_url and not r.photo_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка на фото должна начинаться с http:// или https://")
+    if r.button_url and not r.button_url.strip().lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Ссылка кнопки должна начинаться с http:// или https://")
+    if bool(r.button_text.strip()) != bool(r.button_url.strip()):
+        raise HTTPException(400, "Для кнопки укажите и текст, и ссылку")
     job_id = uuid.uuid4().hex[:12]
     job = {
         "job_id": job_id,
@@ -5621,7 +5661,7 @@ async def admin_broadcast(r: AdminBroadcastReq, init_data: str = "", x_init_data
     }
     _broadcast_jobs[job_id] = job
     _prune_broadcast_jobs()
-    asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message))
+    asyncio.create_task(_run_broadcast_job(job_id, int(admin["id"]), r.audience, r.message, r.photo_url, r.button_text, r.button_url))
     return {"ok": True, "job_id": job_id, "job": job, "sent": 0, "failed": 0}
 
 
