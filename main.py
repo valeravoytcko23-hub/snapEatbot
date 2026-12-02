@@ -5512,7 +5512,7 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
 
 
 class AdminBroadcastReq(BaseModel):
-    audience: Literal["all", "pro", "free"] = "all"
+    audience: Literal["all", "pro", "free", "inactive_7d", "inactive_30d", "new_7d", "expiring_7d"] = "all"
     message: str = Field(min_length=3, max_length=2000)
 
 
@@ -5526,6 +5526,14 @@ async def _run_broadcast_job(job_id: str, admin_id: int, audience: str, raw_mess
             rows = await arun("SELECT id FROM users WHERE pro_until > ? ORDER BY id", (now_ts,))
         elif audience == "free":
             rows = await arun("SELECT id FROM users WHERE COALESCE(pro_until, 0) <= ? ORDER BY id", (now_ts,))
+        elif audience == "inactive_7d":
+            rows = await arun("SELECT id FROM users WHERE COALESCE(last_seen,0) < ? ORDER BY id", (now_ts - 7 * 86400,))
+        elif audience == "inactive_30d":
+            rows = await arun("SELECT id FROM users WHERE COALESCE(last_seen,0) < ? ORDER BY id", (now_ts - 30 * 86400,))
+        elif audience == "new_7d":
+            rows = await arun("SELECT id FROM users WHERE created_at >= ? ORDER BY id", (now_ts - 7 * 86400,))
+        elif audience == "expiring_7d":
+            rows = await arun("SELECT id FROM users WHERE pro_until > ? AND pro_until <= ? ORDER BY id", (now_ts, now_ts + 7 * 86400,))
         else:
             rows = await arun("SELECT id FROM users ORDER BY id")
         job["total"] = len(rows)
@@ -5573,6 +5581,14 @@ async def admin_broadcast_preview(audience: str = "all", init_data: str = "", x_
         cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE pro_until > ?", (now_ts,)))[0]["c"]
     elif audience == "free":
         cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE COALESCE(pro_until, 0) <= ?", (now_ts,)))[0]["c"]
+    elif audience == "inactive_7d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_seen,0) < ?", (now_ts - 7 * 86400,)))[0]["c"]
+    elif audience == "inactive_30d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE COALESCE(last_seen,0) < ?", (now_ts - 30 * 86400,)))[0]["c"]
+    elif audience == "new_7d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE created_at >= ?", (now_ts - 7 * 86400,)))[0]["c"]
+    elif audience == "expiring_7d":
+        cnt = (await arun("SELECT COUNT(*) AS c FROM users WHERE pro_until > ? AND pro_until <= ?", (now_ts, now_ts + 7 * 86400)))[0]["c"]
     else:
         cnt = (await arun("SELECT COUNT(*) AS c FROM users"))[0]["c"]
     return {"audience": audience, "count": int(cnt or 0)}
