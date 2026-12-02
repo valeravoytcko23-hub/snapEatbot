@@ -1018,6 +1018,30 @@
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
     }
+    /* Daily progress dashboard — extends the existing SnapEat visual language. */
+    .welcome-card{position:relative;overflow:hidden;padding:17px 18px!important;background:radial-gradient(ellipse at 92% 0%,rgba(61,220,151,.15),transparent 44%),linear-gradient(145deg,rgba(28,43,35,.98),rgba(17,25,21,.98))!important}
+    .welcome-card:after{content:"";position:absolute;width:150px;height:150px;right:-78px;bottom:-100px;border-radius:50%;background:rgba(61,220,151,.07);pointer-events:none}
+    .welcome-card>*{position:relative;z-index:1}.welcome-eyebrow{color:var(--accent);font-size:11px;font-weight:850;letter-spacing:1.15px;text-transform:uppercase}
+    .welcome-name{margin:5px 0 0;font-size:25px;line-height:1.12;font-weight:900;letter-spacing:-.9px}
+    .welcome-copy{color:#a4b5ac;font-size:12.5px;line-height:1.48;margin:7px 0 0;max-width:390px}
+    .welcome-streak{display:inline-flex;align-items:center;gap:6px;margin-top:12px;padding:6px 10px;border-radius:999px;background:rgba(255,184,77,.12);border:1px solid rgba(255,184,77,.22);color:#ffc66d;font-size:11px;font-weight:800}
+    .today-progress-card{position:relative;overflow:hidden}.today-progress-card .progress-heading{font-size:17px;font-weight:850;letter-spacing:-.4px}
+    .today-progress-card .progress-sub{color:var(--muted);font-size:11.5px}.today-progress-card .hero-ring-wrap{margin-top:12px}
+    .today-progress-card .hero-ring-wrap svg circle.progress-ring{--ring-offset:289;stroke-dashoffset:var(--ring-offset);animation:snapRingFill 1.05s cubic-bezier(.2,.8,.2,1) both}
+    @keyframes snapRingFill{from{stroke-dashoffset:289}to{stroke-dashoffset:var(--ring-offset)}}
+    .daily-goal-track{height:7px;margin-top:14px;border-radius:99px;overflow:hidden;background:rgba(255,255,255,.075)}
+    .daily-goal-fill{height:100%;border-radius:inherit;background:linear-gradient(90deg,#27bd7d,#69edb1);box-shadow:0 0 14px rgba(61,220,151,.3);transition:width .8s cubic-bezier(.2,.8,.2,1)}
+    .daily-goal-caption{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;color:var(--muted);font-size:11px}
+    .macro-percent{color:var(--accent);font-size:10px;font-weight:850}
+    .coach-card{position:relative;overflow:hidden;padding:16px!important;background:radial-gradient(ellipse at 100% 0%,rgba(76,195,255,.10),transparent 43%),linear-gradient(145deg,rgba(27,39,35,.99),rgba(17,24,21,.99))!important}
+    .coach-tag{display:inline-flex;align-items:center;gap:5px;color:#8dd8ff;background:rgba(76,195,255,.10);border:1px solid rgba(76,195,255,.20);padding:5px 9px;border-radius:999px;font-size:10px;font-weight:850;letter-spacing:.35px}
+    .coach-title{margin:11px 0 4px;font-size:15px;font-weight:850;letter-spacing:-.25px}.coach-copy{color:#a5b5ad;font-size:12.5px;line-height:1.52;margin:0}
+    .coach-action{margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+    .achievement-card{display:flex;align-items:center;gap:11px;padding:12px 14px!important}
+    .achievement-icon{width:38px;height:38px;flex:0 0 38px;display:grid;place-items:center;border-radius:13px;background:rgba(255,184,77,.12);border:1px solid rgba(255,184,77,.2);font-size:18px}
+    .achievement-title{font-size:12.5px;font-weight:850}.achievement-copy{margin-top:2px;color:var(--muted);font-size:11px;line-height:1.35}
+    @media(max-width:380px){.welcome-name{font-size:22px}.today-progress-card .hero-ring-wrap{gap:8px}.today-progress-card .hero-side{padding:10px 4px!important}.macro-row{gap:6px}.macro-pill{padding:9px 7px!important}}
+
 </style>
 </head>
 <body>
@@ -1072,6 +1096,9 @@
     let SUGGEST_ITEMS = null;
     let SUGGEST_MODE = "";
     let SUGGEST_SEED = 0;
+    let COACH_DATA = null;
+    let COACH_LOADING = false;
+    let COACH_DAY = "";
     let CHANNEL_BANNER_DISMISSED = false;
 
     function initTelegramSdk() {
@@ -1295,6 +1322,53 @@
         `);
       }
       return `<div class="day-strip">${cells.join("")}</div>`;
+    }
+
+    function buildWelcomeHtml(kcalDone,pct,hasProfile){
+      const rawName=(S&&S.profile&&S.profile.name)||(S&&S.user_name)||"друг";
+      const firstName=String(rawName).trim().split(/\s+/)[0]||"друг";
+      const hour=new Date().getHours();
+      const greeting=hour<5?"Доброй ночи":hour<12?"Доброе утро":hour<18?"Хорошего дня":"Добрый вечер";
+      let message="Каждый небольшой шаг складывается в заметный результат.";
+      if(!hasProfile)message="Заполни короткую анкету — я рассчитаю твою норму и помогу отслеживать прогресс.";
+      else if(kcalDone<=0)message="Начни с первого приёма пищи. Я помогу держать баланс без лишнего стресса.";
+      else if(pct<45)message="Отличное начало. Продолжай в своём темпе — важна регулярность, а не идеальность.";
+      else if(pct<85)message="Ты уже на хорошем пути. Следующий приём поможет приблизиться к дневной цели.";
+      else if(pct<=110)message="Ты уверенно идёшь к цели. Прислушивайся к голоду и сохраняй комфортный ритм.";
+      else message="Сегодня получилось больше плана — ничего страшного. Один день не определяет результат.";
+      const streak=Math.max(0,num(S&&S.streak));
+      return `<section class="card-emerald welcome-card"><div class="welcome-eyebrow">${greeting}</div><div class="welcome-name">${esc(firstName)} 👋</div><p class="welcome-copy">${message}</p>${streak>0?`<div class="welcome-streak">🔥 ${streak} ${streak===1?"день":(streak<5?"дня":"дней")} подряд — так держать!</div>`:""}</section>`;
+    }
+    function buildCoachFallback(tot,norm,pct,water,waterGoal,hasProfile){
+      if(!hasProfile)return{title:"Сначала настроим твою цель",message:"Заполни короткую анкету, чтобы SnapEat мог подбирать рекомендации под твои нормы КБЖУ.",action:"profile",cta:"Настроить цель"};
+      const proteinLeft=Math.max(0,num(norm.p)-num(tot.p)),fatLeft=Math.max(0,num(norm.f)-num(tot.f)),carbsLeft=Math.max(0,num(norm.c)-num(tot.c));
+      if(num(tot.kcal)===0)return{title:"Добавь первый приём пищи",message:"Запиши завтрак или перекус — так дневной прогресс будет точнее, а рекомендации полезнее.",action:"meal",cta:"Добавить еду"};
+      if(water<waterGoal*.65)return{title:"Не забудь про воду",message:`За день отмечено ${Math.round(water)} из ${Math.round(waterGoal)} мл. Сделай паузу и выпей стакан воды, если хочется пить.`,action:"water",cta:"+250 мл воды"};
+      if(proteinLeft>Math.max(12,num(norm.p)*.22))return{title:"Сделай акцент на белке",message:`До ориентира по белку осталось около ${Math.round(proteinLeft)} г. В следующий приём можно добавить творог, рыбу, яйца или бобовые.`,action:"meal",cta:"Добавить приём пищи"};
+      if(pct>90)return{title:"Сохрани комфортный баланс",message:"Ты близко к дневному ориентиру. Выбирай следующий приём по чувству голода и не забывай про разнообразие.",action:"meal",cta:"Записать приём пищи"};
+      if(carbsLeft>35&&fatLeft>10)return{title:"Добавь энергии в следующий приём",message:"Подойдут крупа или цельнозерновой гарнир вместе с овощами и источником белка.",action:"meal",cta:"Подобрать еду"};
+      return{title:"Продолжай в своём ритме",message:"Ты уже ведёшь дневник — это хороший шаг. Отметь следующий приём пищи и смотри, как меняется баланс.",action:"meal",cta:"Добавить еду"};
+    }
+    function buildAchievementHtml(tot,norm,pct,entries,streak,water,waterGoal){
+      let icon="🌱",title="Первый шаг уже сделан",copy="Регулярные записи помогают лучше понимать свои привычки.";
+      if(streak>=7){icon="🏆";title="Целая неделя в ритме!";copy="Семь дней последовательности — это действительно круто."}
+      else if(num(norm.p)>0&&num(tot.p)>=num(norm.p)){icon="💪";title="Белковая цель выполнена";copy="Ты закрыл(а) дневной ориентир по белку."}
+      else if(waterGoal>0&&water>=waterGoal){icon="💧";title="Водный ориентир достигнут";copy="Отличная забота о себе — вода тоже часть привычки."}
+      else if(pct>=50){icon="✨";title="Уже больше половины пути";copy="Хороший темп. Продолжай без гонки за идеальными цифрами."}
+      else if(entries.length>=1){icon="👏";title="Запись добавлена — молодец!";copy="Каждый отмеченный приём делает картину дня точнее."}
+      return `<div class="card achievement-card"><div class="achievement-icon">${icon}</div><div class="f1"><div class="achievement-title">${title}</div><div class="achievement-copy">${copy}</div></div></div>`;
+    }
+    function renderCoachHtml(fallback){
+      const coach=COACH_DATA||fallback,isAi=Boolean(COACH_DATA);
+      return `<section class="card coach-card"><div class="row"><h3 class="h3" style="margin:0;">Твой следующий шаг</h3><span class="coach-tag">${isAi?"✦ AI-ПОДСКАЗКА":"✦ SNAPЕAT INSIGHT"}</span></div><div class="coach-title">${esc(coach.title||fallback.title)}</div><p class="coach-copy">${esc(coach.message||fallback.message)}</p><div class="coach-action"><button class="btn secondary sm" onclick="runCoachAction('${esc(coach.action||fallback.action)}')">${esc(coach.cta||fallback.cta)}</button>${S&&S.has_profile?`<button class="pill blue" onclick="loadCoach()" ${COACH_LOADING?"disabled":""}>${COACH_LOADING?"Думаю…":(isAi?"↻ Обновить AI":"✨ Спросить AI")}</button>`:""}</div>${!isAi&&S&&S.has_profile?`<div class="sub" style="margin-top:8px;font-size:10.5px;">Предварительная подсказка по текущему КБЖУ. Персональный AI-совет — по кнопке.</div>`:""}</section>`;
+    }
+    function runCoachAction(action){if(action==="profile"){setTab("profile");return}if(action==="water"){addWater(250);return}quickAddToMeal("snack")}
+    async function loadCoach(){
+      if(!S||!S.has_profile||COACH_LOADING)return;
+      COACH_LOADING=true;render();
+      try{const res=await api("/api/ai/coach",{method:"POST",body:JSON.stringify({day:SELECTED_DAY})});COACH_DATA=res;if(res.ai)S.ai=res.ai}
+      catch(e){toast(e.message||"Не удалось получить AI-рекомендацию")}
+      finally{COACH_LOADING=false;render()}
     }
 
     function computeGoalProgress(p) {
@@ -1567,6 +1641,10 @@
       const kcalLeft = Math.round(kcalNorm - num(tot.kcal));
       const pct = Math.min(100, Math.round((num(tot.kcal) / kcalNorm) * 100));
       const overKcal = kcalLeft < 0;
+      if (COACH_DAY !== SELECTED_DAY) { COACH_DAY = SELECTED_DAY; COACH_DATA = null; COACH_LOADING = false; }
+      const waterForCoach = Math.max(0, num(S.water));
+      const waterGoalForCoach = Math.max(500, num(S.water_goal, 2000));
+      const coachFallback = buildCoachFallback(tot, norm, pct, waterForCoach, waterGoalForCoach, Boolean(S.has_profile));
 
       const pPct = Math.min(100, Math.round((num(tot.p) / Math.max(1, num(norm.p, 120))) * 100));
       const fPct = Math.min(100, Math.round((num(tot.f) / Math.max(1, num(norm.f, 65))) * 100));
@@ -1720,10 +1798,10 @@
           </div>
         ` : "";
 
-        app.innerHTML = headerCard + onboardingBanner + `
-          <div class="card-emerald">
-            <div class="row" style="margin-bottom:6px;">
-              <span style="font-size:13px;font-weight:750;color:var(--muted);">Баланс калорий · ${SELECTED_DAY === localIsoDate(0) ? "Сегодня" : SELECTED_DAY}</span>
+        app.innerHTML = headerCard + buildWelcomeHtml(kcalDone, pct, Boolean(S.has_profile)) + onboardingBanner + `
+          <div class="card-emerald today-progress-card">
+            <div class="row" style="margin-bottom:6px;"><div><div class="progress-heading">Твой прогресс сегодня</div><div class="progress-sub">Маленькие шаги складываются в результат</div></div>
+              <span style="font-size:11px;font-weight:750;color:var(--muted);">${SELECTED_DAY === localIsoDate(0) ? "СЕГОДНЯ" : SELECTED_DAY}</span>
               <input type="date" value="${esc(SELECTED_DAY)}" onchange="SELECTED_DAY=this.value||localIsoDate(0);WEEK_DATA=null;load()" style="margin:0;padding:4px 8px;font-size:12px;width:auto;border-radius:10px;" />
             </div>
 
@@ -1740,6 +1818,7 @@
                     cx="56" cy="56" r="${ringR}" fill="none"
                     stroke="${overKcal ? "#ff6b6b" : "#3ddc97"}" stroke-width="9" stroke-linecap="round"
                     stroke-dasharray="${ringCirc.toFixed(1)}"
+                    class="progress-ring" style="--ring-offset:${ringOffset.toFixed(1)};"
                     stroke-dashoffset="${ringOffset.toFixed(1)}"
                     transform="rotate(-90 56 56)"
                   />
@@ -1766,19 +1845,24 @@
 
             <div class="macro-row">
               <div class="macro-pill">
-                <div class="macro-top"><span>Белки</span><b>${Math.round(num(tot.p))}/${Math.round(num(norm.p, 120))}г</b></div>
+                <div class="macro-top"><span>Белки</span><span class="macro-percent">${pPct}%</span><b>${Math.round(num(tot.p))}/${Math.round(num(norm.p, 120))}г</b></div>
                 <div class="mini-bar"><i style="width:${pPct}%;background:#3ddc97;"></i></div>
               </div>
               <div class="macro-pill">
-                <div class="macro-top"><span>Жиры</span><b>${Math.round(num(tot.f))}/${Math.round(num(norm.f, 65))}г</b></div>
+                <div class="macro-top"><span>Жиры</span><span class="macro-percent" style="color:var(--gold);">${fPct}%</span><b>${Math.round(num(tot.f))}/${Math.round(num(norm.f, 65))}г</b></div>
                 <div class="mini-bar"><i style="width:${fPct}%;background:#ffb84d;"></i></div>
               </div>
               <div class="macro-pill">
-                <div class="macro-top"><span>Углев.</span><b>${Math.round(num(tot.c))}/${Math.round(num(norm.c, 220))}г</b></div>
+                <div class="macro-top"><span>Углев.</span><span class="macro-percent" style="color:var(--cw);">${cPct}%</span><b>${Math.round(num(tot.c))}/${Math.round(num(norm.c, 220))}г</b></div>
                 <div class="mini-bar"><i style="width:${cPct}%;background:#4cc3ff;"></i></div>
               </div>
             </div>
+            <div class="daily-goal-track"><div class="daily-goal-fill" style="width:${pct}%;"></div></div>
+            <div class="daily-goal-caption"><span>Выполнение дневной цели</span><b style="color:var(--accent);">${pct}%</b></div>
           </div>
+
+          ${renderCoachHtml(coachFallback)}
+          ${buildAchievementHtml(tot, norm, pct, entries, num(S.streak), wCur, wGoal)}
 
           ${mealCardsHtml}
 
