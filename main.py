@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 from safe_logging import install_access_log_redaction, redact_request_target
 from ai_cost_policy import mealplan_uses_ai
 from gamification import ACHIEVEMENTS, build_daily_tasks, level_for_xp, longest_streak
+from analytics import build_analytics
 
 install_access_log_redaction()
 
@@ -4004,6 +4005,55 @@ async def webhook(secret: str, req: Request):
     return {"ok": True}
 
 
+@app.get("/api/analytics")
+async def pro_analytics(days: int = 30, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if days not in (7, 30, 90):
+        raise HTTPException(422, "Период должен быть 7, 30 или 90 дней")
+    u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if not ai_status(u)["is_pro"]:
+        raise HTTPException(403, "Подробная аналитика доступна в SnapEat Pro")
+    end_day = _today_moscow_str()
+    start_day = (date.fromisoformat(end_day) - timedelta(days=days - 1)).isoformat()
+    entries = await arun("SELECT day, SUM(kcal) AS kcal, SUM(p) AS p, SUM(f) AS f, SUM(c) AS c, COUNT(*) AS entries FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day ORDER BY day", (tu["id"], start_day, end_day))
+    weights = await arun("SELECT day, weight FROM weights WHERE uid=? AND day BETWEEN ? AND ? ORDER BY day", (tu["id"], start_day, end_day))
+    targets = {key: u.get(key) or 0 for key in ("kcal", "p", "f", "c")}
+    return build_analytics(days, end_day, entries, weights, targets, u.get("target_weight"), u.get("goal") or "keep")
+
+
+@app.post("/api/ai/analytics-insights")
+async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not check_flood(tu["id"], "analytics_insights"):
+        raise HTTPException(429, "Подождите немного перед следующим запросом")
+    u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if not ai_status(u)["is_pro"]:
+        raise HTTPException(403, "Персональные AI-выводы доступны в SnapEat Pro")
+    end_day = _today_moscow_str()
+    start_day = (date.fromisoformat(end_day) - timedelta(days=89)).isoformat()
+    entries = await arun("SELECT day, SUM(kcal) AS kcal, SUM(p) AS p, SUM(f) AS f, SUM(c) AS c, COUNT(*) AS entries FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day ORDER BY day", (tu["id"], start_day, end_day))
+    weights = await arun("SELECT day, weight FROM weights WHERE uid=? AND day BETWEEN ? AND ? ORDER BY day", (tu["id"], start_day, end_day))
+    analytics = build_analytics(90, end_day, entries, weights, {key: u.get(key) or 0 for key in ("kcal", "p", "f", "c")}, u.get("target_weight"), u.get("goal") or "keep")
+    context = {"goal": u.get("goal") or "keep", "target_weight_kg": u.get("target_weight"), "days_with_food_diary": analytics["days_with_entries"], "averages_on_logged_days": analytics["averages"], "daily_targets": analytics["targets"], "weekly_goal_completion": analytics["weekly"], "weight_change_kg": analytics["weight"]["change_kg"], "weight_trend_kg_per_week": analytics["weight"]["forecast"]["kg_per_week"]}
+    cache_key = "analytics_ai:" + hashlib.sha256(json.dumps({"uid": tu["id"], **context}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:28]
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return {**cached, "source": "cache"}
+    source, period_month = await asyncio.to_thread(consume_ai_quota, tu["id"])
+    if not source:
+        raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите PRO или пакет запросов либо напишите {SUPPORT_HANDLE}.")
+    schema = {"type": "OBJECT", "required": ["summary", "observations", "next_steps"], "properties": {"summary": {"type": "STRING"}, "observations": {"type": "ARRAY", "items": {"type": "STRING"}}, "next_steps": {"type": "ARRAY", "items": {"type": "STRING"}}}}
+    prompt = ("Проанализируй только эти агрегированные данные дневника питания и веса за 90 дней. На русском, доброжелательно, без стыда, диагнозов и медицинских обещаний. Не делай выводов о днях без записей. Если данных мало — честно скажи. Дай 2-4 наблюдения и 1-3 реалистичных следующих шага. Не рекомендуй голодание или резкое ограничение калорий. Верни JSON. Данные: " + json.dumps(context, ensure_ascii=False))
+    try:
+        raw = await _call_gemini_raw("Ты — аналитический AI-коуч SnapEat. Опирайся на факты, отделяй корреляции от причинности.", [{"text": prompt}], schema, temp=0.3, timeout_sec=20.0, max_tokens=500)
+        data = _extract_json_obj(raw)
+        result = {"summary": str(data.get("summary") or "Пока недостаточно данных для надёжных выводов.")[:500], "observations": [str(x)[:220] for x in (data.get("observations") or [])[:4]], "next_steps": [str(x)[:220] for x in (data.get("next_steps") or [])[:3]]}
+        _cache_set(cache_key, result)
+    except BaseException:
+        await asyncio.to_thread(refund_ai_quota, tu["id"], source, period_month)
+        raise
+    return {**result, "source": source}
+
 @app.get("/api/state")
 async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
@@ -4401,6 +4451,9 @@ class CopyMealReq(BaseModel):
 @app.post("/api/copy-meal")
 async def copy_meal(r: CopyMealReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
+    u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if not ai_status(u)["is_pro"]:
+        raise HTTPException(403, "Быстрый повтор приёмов пищи доступен в SnapEat Pro")
     fd, td = norm_day(r.from_day), norm_day(r.to_day)
     rows = await arun(
         "SELECT * FROM entries WHERE uid=? AND day=? AND meal=? ORDER BY ts", (tu["id"], fd, r.meal)
