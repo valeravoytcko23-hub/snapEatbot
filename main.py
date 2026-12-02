@@ -6322,6 +6322,13 @@ async def admin_list_promos(init_data: str = "", x_init_data: str = Header(defau
     require_admin(x_init_data or init_data)
     now_ts = int(time.time())
     rows = await arun("SELECT * FROM promocodes ORDER BY created_at DESC LIMIT 100")
+    revenue_rows = await arun(
+        "SELECT r.code, COUNT(DISTINCT r.uid) AS redeemers, "
+        "COALESCE(SUM(p.amount_rub),0) AS revenue_rub, COALESCE(SUM(p.stars),0) AS revenue_stars "
+        "FROM promo_redemptions r LEFT JOIN payments p ON p.uid=r.uid AND p.status='succeeded' AND p.ts>=r.redeemed_at "
+        "GROUP BY r.code"
+    )
+    revenue_by_code = {str(x["code"]): x for x in revenue_rows}
     out = []
     for r in rows:
         exp_at = int(r.get("expires_at") or 0)
@@ -6336,6 +6343,9 @@ async def admin_list_promos(init_data: str = "", x_init_data: str = Header(defau
             "is_expired": expired,
             "is_exhausted": exhausted,
             "is_valid_now": is_act and (not expired) and (not exhausted),
+            "redeemers": int(revenue_by_code.get(str(r["code"]), {}).get("redeemers") or 0),
+            "revenue_rub": float(revenue_by_code.get(str(r["code"]), {}).get("revenue_rub") or 0),
+            "revenue_stars": int(revenue_by_code.get(str(r["code"]), {}).get("revenue_stars") or 0),
         })
     return {"promos": out}
 
