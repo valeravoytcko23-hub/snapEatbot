@@ -1374,52 +1374,45 @@ async def _call_relay_ask(
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=15.0)) as cl:
-        for attempt in range(2):
-            try:
-                r = await cl.post(endpoint, headers=headers, json=payload)
-            except Exception as e:
-                if attempt == 1:
-                    task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-                    await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
-                    raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
-                await asyncio.sleep(0.8)
-                continue
-            if r.status_code in (502, 503, 504) and attempt == 0:
-                await asyncio.sleep(1.0)
-                continue
-            if r.status_code >= 400:
-                err_snippet = _err(r.text[:240])
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-                await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
-                await adb_log(
-                    "WARNING",
-                    "ai_relay_http_err",
-                    f"AI Relay {r.status_code} ({'vision' if img_b64 else 'text'}): {err_snippet}",
-                )
-                raise RuntimeError(f"AI Relay {r.status_code}: {err_snippet}")
-
-            data = r.json()
-            answer = (data.get("answer") or "").strip()
-            if not answer:
-                raise RuntimeError("AI Relay вернул пустой ответ")
-            resp_model = str(data.get("model") or used_model)
-            usage = data.get("usage") or {}
-            log.info(
-                "AI Relay usage model=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s",
-                resp_model,
-                usage.get("prompt_tokens"),
-                usage.get("completion_tokens"),
-                usage.get("total_tokens"),
+    async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 20.0), connect=5.0)) as cl:
+        try:
+            r = await cl.post(endpoint, headers=headers, json=payload)
+        except Exception as e:
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+            await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+            raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
+        if r.status_code >= 400:
+            err_snippet = _err(r.text[:240])
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+            await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+            await adb_log(
+                "WARNING",
+                "ai_relay_http_err",
+                f"AI Relay {r.status_code} ({'vision' if img_b64 else 'text'}): {err_snippet}",
             )
-            mode = "vision" if img_b64 else "text"
-            _record_ai_success("AI Relay", resp_model, mode)
-            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-            await _record_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
-            return answer
+            raise RuntimeError(f"AI Relay {r.status_code}: {err_snippet}")
 
-    raise RuntimeError("AI Relay: исчерпаны попытки")
-
+        try:
+            data = r.json()
+        except Exception:
+            raise RuntimeError("AI Relay вернул некорректный JSON")
+        answer = (data.get("answer") or "").strip()
+        if not answer:
+            raise RuntimeError("AI Relay вернул пустой ответ")
+        resp_model = str(data.get("model") or used_model)
+        usage = data.get("usage") or {}
+        log.info(
+            "AI Relay usage model=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s",
+            resp_model,
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
+        )
+        mode = "vision" if img_b64 else "text"
+        _record_ai_success("AI Relay", resp_model, mode)
+        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+        await _record_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
+        return answer
 
 async def _call_openai_compatible(
     url: str,
@@ -1470,44 +1463,60 @@ async def _call_openai_compatible(
 
     started_at = time.monotonic()
     async with httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=5.0)) as cl:
-        # Fail over to the next provider rather than retrying the same slow endpoint.
-        for attempt in range(1):
-            try:
-                r = await cl.post(clean_url, headers=headers, json=payload)
-            except Exception as e:
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
-                raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
-            if r.status_code >= 400:
-                err_snippet = _err(r.text[:240])
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-                await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
-                await adb_log(
-                    "WARNING",
-                    "ai_oai_http_err",
-                    f"{provider_name} {r.status_code} ({'vision' if has_image else 'text'}): {err_snippet}",
-                )
-                raise RuntimeError(f"{provider_name} {r.status_code}: {err_snippet}")
+        try:
+            r = await cl.post(clean_url, headers=headers, json=payload)
+        except Exception as e:
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+            await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+            raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
+        if r.status_code in (400, 422) and "response_format" in payload:
+            err_lower = (r.text or "").lower()
+            if any(marker in err_lower for marker in ("response_format", "json_object", "json mode", "structured output")):
+                log.info("%s does not support JSON response_format; retrying once with JSON-only prompt", provider_name)
+                payload.pop("response_format", None)
+                try:
+                    r = await cl.post(clean_url, headers=headers, json=payload)
+                except Exception as e:
+                    raise RuntimeError(f"{provider_name} сеть после JSON fallback: {type(e).__name__}")
 
+        if r.status_code >= 400:
+            err_snippet = _err(r.text[:240])
+            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
+            await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+            await adb_log(
+                "WARNING",
+                "ai_oai_http_err",
+                f"{provider_name} {r.status_code} ({'vision' if has_image else 'text'}): {err_snippet}",
+            )
+            raise RuntimeError(f"{provider_name} {r.status_code}: {err_snippet}")
+
+        try:
             data = r.json()
-            msg_obj = ((data.get("choices") or [{}])[0].get("message") or {})
-            raw_content = msg_obj.get("content")
-            if isinstance(raw_content, list):
-                txt = "".join(seg.get("text", "") for seg in raw_content if isinstance(seg, dict)).strip()
-            else:
-                txt = (raw_content or "").strip()
-            if not txt:
-                txt = (msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
-            if not txt:
-                raise RuntimeError(f"{provider_name} вернул пустой ответ")
-            _extract_json_obj(txt)
-            mode = "vision" if has_image else "text"
-            _record_ai_success(provider_name, model, mode)
-            usage = data.get("usage") or {}
-            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-            await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
-            return txt
-
+        except Exception:
+            raise RuntimeError(f"{provider_name} вернул некорректный JSON")
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"{provider_name} вернул пустой список choices")
+        choice = choices[0] or {}
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError(f"{provider_name} обрезал ответ по лимиту max_tokens")
+        msg_obj = choice.get("message") or {}
+        raw_content = msg_obj.get("content")
+        if isinstance(raw_content, list):
+            txt = "".join(seg.get("text", "") for seg in raw_content if isinstance(seg, dict)).strip()
+        else:
+            txt = (raw_content or "").strip()
+        if not txt:
+            txt = (msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
+        if not txt:
+            raise RuntimeError(f"{provider_name} вернул пустой ответ")
+        _extract_json_obj(txt)
+        mode = "vision" if has_image else "text"
+        _record_ai_success(provider_name, model, mode)
+        usage = data.get("usage") or {}
+        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+        await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
+        return txt
     raise RuntimeError(f"{provider_name}: исчерпаны попытки")
 
 
@@ -1622,7 +1631,7 @@ async def _call_openai_fallback(
     )
 
 
-async def _call_gemini_raw(
+async def _call_gemini_raw_impl(
     system_prompt: str,
     parts: list,
     schema: dict,
@@ -1666,17 +1675,18 @@ async def _call_gemini_raw(
             log.info("Skipping ProxyAPI model %s during provider cooldown", p_mod)
             continue
         try:
-            return await _call_openai_compatible(
-                p_url,
-                p_key,
-                p_mod,
-                f"ProxyAPI ({p_mod})",
-                system_prompt,
-                parts,
-                temp=temp,
-                use_json_format=True,
-                max_tokens=max_tokens,
-            )
+            async with _ai_sem:
+                return await _call_openai_compatible(
+                    p_url,
+                    p_key,
+                    p_mod,
+                    f"ProxyAPI ({p_mod})",
+                    system_prompt,
+                    parts,
+                    temp=temp,
+                    use_json_format=True,
+                    max_tokens=max_tokens,
+                )
         except Exception as pe:
             _set_provider_cooldown(cooldown_key, 60)
             err_txt = f"ProxyAPI/{p_mod}: {_err(pe)}"
@@ -1820,6 +1830,28 @@ async def _call_gemini_raw(
     _record_ai_error("AI Chain", AI_MODEL, primary_err or last_err, "vision" if has_img else "text")
     await adb_log("ERROR", "ai_all_failed", primary_err or last_err)
     raise HTTPException(502, "ИИ временно недоступен. Попробуйте через пару минут или добавьте блюдо вручную.")
+
+
+async def _call_gemini_raw(
+    system_prompt: str,
+    parts: list,
+    schema: dict,
+    temp: float = 0.2,
+    timeout_sec: float = 45.0,
+    max_tokens: int = 900,
+) -> str:
+    # One end-to-end budget for the complete provider chain (including fallbacks).
+    budget = min(max(float(timeout_sec), 1.0), 22.0)
+    try:
+        return await asyncio.wait_for(
+            _call_gemini_raw_impl(
+                system_prompt, parts, schema, temp=temp,
+                timeout_sec=min(float(timeout_sec), budget), max_tokens=max_tokens,
+            ),
+            timeout=budget,
+        )
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"AI provider chain exceeded {budget:.0f}s budget")
 
 
 async def _run_singleflight(key: str, coro_factory):
@@ -2278,6 +2310,61 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
     return json.loads(json.dumps(res))
 
 
+def _local_weekly_mealplan_fallback(targets: dict) -> dict:
+    """Seven-day offline menu using only foods with known nutrition values."""
+    rotations = [
+        ("Пн", ("Овсяная каша", "Греческий йогурт", "Банан"), ("Куриная грудка", "Рис варёный", "Огурцы", "Помидоры", "Растительное масло"), ("Белая рыба (минтай/треска)", "Картофель отварной", "Брокколи")),
+        ("Вт", ("Творог 5%", "Ягоды", "Мёд"), ("Филе индейки", "Гречка варёная", "Брокколи", "Растительное масло"), ("Куриная грудка", "Салат овощной с маслом")),
+        ("Ср", ("Омлет", "Хлеб цельнозерновой / ржаной", "Помидоры"), ("Белая рыба (минтай/треска)", "Картофель отварной", "Брокколи", "Растительное масло"), ("Тунец", "Рис варёный", "Огурцы")),
+        ("Чт", ("Сырники", "Греческий йогурт"), ("Говядина", "Бурый рис варёный", "Болгарский перец", "Огурцы"), ("Креветки", "Макароны варёные", "Помидоры")),
+        ("Пт", ("Яйца варёные", "Хлеб цельнозерновой / ржаной", "Огурцы"), ("Куриное бедро", "Макароны варёные", "Помидоры"), ("Филе индейки", "Кабачок", "Гречка варёная")),
+        ("Сб", ("Творог 2%", "Банан", "Орехи"), ("Лосось / форель", "Картофель отварной", "Огурцы"), ("Творог 5%", "Ягоды", "Грецкий орех")),
+        ("Вс", ("Овсяная каша", "Молоко 2.5%", "Яблоко"), ("Тофу", "Булгур / киноа варёные", "Брокколи", "Помидоры"), ("Куриная грудка", "Салат овощной с маслом")),
+    ]
+    by_name = {str(row.get("name")): row for row in _LOCAL_FOOD_DB}
+    shares = (0.30, 0.40, 0.30)
+    keys = ("breakfast", "lunch", "dinner")
+    titles = ("Завтрак", "Обед", "Ужин")
+    days = []
+    grocery = {}
+    for day_name, *meal_sets in rotations:
+        meals = []
+        for names, share, meal_key, title in zip(meal_sets, shares, keys, titles):
+            rows = [by_name[name] for name in names if name in by_name]
+            if not rows:
+                continue
+            base_kcal = sum(float(row.get("kcal_100") or 0) * float(row.get("default_g") or 100) / 100 for row in rows)
+            desired_kcal = max(100.0, float(targets.get("kcal") or 1800) * share)
+            scale = min(1.8, max(0.55, desired_kcal / max(base_kcal, 1.0)))
+            items = []
+            for row in rows:
+                grams = round(float(row.get("default_g") or 100) * scale, 1)
+                ratio = grams / 100.0
+                item = Item(
+                    name=row["name"], grams=grams,
+                    kcal=float(row.get("kcal_100") or 0) * ratio,
+                    p=float(row.get("p_100") or 0) * ratio,
+                    f=float(row.get("f_100") or 0) * ratio,
+                    c=float(row.get("c_100") or 0) * ratio,
+                ).model_dump()
+                items.append(item)
+                grocery[row["name"]] = round(grocery.get(row["name"], 0) + grams, 1)
+            meals.append({"meal": meal_key, "title": title, "items": items})
+        totals = {k: round(sum(float(i.get(k) or 0) for m in meals for i in m["items"]), 1) for k in ("kcal", "p", "f", "c")}
+        deviations = {k: round((totals[k] - float(targets.get(k) or 0)) / max(float(targets.get(k) or 1), 1) * 100, 1) for k in totals}
+        days.append({
+            "day": day_name, "meals": meals, "totals": totals,
+            "kcal_deviation_pct": deviations["kcal"], "deviation_pct": deviations,
+            "needs_review": any(abs(v) > 25 for v in deviations.values()),
+        })
+    return {
+        "days": days,
+        "grocery": [{"name": name, "grams": grams} for name, grams in sorted(grocery.items())],
+        "tip": "Резервное меню рассчитано по встроенной таблице продуктов. КБЖУ ориентировочные; проверьте порции и состав.",
+        "fallback": True,
+    }
+
+
 async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key: str):
     num_schema = {"type": "NUMBER"}
     item_schema = {"type": "OBJECT", "required": ["name", "grams", "kcal", "p", "f", "c"], "properties": {
@@ -2294,16 +2381,16 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         }}}, "tip": {"type": "STRING"},
     }}
     prompt = (
-        "Составь компактное меню на 7 дней. Каждый день: завтрак, обед, ужин; 1–2 продукта в блюде. "
-        "Не повторяй одно и то же блюдо чаще двух раз. Граммовки реалистичные. КБЖУ каждого продукта укажи для его граммовки. "
-        "Не добавляй объяснений в JSON. Целевой дневной ориентир: "
+        "Составь меню на 7 дней: строго 3 приёма пищи в день. В каждом приёме 2–3 простых продукта, "
+        "реалистичные граммовки и КБЖУ для указанной порции. Не повторяй одинаковые сочетания чаще двух раз. "
+        "Верни только JSON без markdown. Целевой дневной ориентир: "
         f"{targets['kcal']} ккал, белки {targets['p']} г, жиры {targets['f']} г, углеводы {targets['c']} г. "
         f"Предпочтения: {prefs or 'простые доступные продукты'}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
         "В поле day используй Пн, Вт, Ср, Чт, Пт, Сб, Вс."
     )
     raw = await _call_gemini_raw(
         "Ты составляешь практичный рацион питания. Не выдавай медицинских обещаний. Возвращай только JSON по схеме.",
-        [{"text": prompt}], schema, temp=0.25, timeout_sec=65.0, max_tokens=1500,
+        [{"text": prompt}], schema, temp=0.2, timeout_sec=22.0, max_tokens=1800,
     )
     data = _extract_json_obj(raw)
     days = []
@@ -4151,12 +4238,11 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             f"Бесплатный рацион уже использован. Дальше генерация доступна в PRO или по разовому билету ({mp_stars} ⭐).",
         )
 
-    _, tot = await asyncio.to_thread(day_totals, u["id"], norm_day(r.day))
-    rem = {k: (u[k] or 0) - tot[k] for k in tot}
-    if rem["kcal"] < 250:
-        rem = {k: u[k] or 0 for k in ("kcal", "p", "f", "c")}
-
     try:
+        _, tot = await asyncio.to_thread(day_totals, u["id"], norm_day(r.day))
+        rem = {k: (u[k] or 0) - tot[k] for k in tot}
+        if rem["kcal"] < 250:
+            rem = {k: u[k] or 0 for k in ("kcal", "p", "f", "c")}
         plan_data = await ask_mealplan_ai(
             rem,
             r.prefs,
@@ -4191,15 +4277,23 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower()}, sort_keys=True).encode()).hexdigest()[:24]
     cached = _cache_get(cache_key)
     if cached is not None:
-        return json.loads(json.dumps(cached))
+        cached_result = json.loads(json.dumps(cached))
+        cached_result["plan_source"] = "cache"
+        return cached_result
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
     if not mp_source:
         raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
     try:
-        result = await ask_ai_weekly_plan(targets, clean_prefs, {
-            "goal": u.get("goal"), "food_pref": u.get("food_pref"),
-            "workouts_per_week": u.get("workouts_per_week"),
-        }, cache_key)
+        try:
+            result = await ask_ai_weekly_plan(targets, clean_prefs, {
+                "goal": u.get("goal"), "food_pref": u.get("food_pref"),
+                "workouts_per_week": u.get("workouts_per_week"),
+            }, cache_key)
+        except Exception as exc:
+            log.warning("Weekly meal plan AI failed; using local fallback: %s", _err(exc))
+            await adb_log("WARNING", "weekly_mealplan_fallback", _err(exc))
+            result = _local_weekly_mealplan_fallback(targets)
+            _cache_set(cache_key, result)
         result["plan_source"] = mp_source
         return result
     except BaseException:
