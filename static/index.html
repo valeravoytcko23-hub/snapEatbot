@@ -1019,7 +1019,7 @@
       *, *::before, *::after { transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
     }
     /* Daily progress dashboard — extends the existing SnapEat visual language. */
-    .welcome-card{position:relative;overflow:hidden;padding:17px 18px!important;background:radial-gradient(ellipse at 92% 0%,rgba(61,220,151,.15),transparent 44%),linear-gradient(145deg,rgba(28,43,35,.98),rgba(17,25,21,.98))!important}
+    #app .welcome-card{position:relative;overflow:hidden;padding:17px 18px!important;background:radial-gradient(ellipse at 92% 0%,rgba(61,220,151,.15),transparent 44%),linear-gradient(145deg,rgba(28,43,35,.98),rgba(17,25,21,.98))!important}
     .welcome-card:after{content:"";position:absolute;width:150px;height:150px;right:-78px;bottom:-100px;border-radius:50%;background:rgba(61,220,151,.07);pointer-events:none}
     .welcome-card>*{position:relative;z-index:1}.welcome-eyebrow{color:var(--accent);font-size:11px;font-weight:850;letter-spacing:1.15px;text-transform:uppercase}
     .welcome-name{margin:5px 0 0;font-size:25px;line-height:1.12;font-weight:900;letter-spacing:-.9px}
@@ -1033,7 +1033,7 @@
     .daily-goal-fill{height:100%;border-radius:inherit;background:linear-gradient(90deg,#27bd7d,#69edb1);box-shadow:0 0 14px rgba(61,220,151,.3);transition:width .8s cubic-bezier(.2,.8,.2,1)}
     .daily-goal-caption{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;color:var(--muted);font-size:11px}
     .macro-percent{color:var(--accent);font-size:10px;font-weight:850}
-    .coach-card{position:relative;overflow:hidden;padding:16px!important;background:radial-gradient(ellipse at 100% 0%,rgba(76,195,255,.10),transparent 43%),linear-gradient(145deg,rgba(27,39,35,.99),rgba(17,24,21,.99))!important}
+    #app .coach-card{position:relative;overflow:hidden;padding:16px!important;background:radial-gradient(ellipse at 100% 0%,rgba(76,195,255,.10),transparent 43%),linear-gradient(145deg,rgba(27,39,35,.99),rgba(17,24,21,.99))!important}
     .coach-tag{display:inline-flex;align-items:center;gap:5px;color:#8dd8ff;background:rgba(76,195,255,.10);border:1px solid rgba(76,195,255,.20);padding:5px 9px;border-radius:999px;font-size:10px;font-weight:850;letter-spacing:.35px}
     .coach-title{margin:11px 0 4px;font-size:15px;font-weight:850;letter-spacing:-.25px}.coach-copy{color:#a5b5ad;font-size:12.5px;line-height:1.52;margin:0}
     .coach-action{margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -1360,7 +1360,7 @@
     }
     function renderCoachHtml(fallback){
       const coach=COACH_DATA||fallback,isAi=Boolean(COACH_DATA);
-      return `<section class="card coach-card"><div class="row"><h3 class="h3" style="margin:0;">Твой следующий шаг</h3><span class="coach-tag">${isAi?"✦ AI-ПОДСКАЗКА":"✦ SNAPЕAT INSIGHT"}</span></div><div class="coach-title">${esc(coach.title||fallback.title)}</div><p class="coach-copy">${esc(coach.message||fallback.message)}</p><div class="coach-action"><button class="btn secondary sm" onclick="runCoachAction(${jsArg(coach.action||fallback.action)})">${esc(coach.cta||fallback.cta)}</button>${S&&S.has_profile?`<button class="pill blue" onclick="loadCoach()" ${COACH_LOADING?"disabled":""}>${COACH_LOADING?"Думаю…":(isAi?"↻ Обновить AI":"✨ Спросить AI")}</button>`:""}</div>${!isAi&&S&&S.has_profile?`<div class="sub" style="margin-top:8px;font-size:10.5px;">Предварительная подсказка по текущему КБЖУ. Персональный AI-совет — по кнопке.</div>`:""}</section>`;
+      return `<section class="card coach-card"><div class="row"><h3 class="h3" style="margin:0;">Твой следующий шаг</h3><span class="coach-tag">${isAi?"✦ AI-ПОДСКАЗКА":"✦ УМНАЯ ПОДСКАЗКА"}</span></div><div class="coach-title">${esc(coach.title||fallback.title)}</div><p class="coach-copy">${esc(coach.message||fallback.message)}</p><div class="coach-action"><button class="btn secondary sm" onclick="runCoachAction(${jsArg(coach.action||fallback.action)})">${esc(coach.cta||fallback.cta)}</button>${S&&S.has_profile?`<button class="pill blue" onclick="loadCoach()" ${COACH_LOADING?"disabled":""}>${COACH_LOADING?"Думаю…":(isAi?"↻ Обновить AI":"✨ Спросить AI")}</button>`:""}</div>${!isAi&&S&&S.has_profile?`<div class="sub" style="margin-top:8px;font-size:10.5px;">Предварительная подсказка по текущему КБЖУ. Персональный AI-совет — по кнопке.</div>`:""}</section>`;
     }
     function runCoachAction(action){if(action==="profile"){setTab("profile");return}if(action==="water"){addWater(250);return}quickAddToMeal("snack")}
     async function loadCoach(){
