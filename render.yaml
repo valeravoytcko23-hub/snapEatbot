@@ -34,7 +34,7 @@ services:
       - key: PROXYAPI_API_KEY
         sync: false
       - key: PROXYAPI_PRIORITY
-        value: "0"
+        value: "1"
       - key: FREE_FALLBACK_API_KEY
         sync: false
       - key: AI_CONCURRENCY
