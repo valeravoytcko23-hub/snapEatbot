@@ -4963,8 +4963,9 @@ async def admin_ai_health(init_data: str = "", x_init_data: str = Header(default
     if AI_KEY:
         for mod in _model_candidates():
             providers.append({"name": "Gemini", "model": mod, "configured": True})
-    for label, _k, _u, mod in _relay_targets():
-        providers.append({"name": label, "model": mod or "default", "configured": True})
+    if _relay_targets():
+        providers.append({"name": "AI Relay (text)", "model": AI_RELAY_TEXT_MODEL, "configured": True})
+        providers.append({"name": "AI Relay (vision)", "model": AI_RELAY_VISION_MODEL, "configured": True})
     for label, _k, _u, mod in _free_fallback_targets():
         providers.append({"name": label, "model": mod, "configured": True})
     if OPENAI_API_KEY:
@@ -5369,7 +5370,10 @@ async def health():
         "gemini": bool(AI_KEY),
         "ai_relay": bool(AI_RELAY_URL),
         "ai_relay_url": _normalize_relay_ask_url(AI_RELAY_URL) if AI_RELAY_URL else "",
-        "ai_relay_models": AI_RELAY_MODELS if AI_RELAY_URL else [],
+        "ai_relay_models": (
+            {"text": AI_RELAY_TEXT_MODEL, "vision": AI_RELAY_VISION_MODEL}
+            if AI_RELAY_URL else {}
+        ),
         "proxyapi": bool(PROXYAPI_API_KEY),
         "proxyapi_priority": PROXYAPI_PRIORITY,
         "proxyapi_models": PROXYAPI_MODELS if PROXYAPI_API_KEY else [],
