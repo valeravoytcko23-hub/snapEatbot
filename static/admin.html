@@ -599,7 +599,7 @@
       const p = getBroadcastPayload();
       const node = document.getElementById("bcPreview");
       if (!node) return;
-      node.innerHTML = (p.photo_url ? "<div class='sub'>Фото: " + esc(p.photo_url) + "</div>" : "") +
+      node.innerHTML = (p.photo_url ? "<img src='" + esc(p.photo_url) + "' alt='Предпросмотр фото' style='max-width:180px;max-height:120px;object-fit:cover;border-radius:10px;display:block;' />" : "") +
         "<div style='white-space:pre-wrap;margin-top:6px;'>" + esc(p.message || "Текст сообщения появится здесь") + "</div>" +
         (p.button_text && p.button_url ? "<div class='pill accent' style='display:inline-flex;margin-top:8px;'>" + esc(p.button_text) + " ↗</div>" : "");
     }
