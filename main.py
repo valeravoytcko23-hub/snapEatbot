@@ -5313,16 +5313,19 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
     rows = await arun(
         "SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
         "COALESCE(SUM(completion_tokens),0) AS completion_tokens, COALESCE(SUM(total_tokens),0) AS total_tokens, "
-        "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
         "FROM ai_usage WHERE ts>=?", (now - 30 * 86400,)
     )
     today = await arun(
-        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens "
+        "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
+        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
         "FROM ai_usage WHERE ts>=?", (now - (now % 86400),)
     )
     by_task = await arun(
         "SELECT task, provider, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
-        "COALESCE(AVG(duration_ms),0) AS avg_ms FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
+        "FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
         (now - 30 * 86400,)
     )
     with _ai_cache_lock:
@@ -5337,7 +5340,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "cache_hit_rate_pct": round(int(cache_stats["hits"]) / cache_total * 100, 1) if cache_total else 0.0,
         "avg_tokens_per_call": round(total_tokens_30d / calls_30d) if calls_30d else 0,
         "error_rate_pct": round(errors_30d / calls_30d * 100, 1) if calls_30d else 0.0,
-        "free_monthly_limit": FREE_MONTHLY_LIMIT,
+        "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
         "free_mealplan_uses_ai": False,
         "period_days": 30,
         "calls_30d": calls_30d,
@@ -5348,7 +5351,13 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "errors_30d": errors_30d,
         "calls_today": int(today[0]["calls"] or 0),
         "tokens_today": int(today[0]["tokens"] or 0),
-        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0))} for x in by_task],
+        "estimated_cost_today_usd": round(float(today[0]["estimated_cost_usd"] or 0), 6),
+        "estimated_cost_30d_usd": round(float(rows[0]["estimated_cost_usd"] or 0), 6),
+        "average_cost_per_user_usd": round(
+            float(rows[0]["estimated_cost_usd"] or 0) /
+            max(1, int((await arun("SELECT COUNT(*) AS c FROM users"))[0]["c"] or 0)), 6
+        ),
+        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0)), "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6)} for x in by_task],
     }
     _ai_usage_admin_cache = (now, result)
     return result
@@ -5781,6 +5790,8 @@ class AdminAISettingsReq(BaseModel):
     ai_enabled: bool = True
     vision_enabled: bool = True
     mealplan_ai_enabled: bool = True
+    input_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
+    output_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
 
 
 @app.get("/api/admin/ai-settings")
@@ -5793,6 +5804,8 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "ai_enabled": _get_admin_bool_setting("ai_enabled", True),
         "vision_enabled": _get_admin_bool_setting("vision_enabled", True),
         "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
+        "input_cost_usd_per_1m": _get_admin_float_setting("input_cost_usd_per_1m", 0.0),
+        "output_cost_usd_per_1m": _get_admin_float_setting("output_cost_usd_per_1m", 0.0),
     }
 
 
