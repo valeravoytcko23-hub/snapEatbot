@@ -348,10 +348,10 @@ def _get_pool() -> ConnectionPool:
                 check=ConnectionPool.check_connection,
                 max_lifetime=1800,
                 max_idle=300,
-                reconnect_timeout=30,
+                reconnect_timeout=15,
                 num_workers=2,
                 open=True,
-                kwargs={"autocommit": False, "row_factory": dict_row, "connect_timeout": 10},
+                kwargs={"autocommit": False, "row_factory": dict_row, "connect_timeout": max(3, min(10, int(os.getenv("DB_CONNECT_TIMEOUT_SEC", "5"))))},
             )
     return _pool
 
@@ -688,10 +688,9 @@ def ensure_db_ready(retries: int = 5, delay: float = 1.0):
         raise last_err
 
 
-try:
-    ensure_db_ready(retries=3, delay=0.5)
-except Exception as _db_err:
-    log.warning("Initial DB init deferred to lifespan/requests: %s", _err(_db_err))
+# Database schema initialization is performed once in the FastAPI lifespan.
+# Avoid opening/retrying the PostgreSQL pool during module import: Render health
+# probes and worker startup must not wait through two complete migration passes.
 
 
 def _cache_get(key: str):
@@ -3633,23 +3632,27 @@ async def reminder_loop():
 @asynccontextmanager
 async def lifespan(app):
     global BOT_USERNAME
-    await asyncio.to_thread(ensure_db_ready, 5, 1.0)
+    log.info("Initializing PostgreSQL schema")
+    await asyncio.to_thread(ensure_db_ready, 3, 1.0)
+    log.info("PostgreSQL schema ready")
     await asyncio.to_thread(prune_old_logs)
     if not BOT_USERNAME:
         try:
-            me = await bot.get_me()
+            me = await bot.get_me(request_timeout=8)
             BOT_USERNAME = me.username or ""
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("Telegram getMe skipped during startup: %s", _err(e))
     if BASE_URL:
         try:
             await bot.set_webhook(
                 f"{BASE_URL}/webhook/{WH_SECRET}",
                 secret_token=WH_SECRET,
                 allowed_updates=ALLOWED_UPDATES,
+                request_timeout=8,
             )
             await bot.set_chat_menu_button(
-                menu_button=MenuButtonWebApp(text="Дневник", web_app=WebAppInfo(url=BASE_URL))
+                menu_button=MenuButtonWebApp(text="Дневник", web_app=WebAppInfo(url=BASE_URL)),
+                request_timeout=8,
             )
         except Exception as e:
             log.error("webhook setup failed: %s", _err(e))
