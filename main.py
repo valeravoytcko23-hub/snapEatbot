@@ -2025,6 +2025,10 @@ async def _call_gemini_raw(
     timeout_sec: float = 45.0,
     max_tokens: int = 900,
 ) -> str:
+    if not _get_admin_bool_setting("ai_enabled", True):
+        raise HTTPException(503, "AI-функции временно отключены администратором.")
+    if any("inline_data" in part for part in parts) and not _get_admin_bool_setting("vision_enabled", True):
+        raise HTTPException(503, "Распознавание изображений временно отключено.")
     # One end-to-end budget for the complete provider chain (including fallbacks).
     budget = min(max(float(timeout_sec), 1.0), 65.0)
     try:
@@ -2732,13 +2736,13 @@ def ai_status(u):
 
     used_today = (u.get("ai_n") or 0) if (u.get("ai_day") or "") == today_str else 0
     pro_month_used = (u.get("pro_month_used") or 0) if (u.get("pro_month") or "") == cur_month else 0
-    pro_month_remaining = max(PRO_MONTHLY_REQUEST_CAP - pro_month_used, 0) if pro else 0
+    pro_month_remaining = max(global_pro_month_cap - pro_month_used, 0) if pro else 0
 
     free_mp_used = int(u.get("free_mealplan_used") or 0)
     free_mp_remaining = max(FREE_MEALPLAN_LIMIT - free_mp_used, 0)
 
     daily_limit = pro_daily_limit if pro else free_limit
-    remaining_daily_today = min(max(PRO_LIMIT - used_today, 0), pro_month_remaining) if pro else trial_remaining
+    remaining_daily_today = min(max(pro_daily_limit - used_today, 0), pro_month_remaining) if pro else trial_remaining
     extra_credits = int(u.get("extra_ai_credits") or 0)
 
     return {
@@ -2756,6 +2760,7 @@ def ai_status(u):
         "daily_limit": daily_limit,
         "remaining_daily_today": remaining_daily_today,
         "pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP,
+        "effective_pro_monthly_cap": global_pro_month_cap,
         "pro_daily_limit": PRO_LIMIT,
         "effective_pro_daily_limit": pro_daily_limit,
         "effective_pro_monthly_cap": global_pro_month_cap,
