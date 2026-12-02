@@ -30,6 +30,27 @@ class AccessLogQueryRedactionTests(unittest.TestCase):
         self.assertNotIn("private-token", record.getMessage())
         self.assertNotIn("init_data", record.getMessage())
 
+
+    def test_install_is_idempotent(self):
+        from safe_logging import install_access_log_redaction
+
+        logger = logging.getLogger("uvicorn.access")
+        original_filters = list(logger.filters)
+        try:
+            logger.filters[:] = [
+                item for item in original_filters
+                if not isinstance(item, AccessLogQueryRedactionFilter)
+            ]
+            install_access_log_redaction()
+            install_access_log_redaction()
+            installed = sum(
+                isinstance(item, AccessLogQueryRedactionFilter)
+                for item in logger.filters
+            )
+            self.assertEqual(installed, 1)
+        finally:
+            logger.filters[:] = original_filters
+
     def test_preserves_request_without_query_string(self):
         record = logging.LogRecord(
             "uvicorn.access",
