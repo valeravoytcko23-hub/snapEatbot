@@ -1105,7 +1105,7 @@
                 <span class="pill">Среднее на пользователя: ${num(AI_USAGE.average_cost_per_user_usd).toFixed(5)}</span>
               </div>
               <div class="sub" style="margin-top:8px;">Free: ${num(AI_USAGE.free_monthly_limit)} платных AI-запросов в месяц. Первый бесплатный рацион рассчитывается локально — без расхода токенов.</div>
-              ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз.</b></div>`).join("")}
+              ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз. · ${num(x.estimated_cost_usd).toFixed(4)}</b></div>`).join("")}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
           </div>
 
