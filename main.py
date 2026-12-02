@@ -3811,12 +3811,16 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
         end_d = local_dt.date()
         start_d = end_d - timedelta(days=6)
         w_rows = await arun(
-            "SELECT day, SUM(kcal) AS k FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day",
+            "SELECT day, SUM(kcal) AS k, SUM(p) AS protein, COUNT(DISTINCT meal) AS meals "
+            "FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day",
             (uid, start_d.isoformat(), end_d.isoformat()),
         )
         if w_rows:
             active_days = len(w_rows)
             avg_kcal = round(sum(float(r.get("k") or 0) for r in w_rows) / max(1, active_days))
+            avg_protein = round(sum(float(r.get("protein") or 0) for r in w_rows) / max(1, active_days))
+            meal_count = sum(int(r.get("meals") or 0) for r in w_rows)
+            current_streak = await asyncio.to_thread(calc_streak, uid, local_day)
             w_pts = await arun("SELECT weight FROM weights WHERE uid=? ORDER BY day DESC LIMIT 2", (uid,))
             w_delta_txt = ""
             if len(w_pts) >= 2:
@@ -3826,7 +3830,11 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
             try:
                 await bot.send_message(
                     uid,
-                    f"📊 <b>Итог за 7 дней:</b> вели дневник {active_days}/7 дн., средний калораж ~{avg_kcal} ккал{w_delta_txt}.",
+                    f"📊 <b>Твой отчёт за 7 дней</b>\n"
+                    f"🥗 Дневник: {active_days}/7 дней · приёмов пищи: {meal_count}\n"
+                    f"🔥 Средняя калорийность: ~{avg_kcal} ккал · белок: ~{avg_protein} г/день\n"
+                    f"🏅 Текущая серия: {current_streak} дн.{w_delta_txt}\n"
+                    "Продолжай в комфортном темпе — важна регулярность, а не идеальные цифры.",
                     parse_mode="HTML",
                     reply_markup=kb,
                 )
