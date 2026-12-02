@@ -327,6 +327,12 @@
         .replace(/'/g, "&#39;");
     }
 
+    // Encode untrusted values as a JavaScript string AND an HTML attribute value.
+    // HTML escaping alone is insufficient inside inline event-handler JavaScript.
+    function jsArg(v) {
+      return esc(JSON.stringify(String(v == null ? "" : v)));
+    }
+
     function num(v, d = 0) {
       const n = Number(v);
       return Number.isFinite(n) ? n : d;
@@ -823,7 +829,7 @@
                   <span class="pill accent">${num(p.stars)} ⭐${p.amount_rub > 0 ? ` · ${Math.round(num(p.amount_rub))} ₽` : ""}</span>
                 </div>
                 <div class="sub mono">${fmtTs(p.ts)} · ${esc(p.provider)} · ${esc(p.status)} · ${esc(p.charge_id)}</div>
-                ${p.provider === "stars" && p.status === "succeeded" ? `<button class="btn sm secondary" style="margin-top:8px;" onclick="refundPayment('${esc(p.charge_id)}')">↩️ Вернуть Stars</button>` : ""}
+                ${p.provider === "stars" && p.status === "succeeded" ? `<button class="btn sm secondary" style="margin-top:8px;" onclick="refundPayment(${jsArg(p.charge_id)})">↩️ Вернуть Stars</button>` : ""}
               </div>
             `).join("") || `<p class="sub">Платежей пока нет</p>`}
           </div>
@@ -894,8 +900,8 @@
                   <div><b class="mono">${esc(p.code)}</b> · <span class="pill accent">${esc(p.reward_type)}: +${num(p.reward_value)}</span></div>
                   <div class="row-tight">
                     <span class="pill ${p.is_valid_now ? "accent" : "danger"}">${num(p.used_count)}/${num(p.max_uses)}</span>
-                    <button class="btn sm secondary" onclick="togglePromo('${esc(p.code)}')">${p.is_active ? "Выкл" : "Вкл"}</button>
-                    <button class="btn sm danger" onclick="deletePromo('${esc(p.code)}')">✕</button>
+                    <button class="btn sm secondary" onclick="togglePromo(${jsArg(p.code)})">${p.is_active ? "Выкл" : "Вкл"}</button>
+                    <button class="btn sm danger" onclick="deletePromo(${jsArg(p.code)})">✕</button>
                   </div>
                 </div>
                 <div class="sub mono">Создан: ${fmtTs(p.created_at)}${num(p.expires_at) ? ` · Истекает: ${fmtTs(p.expires_at)}` : ""}</div>
