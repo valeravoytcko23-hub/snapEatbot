@@ -342,6 +342,14 @@ def _get_pool() -> ConnectionPool:
                 conninfo=DATABASE_URL,
                 min_size=1,
                 max_size=max(2, min(10, int(os.getenv("DB_POOL_MAX_SIZE", "5")))),
+                # Validate connections on checkout and recycle idle/old sockets.
+                # This avoids handing Neon/PostgreSQL SSL connections back after
+                # the server or network has already closed them.
+                check=ConnectionPool.check_connection,
+                max_lifetime=1800,
+                max_idle=300,
+                reconnect_timeout=30,
+                num_workers=2,
                 open=True,
                 kwargs={"autocommit": False, "row_factory": dict_row, "connect_timeout": 10},
             )
@@ -5356,6 +5364,7 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @app.get("/health")
+@app.head("/health")
 async def health():
     db_ok = True
     try:
@@ -5396,6 +5405,11 @@ def _resolve_static_file(*candidates: str) -> Path:
         if p2.is_file():
             return p2
     return STATIC_DIR / candidates[0]
+
+
+@app.head("/")
+async def index_head():
+    return PlainTextResponse("", status_code=200)
 
 
 @app.get("/")
