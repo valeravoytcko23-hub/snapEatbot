@@ -1060,6 +1060,8 @@ def auth(init: str) -> dict:
                 raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
             _current_ai_uid.set(user_id)
         return user_data
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(401, "Откройте приложение из Telegram")
 
