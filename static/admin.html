@@ -793,7 +793,7 @@
                 <div>
                   <h3 class="h3" style="margin:0;">${esc(det.user.name || "Без имени")} ${det.user.username ? `(@${esc(det.user.username)})` : ""} · <span class="mono">ID ${det.user.id}</span></h3>
                   <div class="sub">
-                    ${det.user.is_pro ? `<span class="pill gold">👑 Premium (${det.user.pro_days_left} дн.)</span>` : `<span class="pill">Free</span>`}
+                    ${det.user.is_pro ? `<span class="pill gold">👑 Premium (${det.user.pro_days_left} дн.)</span>` : (det.user.subscription_status === "expired" ? `<span class="pill danger">Подписка истекла</span>` : `<span class="pill">Free</span>`)}
                     ${det.user.is_blocked ? '<span class="pill danger">Заблокирован</span>' : '<span class="pill accent">Активен</span>'}
                     <span class="pill accent">+ИИ: ${det.user.extra_ai_credits}</span>
                     <span class="pill blue">Рационы: ${det.user.mealplan_credits}</span>
@@ -860,7 +860,7 @@
                     <span class="mono sub" style="display:inline;">#${u.id}</span>
                   </div>
                   <div class="row-tight">
-                    ${u.is_pro ? `<span class="pill gold">PRO ${u.pro_days_left}д</span>` : `<span class="pill">Free</span>`}
+                    ${u.is_pro ? `<span class="pill gold">Premium ${u.pro_days_left}д</span>` : (u.subscription_status === "expired" ? `<span class="pill danger">Истекла</span>` : `<span class="pill">Free</span>`)}
                     <span class="pill accent">ИИ +${u.extra_ai_credits}</span>
                     <button class="btn sm secondary" onclick="inspectUser(${u.id})">Карточка</button>
                   </div>
