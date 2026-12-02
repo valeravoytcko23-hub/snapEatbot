@@ -6326,6 +6326,7 @@ async def admin_list_promos(init_data: str = "", x_init_data: str = Header(defau
         "SELECT r.code, COUNT(DISTINCT r.uid) AS redeemers, "
         "COALESCE(SUM(p.amount_rub),0) AS revenue_rub, COALESCE(SUM(p.stars),0) AS revenue_stars "
         "FROM promo_redemptions r LEFT JOIN payments p ON p.uid=r.uid AND p.status='succeeded' AND p.ts>=r.redeemed_at "
+        "AND NOT EXISTS (SELECT 1 FROM promo_redemptions r2 WHERE r2.uid=r.uid AND r2.redeemed_at>r.redeemed_at AND r2.redeemed_at<=p.ts) "
         "GROUP BY r.code"
     )
     revenue_by_code = {str(x["code"]): x for x in revenue_rows}
