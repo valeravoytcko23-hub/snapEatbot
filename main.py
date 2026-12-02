@@ -3506,6 +3506,8 @@ async def _reserve_chat_ai_quota(m: Message):
     if not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return None
+    # Ensure first-time users exist before reserving quota in the database.
+    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
     source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
     if not source:
         kb = (
