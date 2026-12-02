@@ -2497,7 +2497,8 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         "реалистичные граммовки и КБЖУ для указанной порции. Не повторяй одинаковые сочетания чаще двух раз. "
         "Верни только JSON без markdown. Целевой дневной ориентир: "
         f"{targets['kcal']} ккал, белки {targets['p']} г, жиры {targets['f']} г, углеводы {targets['c']} г. "
-        f"Предпочтения: {prefs or 'простые доступные продукты'}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
+        f"Предпочтения: {prefs or 'простые доступные продукты'}. Аллергии и строгие исключения: {profile.get('allergies') or 'не указаны'}. Исключи эти продукты и их очевидные производные. "
+        f"Профиль: {json.dumps(profile, ensure_ascii=False)}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
         "В поле day используй Пн, Вт, Ср, Чт, Пт, Сб, Вс."
     )
     try:
@@ -4731,6 +4732,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
             result = await ask_ai_weekly_plan(targets, clean_prefs, {
                 "goal": u.get("goal"), "food_pref": u.get("food_pref"),
                 "workouts_per_week": u.get("workouts_per_week"),
+                "allergies": u.get("allergies") or "",
             }, cache_key)
         except Exception as exc:
             log.warning("Weekly meal plan AI failed; using local fallback: %s", _err(exc))
