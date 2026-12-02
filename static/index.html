@@ -2279,6 +2279,7 @@
     }
 
     async function load() {
+      COACH_DATA = null;
       const app = document.getElementById("app");
       if (app && !S) {
         app.innerHTML = `<div class="card"><div class="loader"><div class="spinner"></div><div>Загрузка данных...</div></div></div>`;
