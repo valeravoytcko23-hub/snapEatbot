@@ -20,6 +20,9 @@ from urllib.parse import parse_qsl
 import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
+from safe_logging import install_access_log_redaction
+
+install_access_log_redaction()
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramRetryAfter
