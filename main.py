@@ -5737,6 +5737,7 @@ async def admin_broadcast(r: AdminBroadcastReq, init_data: str = "", x_init_data
         "processed": 0,
         "sent": 0,
         "failed": 0,
+        "blocked": 0,
         "started_at": 0 if scheduled else now_ts,
         "finished_at": 0,
         "scheduled_at": int(r.scheduled_at or now_ts),
