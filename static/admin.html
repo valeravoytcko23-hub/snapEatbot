@@ -45,7 +45,7 @@
     }
 
     .wrap {
-      max-width: 780px;
+      max-width: 1360px;
       margin: 0 auto;
       padding: 12px 14px calc(92px + env(safe-area-inset-bottom, 0px));
     }
@@ -286,6 +286,8 @@
   <script>
     let TAB = "stats";
     let STATS = null;
+    let FINANCE_DATA = null;
+    let FINANCE_PERIOD = "month";
     let USERS_DATA = { total: 0, users: [] };
     let USER_FILTER = "all";
     let USER_QUERY = "";
@@ -433,6 +435,7 @@
         if (t === "stats") await loadStats();
         else if (t === "users") await loadUsers();
         else if (t === "payments") await loadPayments();
+        else if (t === "finance") await loadFinance();
         else if (t === "requests") await loadRequests();
         else if (t === "promos") await loadPromos();
         else if (t === "broadcast") await loadBroadcastPreview();
@@ -474,6 +477,12 @@
       }
       await loadUsers();
       await loadStats(1);
+    }
+
+    async function loadFinance(period = FINANCE_PERIOD) {
+      FINANCE_PERIOD = period;
+      FINANCE_DATA = await api(`/api/admin/finance?period=${encodeURIComponent(period)}`);
+      render();
     }
 
     async function loadPayments() {
@@ -650,6 +659,7 @@
         ["stats", "📊 Статистика"],
         ["users", "👥 Пользователи"],
         ["payments", "💳 Платежи"],
+        ["finance", "💰 Финансы"],
         ["requests", `📩 Запросы${STATS && STATS.open_requests ? ` (${STATS.open_requests})` : ""}`],
         ["promos", "🎟️ Промокоды"],
         ["broadcast", "📣 Рассылка"],
@@ -779,6 +789,21 @@
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс лимитов</button>
               </div>
 
+              <div class="item-row" style="margin-top:12px;">
+                <div class="row-tight">
+                  <span class="pill">Регистрация: ${fmtTs(det.user.created_at)}</span>
+                  <span class="pill accent">Использует: ${num(det.user.days_using)} дн.</span>
+                  <span class="pill">Последний AI: ${fmtTs(det.last_ai_ts)}</span>
+                </div>
+                <div class="sub" style="margin-top:8px;"><b>Использование AI по источникам</b></div>
+                ${(det.ai_activity || []).map(x => `<div class="row sub"><span>${esc(x.src)}</span><b>${num(x.calls)} · ${fmtTs(x.last_ts)}</b></div>`).join("") || `<div class="sub">Нет записей AI-активности</div>`}
+              </div>
+              <div class="item-row"><b>История промокодов</b>
+                ${(det.promo_history || []).map(x => `<div class="sub mono">${esc(x.code)} · ${esc(x.reward_type || "промокод")} +${num(x.reward_value)} · ${fmtTs(x.redeemed_at)}</div>`).join("") || `<div class="sub">Промокоды не активировались</div>`}
+              </div>
+              <div class="item-row"><b>История действий администратора</b>
+                ${(det.admin_actions || []).map(x => `<div class="sub mono">${fmtTs(x.ts)} · admin ${esc(x.admin_id)} · ${esc(x.action)} · ${esc(x.details || "")}</div>`).join("") || `<div class="sub">Действий пока нет</div>`}
+              </div>
               ${(det.payments || []).length ? `
                 <div style="margin-top:12px;">
                   <div class="sub"><b>Последние платежи:</b></div>
@@ -808,6 +833,24 @@
             `).join("") || `<p class="sub">Пользователи не найдены</p>`}
           </div>
         `;
+        return;
+      }
+
+      if (TAB === "finance") {
+        const f = FINANCE_DATA;
+        if (!f) { app.innerHTML = topBar + "<div class='card'><div class='loader'><div class='spinner'></div><div>Загрузка финансов...</div></div></div>"; return; }
+        const maxRevenue = Math.max(1, ...(f.trend || []).map(x => num(x.revenue_rub)));
+        const trendHtml = (f.trend || []).map(x => { const h = Math.max(5, Math.round(num(x.revenue_rub) / maxRevenue * 100)); return "<div class='bar-col'><div class='mono' style='font-size:9px;color:var(--muted)'>" + (num(x.revenue_rub)>0?Math.round(num(x.revenue_rub)):"") + "</div><div class='bar-fill' style='height:" + h + "%;background:var(--gold)'></div><div class='mono' style='font-size:9px;color:var(--muted);margin-top:4px'>" + esc(x.month) + "</div></div>"; }).join("");
+        app.innerHTML = topBar + "<div class='card-emerald'><div class='row' style='flex-wrap:wrap'><div><h2 class='title'>Финансовая аналитика</h2><div class='sub'>Период: " + f.period_days + " дней</div></div><div class='row-tight'><button class='pill' onclick=\"loadFinance('day')\">День</button><button class='pill' onclick=\"loadFinance('week')\">Неделя</button><button class='pill' onclick=\"loadFinance('month')\">Месяц</button><button class='pill' onclick=\"loadFinance('year')\">Год</button></div></div>" +
+          "<div class='kpi-grid' style='margin-top:12px'>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Выручка</div><div class='kpi-val' style='color:var(--gold)'>" + Math.round(num(f.revenue_rub)).toLocaleString('ru-RU') + " ₽</div><div class='kpi-sub'>Net: " + Math.round(num(f.net_revenue_rub)) + " ₽</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Telegram Stars</div><div class='kpi-val'>" + num(f.revenue_stars).toLocaleString('ru-RU') + " ⭐</div><div class='kpi-sub'>Возвраты: " + Math.round(num(f.refunds_rub)) + " ₽</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Успешные платежи</div><div class='kpi-val'>" + num(f.payments.succeeded) + "</div><div class='kpi-sub'>Всего: " + num(f.payments.total) + "</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Ошибки / отмены</div><div class='kpi-val'>" + num(f.payments.failed) + " / " + num(f.payments.canceled) + "</div><div class='kpi-sub'>Возвраты: " + num(f.payments.refunded) + "</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Активные Premium</div><div class='kpi-val' style='color:var(--gold)'>" + num(f.active_subscriptions) + "</div><div class='kpi-sub'>Истекают за 7 дней: " + num(f.expiring_subscriptions) + "</div></div>" +
+          "<div class='kpi-box'><div class='kpi-lbl'>Конверсия Premium</div><div class='kpi-val'>" + num(f.premium_conversion_pct) + "%</div><div class='kpi-sub'>Средний доход на пользователя: " + num(f.average_revenue_per_user) + " ₽</div></div></div></div>" +
+          "<div class='card'><h3 class='h3'>Динамика платежей за 12 месяцев</h3><div class='bar-chart'>" + (trendHtml || "<div class='sub'>Платежей за период нет</div>") + "</div><div class='sub' style='margin-top:12px'>" + esc(f.note || '') + "</div></div>" +
+          "<div class='card'><h3 class='h3'>Состояние подписок</h3><div class='row-tight'><span class='pill gold'>Активные: " + num(f.active_subscriptions) + "</span><span class='pill'>Истекают: " + num(f.expiring_subscriptions) + "</span><span class='pill'>Истекли: " + num(f.expired_subscriptions) + "</span></div></div>";
         return;
       }
 
