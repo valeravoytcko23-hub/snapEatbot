@@ -82,7 +82,7 @@ GROQ_MODELS = [
     for m in (
         os.getenv("GROQ_MODELS")
         or os.getenv("GROQ_MODEL")
-        or "meta-llama/llama-4-scout-17b-16e-instruct,llama-3.3-70b-versatile"
+        or "openai/gpt-oss-20b,openai/gpt-oss-120b"
     ).split(",")
     if m.strip()
 ]
@@ -1450,6 +1450,11 @@ async def _call_openai_compatible(
             {"role": "user", "content": content},
         ],
     }
+    if "groq" in provider_name.lower() and model.startswith("openai/gpt-oss"):
+        # Groq supports explicit low reasoning effort for GPT-OSS; hide internal
+        # reasoning tokens so the response budget is spent on the requested JSON.
+        payload["reasoning_effort"] = "low"
+        payload["reasoning_format"] = "hidden"
     if use_json_format and not has_image:
         payload["response_format"] = {"type": "json_object"}
 
@@ -1590,7 +1595,7 @@ async def _call_free_fallback(
     errs = []
     active_targets = [t for t in targets if not _is_provider_on_cooldown(f"free:{t[0]}:{t[3]}")]
     if not active_targets:
-        active_targets = targets
+        raise RuntimeError("Все бесплатные резервные провайдеры временно на паузе")
     for label, key, url, model in active_targets:
         cd_key = f"free:{label}:{model}"
         try:
@@ -1631,6 +1636,139 @@ async def _call_openai_fallback(
     )
 
 
+async def _call_gemini_model_once(
+    model: str,
+    system_prompt: str,
+    parts: list,
+    schema: dict,
+    temp: float = 0.2,
+    timeout_sec: float = 12.0,
+    max_tokens: int = 900,
+) -> str:
+    """Call one Gemini model with strict JSON validation and bounded latency."""
+    body = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "maxOutputTokens": max(64, min(8192, int(max_tokens))),
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+            "thinkingConfig": {
+                "thinkingLevel": "minimal" if "flash-lite" in model else "low"
+            },
+        },
+    }
+    modes = ["bearer", "query"] if AI_KEY.startswith("AQ.") else ["query"]
+    url = AI_URL.format(model)
+    started_at = time.monotonic()
+    cooldown_key = f"Gemini:{model}"
+
+    async with _ai_sem:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(min(max(float(timeout_sec), 1.0), 12.0), connect=4.0)
+        ) as cl:
+            response = None
+            for mode in modes:
+                headers = {"Content-Type": "application/json"}
+                params = {}
+                if mode == "bearer":
+                    headers["Authorization"] = f"Bearer {AI_KEY}"
+                else:
+                    params["key"] = AI_KEY
+                try:
+                    response = await cl.post(url, headers=headers, params=params, json=body)
+                except Exception as exc:
+                    _set_provider_cooldown(cooldown_key, 45)
+                    raise RuntimeError(f"Gemini сеть ({model}): {type(exc).__name__}") from exc
+                if response.status_code not in (401, 403):
+                    break
+
+            if response is None:
+                raise RuntimeError(f"Gemini не вернул ответ ({model})")
+            if response.status_code == 404:
+                _set_provider_cooldown(cooldown_key, 3600)
+                raise RuntimeError(f"Gemini 404: модель {model} недоступна")
+            if response.status_code in (429, 500, 502, 503, 504):
+                _set_provider_cooldown(cooldown_key, 60)
+                raise RuntimeError(f"Gemini {response.status_code} ({model}): {_err(response.text[:160])}")
+
+            if response.status_code in (400, 422):
+                error_text = (response.text or "").lower()
+                if any(marker in error_text for marker in (
+                    "responseschema", "response_schema", "responsemimetype", "response_mime_type"
+                )):
+                    fallback_body = json.loads(json.dumps(body))
+                    fallback_body["generationConfig"].pop("responseMimeType", None)
+                    fallback_body["generationConfig"].pop("responseSchema", None)
+                    response = await cl.post(url, headers=headers, params=params, json=fallback_body)
+
+            if response.status_code >= 400:
+                raise RuntimeError(f"Gemini HTTP {response.status_code} ({model}): {_err(response.text[:180])}")
+
+            data = response.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(f"Gemini пустой ответ ({model})")
+            candidate = candidates[0]
+            if candidate.get("finishReason") == "MAX_TOKENS":
+                raise RuntimeError(f"Gemini ответ обрезан по maxOutputTokens ({model})")
+            raw = "".join(
+                part.get("text", "")
+                for part in (candidate.get("content") or {}).get("parts", [])
+                if not part.get("thought")
+            ).strip()
+            if not raw:
+                raise RuntimeError(f"Gemini вернул пустой текст ({model})")
+            try:
+                _extract_json_obj(raw)
+            except Exception as exc:
+                _set_provider_cooldown(cooldown_key, 30)
+                raise RuntimeError(f"Gemini вернул некорректный JSON ({model})") from exc
+
+    has_image = any("inline_data" in part for part in parts)
+    mode = "vision" if has_image else "text"
+    _record_ai_success("Gemini", model, mode)
+    usage_meta = data.get("usageMetadata") or {}
+    usage = {
+        "prompt_tokens": usage_meta.get("promptTokenCount", 0),
+        "completion_tokens": usage_meta.get("candidatesTokenCount", 0),
+        "total_tokens": usage_meta.get("totalTokenCount", 0),
+    }
+    task = "label" if "этикет" in system_prompt.lower() else (
+        "mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode
+    )
+    await _record_ai_usage(
+        task, model, usage, int((time.monotonic() - started_at) * 1000), provider="Gemini"
+    )
+    return raw
+
+
+async def _race_primary_ai(calls: list[tuple[str, object]]) -> str | None:
+    """Return the first complete, JSON-valid answer; cancel slower provider requests."""
+    tasks = {
+        asyncio.create_task(coro, name=f"ai-race-{label}"): label
+        for label, coro in calls
+    }
+    pending = set(tasks)
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            label = tasks[task]
+            try:
+                answer = task.result()
+                log.info("AI race winner provider=%s", label)
+                for slower in tasks:
+                    if slower is not task and not slower.done():
+                        slower.cancel()
+                other_tasks = [other for other in tasks if other is not task]
+                if other_tasks:
+                    await asyncio.gather(*other_tasks, return_exceptions=True)
+                return answer
+            except Exception as exc:
+                log.warning("AI race provider failed [%s]: %s", label, _err(exc))
+    return None
+
+
 async def _call_gemini_raw_impl(
     system_prompt: str,
     parts: list,
@@ -1639,11 +1777,11 @@ async def _call_gemini_raw_impl(
     timeout_sec: float = 45.0,
     max_tokens: int = 900,
 ) -> str:
-    has_image = any("inline_data" in p for p in parts)
+    has_image = any("inline_data" in part for part in parts)
     proxy_targets = _proxyapi_targets(has_image) if PROXYAPI_PRIORITY else []
-    has_relay = bool(_relay_targets())
-    has_free = bool(_free_fallback_targets(has_image))
-    has_any_fallback = has_relay or has_free or bool(OPENAI_API_KEY) or bool(proxy_targets)
+    relay_targets = _relay_targets()
+    free_targets = _free_fallback_targets(has_image)
+    has_any_fallback = bool(relay_targets or free_targets or OPENAI_API_KEY or proxy_targets or GROQ_API_KEY)
     if not AI_KEY and not has_any_fallback:
         raise HTTPException(
             503,
@@ -1651,208 +1789,115 @@ async def _call_gemini_raw_impl(
         )
 
     primary_err = None
-    started_at = time.monotonic()
     last_err = "ИИ временно перегружен, попробуйте через минуту"
+    started_at = time.monotonic()
 
-    # If ProxyAPI is configured as the primary provider, call it directly.
-    # The Render relay has repeatedly failed to connect to the same upstream and
-    # adds two long network attempts before the bot can reach its working fallbacks.
-    if has_relay and not PROXYAPI_PRIORITY:
+    # Keep the optional relay only when it is explicitly configured as the primary route.
+    if relay_targets and not PROXYAPI_PRIORITY:
         try:
             return await _call_relay_chain(
-                system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 30.0), max_tokens=max_tokens
+                system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 20.0), max_tokens=max_tokens
             )
-        except Exception as re_err:
-            err_txt = f"AI Relay: {_err(re_err)}"
-            if not primary_err:
-                primary_err = err_txt
-            last_err = err_txt
-            log.warning("AI Relay failed: %s", _err(re_err))
+        except Exception as exc:
+            primary_err = f"AI Relay: {_err(exc)}"
+            last_err = primary_err
+            log.warning("AI Relay failed: %s", _err(exc))
 
-    for _lbl, p_key, p_url, p_mod in proxy_targets:
-        cooldown_key = f"priority:ProxyAPI:{p_mod}"
+    # Hedge the two fastest text routes. Groq GPT-OSS 20B is very fast and low-cost;
+    # Gemini Flash-Lite remains the independent fallback. Only valid JSON can win.
+    race_calls = []
+    models = _model_candidates() if AI_KEY else []
+    if not has_image and GROQ_API_KEY and GROQ_MODELS:
+        groq_model = GROQ_MODELS[0]
+        groq_cd = f"free:Groq:{groq_model}"
+        if not _is_provider_on_cooldown(groq_cd):
+            async def _groq_call():
+                try:
+                    async with _ai_sem:
+                        return await asyncio.wait_for(
+                            _call_openai_compatible(
+                                GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
+                                system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
+                            ),
+                            timeout=7.0,
+                        )
+                except Exception:
+                    _set_provider_cooldown(groq_cd, 60)
+                    raise
+            race_calls.append((f"Groq/{groq_model}", _groq_call()))
+
+    first_gemini = models[0] if models else ""
+    if first_gemini and not _is_provider_on_cooldown(f"Gemini:{first_gemini}"):
+        race_calls.append((
+            f"Gemini/{first_gemini}",
+            _call_gemini_model_once(
+                first_gemini, system_prompt, parts, schema, temp=temp,
+                timeout_sec=min(timeout_sec, 12.0), max_tokens=max_tokens,
+            ),
+        ))
+
+    if race_calls:
+        try:
+            winner = await _race_primary_ai(race_calls)
+            if winner:
+                return winner
+        except Exception as exc:
+            primary_err = primary_err or _err(exc)
+            last_err = _err(exc)
+
+    # ProxyAPI remains a fallback, not a blocking first hop: its upstream has
+    # previously returned truncated responses and connection failures.
+    for _label, p_key, p_url, p_model in proxy_targets:
+        cooldown_key = f"priority:ProxyAPI:{p_model}"
         if _is_provider_on_cooldown(cooldown_key):
-            log.info("Skipping ProxyAPI model %s during provider cooldown", p_mod)
+            log.info("Skipping ProxyAPI model %s during provider cooldown", p_model)
             continue
         try:
             async with _ai_sem:
                 return await _call_openai_compatible(
-                    p_url,
-                    p_key,
-                    p_mod,
-                    f"ProxyAPI ({p_mod})",
-                    system_prompt,
-                    parts,
-                    temp=temp,
-                    use_json_format=True,
-                    max_tokens=max_tokens,
+                    p_url, p_key, p_model, f"ProxyAPI ({p_model})",
+                    system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
                 )
-        except Exception as pe:
+        except Exception as exc:
             _set_provider_cooldown(cooldown_key, 60)
-            err_txt = f"ProxyAPI/{p_mod}: {_err(pe)}"
-            if not primary_err:
-                primary_err = err_txt
-            last_err = err_txt
-            log.warning("Priority ProxyAPI failed (%s): %s", p_mod, _err(pe))
+            err_text = f"ProxyAPI/{p_model}: {_err(exc)}"
+            primary_err = primary_err or err_text
+            last_err = err_text
+            log.warning("ProxyAPI fallback failed (%s): %s", p_model, _err(exc))
 
-    body = {
-        "system_instruction": {"parts": [{"text": system_prompt}]},
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": temp,
-            "maxOutputTokens": max(64, min(8192, int(max_tokens))),
-            "responseMimeType": "application/json",
-            "responseSchema": schema,
-        },
-    }
-    modes = ["bearer", "query"] if AI_KEY.startswith("AQ.") else ["query"]
-    models = _model_candidates() if AI_KEY else []
+    # Try remaining Gemini models only after the hedged first choice has failed.
+    for model in models[1:]:
+        cooldown_key = f"Gemini:{model}"
+        if _is_provider_on_cooldown(cooldown_key):
+            log.info("Skipping Gemini model %s during provider cooldown", model)
+            continue
+        try:
+            return await _call_gemini_model_once(
+                model, system_prompt, parts, schema, temp=temp,
+                timeout_sec=min(timeout_sec, 12.0), max_tokens=max_tokens,
+            )
+        except Exception as exc:
+            err_text = f"Gemini/{model}: {_err(exc)}"
+            primary_err = primary_err or err_text
+            last_err = err_text
+            log.warning("Gemini fallback failed (%s): %s", model, _err(exc))
 
-    async with _ai_sem:
-        # Gemini is an independent fallback after the priority ProxyAPI route.
-        # Old Gemini 2.5/2.0 IDs are retired; current defaults use Flash-Lite first.
-        if models:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(min(float(timeout_sec), 16.0), connect=5.0)
-            ) as cl:
-                for model in models:
-                    cooldown_key = f"Gemini:{model}"
-                    if _is_provider_on_cooldown(cooldown_key):
-                        log.info("Skipping Gemini model %s during provider cooldown", model)
-                        continue
+    if free_targets:
+        try:
+            return await _call_free_fallback(system_prompt, parts, temp=temp, max_tokens=max_tokens)
+        except Exception as exc:
+            log.warning("All free fallbacks failed: %s", _err(exc))
+            last_err = f"{primary_err or last_err} | бесплатные резервы: {_err(exc)}"
 
-                    model_body = json.loads(json.dumps(body))
-                    generation = model_body["generationConfig"]
-                    # Gemini 3.x uses thinking_level; avoid obsolete sampling controls.
-                    generation.pop("temperature", None)
-                    generation["thinkingConfig"] = {
-                        "thinkingLevel": "minimal" if "flash-lite" in model else "low"
-                    }
-                    url = AI_URL.format(model)
-                    r = None
-                    for mode in modes:
-                        headers, params = {"Content-Type": "application/json"}, {}
-                        if mode == "bearer":
-                            headers["Authorization"] = f"Bearer {AI_KEY}"
-                        else:
-                            params["key"] = AI_KEY
-                        try:
-                            r = await cl.post(url, headers=headers, params=params, json=model_body)
-                        except Exception as e:
-                            last_err = f"Gemini сеть ({model}): {type(e).__name__}"
-                            if not primary_err:
-                                primary_err = last_err
-                            _set_provider_cooldown(cooldown_key, 45)
-                            log.warning("Gemini request failed (%s, %s): %s", model, mode, _err(e))
-                            r = None
-                            break
-                        if r.status_code not in (401, 403):
-                            break
+    if OPENAI_API_KEY:
+        try:
+            log.info("Falling back to OpenAI model %s", OPENAI_MODEL)
+            return await _call_openai_fallback(system_prompt, parts, temp=temp, max_tokens=max_tokens)
+        except Exception as exc:
+            log.error("OpenAI fallback failed: %s", _err(exc))
+            last_err = f"{last_err} | OpenAI резерв: {_err(exc)}"
 
-                    if r is None:
-                        continue
-                    if r.status_code in (429, 500, 502, 503, 504):
-                        try:
-                            msg = r.json()["error"]["message"]
-                        except Exception:
-                            msg = r.text[:120]
-                        err_txt = f"Gemini {r.status_code} ({model}): {_err(msg)}"
-                        if not primary_err:
-                            primary_err = err_txt
-                        last_err = err_txt
-                        _set_provider_cooldown(cooldown_key, 60 if r.status_code == 429 else 45)
-                        log.warning("Transient %s on %s; failing over: %s", r.status_code, model, _err(msg))
-                        continue
-
-                    if r.status_code == 404:
-                        _set_provider_cooldown(cooldown_key, 3600)
-                        last_err = f"Модель {model} недоступна (404)"
-                        log.warning("Model 404: %s", model)
-                        continue
-
-                    if r.status_code in (400, 422):
-                        err_lower = (r.text or "").lower()
-                        if any(marker in err_lower for marker in ("responseschema", "response_schema", "responsemimetype", "response_mime_type")):
-                            log.info("Gemini %s rejected structured-output schema; retrying once with JSON-only prompt", model)
-                            fallback_body = json.loads(json.dumps(model_body))
-                            fallback_body["generationConfig"].pop("responseMimeType", None)
-                            fallback_body["generationConfig"].pop("responseSchema", None)
-                            try:
-                                r = await cl.post(url, headers=headers, params=params, json=fallback_body)
-                            except Exception as e:
-                                _set_provider_cooldown(cooldown_key, 45)
-                                log.warning("Gemini JSON fallback failed (%s): %s", model, _err(e))
-                                continue
-
-                    if r.status_code >= 400:
-                        try:
-                            msg = r.json()["error"]["message"]
-                        except Exception:
-                            msg = r.text[:160]
-                        err_txt = f"Gemini {r.status_code} ({model}): {_err(msg)}"
-                        if not primary_err:
-                            primary_err = err_txt
-                        last_err = err_txt
-                        log.warning("Gemini HTTP %s (%s): %s", r.status_code, model, _err(msg))
-                        if has_any_fallback:
-                            continue
-                        await adb_log("ERROR", "ai_http_error", err_txt)
-                        raise HTTPException(502, "ИИ временно недоступен. Попробуйте через пару минут.")
-
-                    try:
-                        data = r.json()
-                        cands = data.get("candidates") or []
-                        if not cands:
-                            raise ValueError(f"no candidates: {data.get('promptFeedback')}")
-                        candidate = cands[0]
-                        finish_reason = candidate.get("finishReason")
-                        if finish_reason == "MAX_TOKENS":
-                            raise ValueError("Gemini response truncated at maxOutputTokens")
-                        raw = "".join(
-                            p.get("text", "")
-                            for p in (candidate.get("content") or {}).get("parts", [])
-                            if not p.get("thought")
-                        )
-                        if not raw.strip():
-                            raise ValueError("empty text")
-                        _extract_json_obj(raw)
-                        has_img = any("inline_data" in p for p in parts)
-                        mode = "vision" if has_img else "text"
-                        _record_ai_success("Gemini", model, mode)
-                        meta = data.get("usageMetadata") or {}
-                        usage = {
-                            "prompt_tokens": meta.get("promptTokenCount", 0),
-                            "completion_tokens": meta.get("candidatesTokenCount", 0),
-                            "total_tokens": meta.get("totalTokenCount", 0),
-                        }
-                        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-                        await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider="Gemini")
-                        return raw
-                    except Exception as e:
-                        err_txt = f"Gemini ответ ({model}): {_err(e)}"
-                        if not primary_err:
-                            primary_err = err_txt
-                        last_err = err_txt
-                        _set_provider_cooldown(cooldown_key, 30)
-                        log.warning("Bad response payload from %s: %s", model, _err(e))
-                        continue
-
-        if has_free:
-            try:
-                return await _call_free_fallback(system_prompt, parts, temp=temp, max_tokens=max_tokens)
-            except Exception as fe:
-                log.warning("All free fallbacks failed: %s", _err(fe))
-                last_err = f"{primary_err or last_err} | бесплатные резервы: {_err(fe)}"
-
-        if OPENAI_API_KEY:
-            try:
-                log.info("Falling back to OpenAI model %s", OPENAI_MODEL)
-                return await _call_openai_fallback(system_prompt, parts, temp=temp, max_tokens=max_tokens)
-            except Exception as oe:
-                log.error("OpenAI fallback failed: %s", _err(oe))
-                last_err = f"{last_err} | OpenAI резерв: {_err(oe)}"
-
-    has_img = any("inline_data" in p for p in parts)
+    has_img = any("inline_data" in part for part in parts)
     _record_ai_error("AI Chain", AI_MODEL, primary_err or last_err, "vision" if has_img else "text")
     await adb_log("ERROR", "ai_all_failed", primary_err or last_err)
     raise HTTPException(502, "ИИ временно недоступен. Попробуйте через пару минут или добавьте блюдо вручную.")
@@ -2270,7 +2315,7 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
         )
         try:
             raw = await _call_gemini_raw(
-                PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, max_tokens=650
+                PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, max_tokens=1200
             )
             data = _extract_json_obj(raw)
             meals = []
@@ -2414,10 +2459,16 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         f"Предпочтения: {prefs or 'простые доступные продукты'}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
         "В поле day используй Пн, Вт, Ср, Чт, Пт, Сб, Вс."
     )
-    raw = await _call_gemini_raw(
-        "Ты составляешь практичный рацион питания. Не выдавай медицинских обещаний. Возвращай только JSON по схеме.",
-        [{"text": prompt}], schema, temp=0.2, timeout_sec=22.0, max_tokens=1800,
-    )
+    try:
+        raw = await _call_gemini_raw(
+            "Ты составляешь практичный рацион питания. Не выдавай медицинских обещаний. Возвращай только JSON по схеме.",
+            [{"text": prompt}], schema, temp=0.2, timeout_sec=22.0, max_tokens=1800,
+        )
+    except Exception as exc:
+        log.warning("Weekly mealplan AI failed; using local fallback: %s", _err(exc))
+        fallback = _local_weekly_mealplan_fallback(targets)
+        _cache_set(cache_key, fallback)
+        return fallback
     data = _extract_json_obj(raw)
     days = []
     grocery = {}

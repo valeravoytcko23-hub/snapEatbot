@@ -36,6 +36,8 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: GROQ_MODELS
+        value: "openai/gpt-oss-20b,openai/gpt-oss-120b"
       - key: OPENAI_API_KEY
         sync: false
       - key: PROXYAPI_API_KEY
