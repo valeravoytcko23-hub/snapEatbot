@@ -1719,7 +1719,11 @@ async def _call_gemini_model_once(
             ).strip()
             if not raw:
                 raise RuntimeError(f"Gemini вернул пустой текст ({model})")
-            _extract_json_obj(raw)
+            try:
+                _extract_json_obj(raw)
+            except Exception as exc:
+                _set_provider_cooldown(cooldown_key, 30)
+                raise RuntimeError(f"Gemini вернул некорректный JSON ({model})") from exc
 
     has_image = any("inline_data" in part for part in parts)
     mode = "vision" if has_image else "text"
@@ -1753,10 +1757,12 @@ async def _race_primary_ai(calls: list[tuple[str, object]]) -> str | None:
             try:
                 answer = task.result()
                 log.info("AI race winner provider=%s", label)
-                for slower in pending:
-                    slower.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                for slower in tasks:
+                    if slower is not task and not slower.done():
+                        slower.cancel()
+                other_tasks = [other for other in tasks if other is not task]
+                if other_tasks:
+                    await asyncio.gather(*other_tasks, return_exceptions=True)
                 return answer
             except Exception as exc:
                 log.warning("AI race provider failed [%s]: %s", label, _err(exc))
