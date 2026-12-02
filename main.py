@@ -1533,8 +1533,8 @@ def _proxyapi_targets(has_image: bool = False) -> list[tuple[str, str, str, str]
 
 def _free_fallback_targets(has_image: bool = False) -> list[tuple[str, str, str, str]]:
     targets: list[tuple[str, str, str, str]] = []
-    if PROXYAPI_PRIORITY:
-        targets.extend(_proxyapi_targets(has_image))
+    # When ProxyAPI is the primary provider it is already attempted before Gemini.
+    # Do not retry it again in the free-fallback stage for the same request.
     for label, key, url, models in FREE_SLOTS:
         for m in models:
             targets.append((label, key, url, m))
@@ -1672,7 +1672,7 @@ async def _call_gemini_raw(
                 system_prompt,
                 parts,
                 temp=temp,
-                use_json_format=False,
+                use_json_format=True,
                 max_tokens=max_tokens,
             )
         except Exception as pe:
