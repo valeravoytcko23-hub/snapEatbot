@@ -1334,6 +1334,50 @@
       if (tab === "analytics" && S && Boolean((S.ai || {}).is_pro || S.is_pro) && (!ANALYTICS_DATA || ANALYTICS_DATA.period_days !== ANALYTICS_PERIOD)) loadAnalytics(ANALYTICS_PERIOD);
     }
 
+    async function loadAnalytics(days = ANALYTICS_PERIOD) {
+      ANALYTICS_PERIOD = [7, 30, 90].includes(Number(days)) ? Number(days) : 30;
+      if (!S || !Boolean((S.ai || {}).is_pro || S.is_pro)) { render(); return; }
+      ANALYTICS_LOADING = true; render();
+      try { ANALYTICS_DATA = await api("/api/analytics?days=" + ANALYTICS_PERIOD); }
+      catch (e) { toast(e.message || "Не удалось загрузить аналитику"); }
+      finally { ANALYTICS_LOADING = false; if (TAB === "analytics") render(); }
+    }
+
+    async function loadAnalyticsInsights() {
+      if (!S || !Boolean((S.ai || {}).is_pro || S.is_pro)) return openTariffsSheet();
+      ANALYTICS_INSIGHTS_LOADING = true; render();
+      try { ANALYTICS_INSIGHTS = await api("/api/ai/analytics-insights", { method: "POST", body: "{}" }); }
+      catch (e) { toast(e.message || "Не удалось получить AI-выводы"); }
+      finally { ANALYTICS_INSIGHTS_LOADING = false; if (TAB === "analytics") render(); }
+    }
+
+    function renderAnalyticsPage() {
+      const isPro = Boolean((S.ai || {}).is_pro || S.is_pro);
+      if (!isPro) return '<section class="card-emerald"><div class="row"><h2 class="h3" style="margin:0;">📊 Аналитика SnapEat</h2><span class="pill pro">PRO</span></div><p class="sub" style="margin-top:10px;">Увидьте долгосрочные изменения: вес, среднее КБЖУ, выполнение целей и персональные закономерности.</p><div class="item-row"><b>⚖️ Динамика веса и оценка достижения цели</b><div class="sub">История и тренд за 7, 30 и 90 дней</div></div><div class="item-row"><b>🥗 Средние калории и БЖУ</b><div class="sub">Сравнение с вашими дневными ориентирами</div></div><div class="item-row"><b>🎯 Выполнение целей по неделям</b><div class="sub">Динамика привычек и питания</div></div><div class="item-row"><b>✨ AI-инсайты</b><div class="sub">Персональные наблюдения и следующие шаги</div></div><button class="btn gold" style="width:100%;margin-top:12px;" onclick="openTariffsSheet()">Открыть SnapEat Pro</button></section>';
+      if (ANALYTICS_LOADING && !ANALYTICS_DATA) return '<div class="card"><p class="sub">Собираем вашу аналитику…</p></div>';
+      const a = ANALYTICS_DATA;
+      if (!a) return '<div class="card"><p class="sub">Аналитика ещё не загружена.</p><button class="btn" onclick="loadAnalytics(ANALYTICS_PERIOD)">Обновить</button></div>';
+      const avg = a.averages || {}, targets = a.targets || {}, points = (a.weight && a.weight.points) || [];
+      let weightSvg = '<div class="sub">За этот период пока нет замеров веса.</div>';
+      if (points.length >= 2) {
+        const vals = points.map(p => num(p.weight)), lo = Math.min(...vals)-0.4, hi = Math.max(...vals)+0.4, span = Math.max(0.8,hi-lo);
+        const poly = vals.map((v,i)=>(12+i*(276/Math.max(1,vals.length-1))).toFixed(1)+','+(88-((v-lo)/span)*70).toFixed(1)).join(' ');
+        weightSvg = '<svg viewBox="0 0 300 100" width="100%" role="img" aria-label="График изменения веса"><line x1="10" y1="88" x2="290" y2="88" stroke="var(--border)"/><polyline fill="none" stroke="var(--accent)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="'+poly+'"/></svg>';
+      } else if (points.length === 1) weightSvg = '<div style="font-size:24px;font-weight:800;">'+num(points[0].weight).toFixed(1)+' кг</div><div class="sub">Добавьте ещё замеры, чтобы увидеть тренд.</div>';
+      const wc = a.weight && a.weight.change_kg != null ? ((a.weight.change_kg>0?'+':'')+num(a.weight.change_kg).toFixed(1)+' кг') : '—';
+      const forecast = (a.weight || {}).forecast || {};
+      const macros = [['Белки','p'],['Жиры','f'],['Углеводы','c']];
+      const macroHtml = macros.map(([label,key]) => { const val=num(avg[key]), tar=num(targets[key]), pct=tar>0?Math.min(150,Math.round(val/tar*100)):0; return '<div class="item-row"><div class="row"><b>'+label+'</b><span class="sub">'+Math.round(val)+' / '+Math.round(tar)+' г</span></div><div style="height:7px;background:var(--card2);border-radius:8px;overflow:hidden;margin-top:7px;"><div style="height:100%;width:'+pct+'%;background:var(--accent);"></div></div></div>'; }).join('');
+      const weekly = (a.weekly || []).map(w => '<div class="item-row"><div class="row"><b>Неделя с '+new Date(w.week_start+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'short'})+'</b><span class="sub">'+w.goal_days+'/'+w.logged_days+' дней</span></div><div style="height:7px;background:var(--card2);border-radius:8px;overflow:hidden;margin-top:7px;"><div style="height:100%;width:'+num(w.completion_pct)+'%;background:var(--accent);"></div></div></div>').join('') || '<p class="sub">Пока недостаточно записей для недельной статистики.</p>';
+      const insight = ANALYTICS_INSIGHTS ? '<div class="card" style="margin-top:12px;"><h3 class="h3">Ваши AI-выводы</h3><p>'+esc(ANALYTICS_INSIGHTS.summary || '')+'</p>'+((ANALYTICS_INSIGHTS.observations || []).map(x=>'<div class="item-row">• '+esc(x)+'</div>').join(''))+'<h4 class="h3" style="margin-top:12px;">Что попробовать</h4>'+((ANALYTICS_INSIGHTS.next_steps || []).map(x=>'<div class="item-row">→ '+esc(x)+'</div>').join(''))+'<p class="sub">Выводы основаны на заполненных записях, а не на пропущенных днях.</p></div>' : '';
+      return '<section class="card-emerald"><div class="row"><div><h2 class="h3" style="margin:0;">📊 Аналитика</h2><p class="sub">Ваши изменения в цифрах и закономерностях</p></div><span class="pill pro">PRO</span></div><div class="chips" style="margin-top:10px;"><button class="chip '+(ANALYTICS_PERIOD===7?'active':'')+'" onclick="loadAnalytics(7)">7 дней</button><button class="chip '+(ANALYTICS_PERIOD===30?'active':'')+'" onclick="loadAnalytics(30)">30 дней</button><button class="chip '+(ANALYTICS_PERIOD===90?'active':'')+'" onclick="loadAnalytics(90)">90 дней</button><button class="chip" onclick="loadAnalytics(ANALYTICS_PERIOD)">↻</button></div><div class="sub" style="margin-top:8px;">'+a.from+' — '+a.to+' · Дней с записями: '+num(a.days_with_entries)+'</div></section>'
+      + '<section class="card"><h3 class="h3">⚖️ Динамика веса</h3>'+weightSvg+'<div class="weight-stats-grid" style="margin-top:10px;"><div class="weight-stat"><div class="w-lbl">Изменение</div><div class="w-val">'+wc+'</div></div><div class="weight-stat"><div class="w-lbl">Сейчас</div><div class="w-val">'+(a.weight.current_kg==null?'—':num(a.weight.current_kg).toFixed(1)+' кг')+'</div></div><div class="weight-stat"><div class="w-lbl">Цель</div><div class="w-val">'+(a.weight.target_kg==null?'—':num(a.weight.target_kg).toFixed(1)+' кг')+'</div></div></div><div class="item-row"><b>Прогноз достижения цели</b><div class="sub">'+(forecast.available?'Ориентировочно: '+new Date(forecast.estimated_date+'T12:00:00').toLocaleDateString('ru-RU')+' · тренд '+num(forecast.kg_per_week).toFixed(2)+' кг/нед.':esc(forecast.note || 'Пока нет достаточных данных'))+'</div><div class="sub">Это приблизительная оценка по динамике замеров, а не обещание результата.</div></div></section>'
+      + '<section class="card"><h3 class="h3">🥗 Среднее потребление</h3><div class="kpi-grid"><div class="kpi-box"><div class="kpi-lbl">Калории / день</div><div class="kpi-val">'+Math.round(num(avg.kcal)).toLocaleString('ru-RU')+'</div><div class="sub">Цель: '+Math.round(num(targets.kcal))+'</div></div><div class="kpi-box"><div class="kpi-lbl">Цели выполнены</div><div class="kpi-val">'+num(a.goal_completion_pct)+'%</div><div class="sub">'+num(a.goal_days)+' из '+num(a.days_with_entries)+' дней</div></div></div>'+macroHtml+'</section>'
+      + '<section class="card"><h3 class="h3">🎯 Выполнение целей по неделям</h3>'+weekly+'</section>'
+      + '<section class="card-emerald"><div class="row"><div><h3 class="h3" style="margin:0;">✨ Персональные AI-выводы</h3><p class="sub">Найти закономерности и следующие шаги</p></div><span class="pill pro">PRO</span></div><button class="btn gold" style="width:100%;margin-top:10px;" onclick="loadAnalyticsInsights()" '+(ANALYTICS_INSIGHTS_LOADING?'disabled':'')+'>'+(ANALYTICS_INSIGHTS_LOADING?'Анализируем…':'Получить AI-анализ за 90 дней')+'</button>'+insight+'</section>'
+      + '<p class="sub" style="text-align:center;">Средние значения считаются по дням с записями. Пропущенные дни не считаются нулевым потреблением.</p>';
+    }
+
     function quickAddToMeal(mealKey) {
       SELECTED_MEAL = mealKey;
       ADD_SUBTAB = "ai";
