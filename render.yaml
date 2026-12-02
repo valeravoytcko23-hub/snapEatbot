@@ -31,6 +31,7 @@ services:
         value: "gemini-3.8-flash"
       - key: DB_CONNECT_TIMEOUT_SEC
         value: "5"
+      # Keep the low-cost Gemini fallback defaults aligned with the live service.
       - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY
