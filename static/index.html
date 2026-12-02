@@ -2542,6 +2542,7 @@
     }
 
     async function copyFromYesterday(mealKey) {
+      if (!S || !Boolean((S.ai || {}).is_pro || S.is_pro)) return openTariffsSheet();
       try {
         invalidateWeekCache(); const res = await api("/api/copy-meal", {
           method: "POST",
