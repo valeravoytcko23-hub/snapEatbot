@@ -1,6 +1,7 @@
 """Privacy-safe logging helpers for the SnapEat application."""
 
 import logging
+import re
 
 
 class AccessLogQueryRedactionFilter(logging.Filter):
@@ -16,11 +17,13 @@ class AccessLogQueryRedactionFilter(logging.Filter):
         if isinstance(args, tuple) and len(args) >= 3:
             request_target = args[2]
             if isinstance(request_target, str):
-                record.args = (
-                    *args[:2],
-                    request_target.partition("?")[0],
-                    *args[3:],
+                clean_path = request_target.partition("?")[0]
+                clean_path = re.sub(
+                    r"(?<=/webhook/)[^/?]+",
+                    "[REDACTED]",
+                    clean_path,
                 )
+                record.args = (*args[:2], clean_path, *args[3:])
         return True
 
 

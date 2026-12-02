@@ -51,6 +51,27 @@ class AccessLogQueryRedactionTests(unittest.TestCase):
         finally:
             logger.filters[:] = original_filters
 
+    def test_redacts_telegram_webhook_secret_from_path(self):
+        record = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            __file__,
+            1,
+            '%s - "%s %s HTTP/%s" %d',
+            (
+                "127.0.0.1:12345",
+                "POST",
+                "/webhook/sensitive-webhook-secret",
+                "1.1",
+                200,
+            ),
+            None,
+        )
+
+        self.assertTrue(self.filter.filter(record))
+        self.assertEqual(record.args[2], "/webhook/[REDACTED]")
+        self.assertNotIn("sensitive-webhook-secret", record.getMessage())
+
     def test_preserves_request_without_query_string(self):
         record = logging.LogRecord(
             "uvicorn.access",
