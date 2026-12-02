@@ -378,7 +378,6 @@
       try {
         const initData = getInitData();
         const url = new URL(path, window.location.origin);
-        if (initData) url.searchParams.set("init_data", initData);
         const headers = {};
         if (initData) headers["X-Init-Data"] = initData;
         const res = await fetch(url.toString(), { headers });
