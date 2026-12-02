@@ -22,6 +22,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from safe_logging import install_access_log_redaction, redact_request_target
 from ai_cost_policy import mealplan_uses_ai
+from gamification import ACHIEVEMENTS, build_daily_tasks, level_for_xp, longest_streak
 
 install_access_log_redaction()
 
@@ -673,6 +674,21 @@ def init_db():
         success INT NOT NULL DEFAULT 1
     )""")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
+    run("""CREATE TABLE IF NOT EXISTS gamification_events(
+        id BIGSERIAL PRIMARY KEY,
+        uid BIGINT NOT NULL,
+        event_key VARCHAR(120) NOT NULL,
+        xp INT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL,
+        UNIQUE(uid, event_key)
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_gamification_events_uid ON gamification_events(uid, created_at DESC)")
+    run("""CREATE TABLE IF NOT EXISTS achievement_unlocks(
+        uid BIGINT NOT NULL,
+        achievement_id VARCHAR(40) NOT NULL,
+        unlocked_at BIGINT NOT NULL,
+        PRIMARY KEY(uid, achievement_id)
+    )""")
     run("CREATE INDEX IF NOT EXISTS ix_entries_uid_day_meal ON entries(uid, day, meal)")
     run("CREATE INDEX IF NOT EXISTS ix_entries_uid_ts_desc ON entries(uid, ts DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_weights_uid_day_desc ON weights(uid, day DESC)")
@@ -3013,6 +3029,164 @@ def calc_streak(uid, today):
     return n
 
 
+def _build_gamification(uid: int, today: str, user: dict) -> dict:
+    """Award one-time XP and build the user's daily/weekly progress snapshot."""
+    today_d = date.fromisoformat(norm_day(today))
+    today_s = today_d.isoformat()
+    now_ts = int(time.time())
+    water_goal_ml = water_goal(user.get("weight"), user.get("workouts_per_week") or 0)
+    day_rows = run(
+        "SELECT COUNT(*) AS entries_count, COUNT(DISTINCT meal) AS meals_count, "
+        "COALESCE(SUM(p),0) AS protein_g FROM entries WHERE uid=? AND day=?",
+        (uid, today_s),
+    )
+    day = day_rows[0] if day_rows else {}
+    water_rows = run("SELECT ml FROM water WHERE uid=? AND day=?", (uid, today_s))
+    water_ml = int((water_rows[0].get("ml") if water_rows else 0) or 0)
+    tasks = build_daily_tasks(
+        int(day.get("entries_count") or 0),
+        int(day.get("meals_count") or 0),
+        water_ml,
+        water_goal_ml,
+        float(day.get("protein_g") or 0),
+        float(user.get("p") or 0),
+    )
+    for task in tasks:
+        if task["done"]:
+            run_rc(
+                "INSERT INTO gamification_events(uid,event_key,xp,created_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(uid,event_key) DO NOTHING",
+                (uid, f"task:{today_s}:{task['id']}", task["xp"], now_ts),
+            )
+
+    week_start = today_d - timedelta(days=today_d.weekday())
+    week_end = week_start + timedelta(days=6)
+    week_rows = run(
+        "SELECT day, COUNT(*) AS entries_count, COUNT(DISTINCT meal) AS meals_count, "
+        "COALESCE(SUM(kcal),0) AS kcal, COALESCE(SUM(p),0) AS protein_g "
+        "FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day ORDER BY day",
+        (uid, week_start.isoformat(), today_s),
+    )
+    active_days = len(week_rows)
+    challenge_done = active_days >= 5
+    if challenge_done:
+        run_rc(
+            "INSERT INTO gamification_events(uid,event_key,xp,created_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(uid,event_key) DO NOTHING",
+            (uid, f"weekly:{week_start.isoformat()}:diary_5", 60, now_ts),
+        )
+
+    all_days = run(
+        "SELECT day, COUNT(*) AS entries_count, COUNT(DISTINCT meal) AS meals_count, "
+        "COALESCE(SUM(p),0) AS protein_g, COALESCE(SUM(kcal),0) AS kcal "
+        "FROM entries WHERE uid=? GROUP BY day ORDER BY day",
+        (uid,),
+    )
+    day_keys = [row["day"] for row in all_days]
+    total_days = len(day_keys)
+    best_streak = longest_streak(day_keys)
+    current_streak = calc_streak(uid, today_s)
+    best_meals = max((int(row.get("meals_count") or 0) for row in all_days), default=0)
+    best_protein = round(max((float(row.get("protein_g") or 0) for row in all_days), default=0), 1)
+    best_water_rows = run("SELECT COALESCE(MAX(ml),0) AS best_ml FROM water WHERE uid=?", (uid,))
+    best_water = int((best_water_rows[0].get("best_ml") if best_water_rows else 0) or 0)
+    water_days_rows = run(
+        "SELECT COUNT(*) AS c FROM water WHERE uid=? AND ml>=?",
+        (uid, water_goal_ml),
+    )
+    water_days = int((water_days_rows[0].get("c") if water_days_rows else 0) or 0)
+
+    unlocked_conditions = {
+        "first_day": total_days >= 1,
+        "diary_7": total_days >= 7,
+        "diary_30": total_days >= 30,
+        "diary_100": total_days >= 100,
+        "streak_3": best_streak >= 3,
+        "streak_7": best_streak >= 7,
+        "streak_14": best_streak >= 14,
+        "streak_30": best_streak >= 30,
+        "three_meals": best_meals >= 3,
+        "water_7": water_days >= 7,
+    }
+    for achievement in ACHIEVEMENTS:
+        if unlocked_conditions.get(achievement["id"], False):
+            inserted = run_rc(
+                "INSERT INTO achievement_unlocks(uid,achievement_id,unlocked_at) VALUES(?,?,?) "
+                "ON CONFLICT(uid,achievement_id) DO NOTHING",
+                (uid, achievement["id"], now_ts),
+            )
+            if inserted:
+                run_rc(
+                    "INSERT INTO gamification_events(uid,event_key,xp,created_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(uid,event_key) DO NOTHING",
+                    (uid, f"achievement:{achievement['id']}", achievement["xp"], now_ts),
+                )
+
+    previous_start = week_start - timedelta(days=7)
+    previous_end = week_start - timedelta(days=1)
+    previous_rows = run(
+        "SELECT day, COUNT(*) AS entries_count, COUNT(DISTINCT meal) AS meals_count, "
+        "COALESCE(SUM(kcal),0) AS kcal, COALESCE(SUM(p),0) AS protein_g "
+        "FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day ORDER BY day",
+        (uid, previous_start.isoformat(), previous_end.isoformat()),
+    )
+    def summarize_week(rows):
+        logged = len(rows)
+        return {
+            "days_logged": logged,
+            "meals": sum(int(row.get("meals_count") or 0) for row in rows),
+            "avg_kcal": round(sum(float(row.get("kcal") or 0) for row in rows) / logged) if logged else 0,
+            "avg_protein": round(sum(float(row.get("protein_g") or 0) for row in rows) / logged) if logged else 0,
+        }
+    this_week = summarize_week(week_rows)
+    last_week = summarize_week(previous_rows)
+    xp_rows = run("SELECT COALESCE(SUM(xp),0) AS total_xp FROM gamification_events WHERE uid=?", (uid,))
+    total_xp = int((xp_rows[0].get("total_xp") if xp_rows else 0) or 0)
+    unlocked_rows = run("SELECT achievement_id, unlocked_at FROM achievement_unlocks WHERE uid=? ORDER BY unlocked_at DESC", (uid,))
+    unlocked = {row["achievement_id"]: row for row in unlocked_rows}
+    achievements = [
+        {**item, "unlocked": item["id"] in unlocked,
+         "unlocked_at": unlocked[item["id"]]["unlocked_at"] if item["id"] in unlocked else None}
+        for item in ACHIEVEMENTS
+    ]
+    return {
+        "today": today_s,
+        "tasks": tasks,
+        "tasks_done": sum(1 for task in tasks if task["done"]),
+        "tasks_total": len(tasks),
+        "streak": current_streak,
+        "best_streak": best_streak,
+        "level": level_for_xp(total_xp),
+        "weekly_challenge": {
+            "title": "Пять дней в ритме",
+            "description": "Записывай питание минимум в 5 разных дней этой недели",
+            "progress": min(5, active_days),
+            "target": 5,
+            "done": challenge_done,
+            "xp": 60,
+            "week_start": week_start.isoformat(),
+            "week_end": week_end.isoformat(),
+        },
+        "achievements": achievements,
+        "unlocked_count": len(unlocked),
+        "achievement_count": len(ACHIEVEMENTS),
+        "records": {
+            "best_streak": best_streak,
+            "diary_days": total_days,
+            "best_meals": best_meals,
+            "best_protein": best_protein,
+            "best_water": best_water,
+        },
+        "weekly_report": {
+            "current": this_week,
+            "previous": last_week,
+            "week_start": week_start.isoformat(),
+            "week_end": today_s,
+            "days": week_rows,
+        },
+    }
+
+
 def parse_payload(payload):
     try:
         uid, item, _nonce = payload.split(":")
@@ -3862,7 +4036,9 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     weight_log = await arun("SELECT day, weight FROM weights WHERE uid=? ORDER BY day DESC LIMIT 30", (u["id"],))
     weight_log.reverse()
     favs = await arun("SELECT * FROM favs WHERE uid=? ORDER BY id DESC LIMIT 40", (u["id"],))
-    streak = await asyncio.to_thread(calc_streak, u["id"], norm_day(today) if today else date.today().isoformat())
+    today_iso = norm_day(today) if today else date.today().isoformat()
+    streak = await asyncio.to_thread(calc_streak, u["id"], today_iso)
+    gamification = await asyncio.to_thread(_build_gamification, int(u["id"]), today_iso, u)
     ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{u['id']}" if BOT_USERNAME else ""
     return {
         "user_name": u.get("name") or tu.get("first_name") or "",
@@ -3879,6 +4055,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
         "burned_kcal": int((w[0].get("burned_kcal") if w else 0) or 0),
         "water_goal": water_goal(u["weight"], u.get("workouts_per_week") or 0),
         "streak": streak,
+        "gamification": gamification,
         "favs": favs,
         "recent": recent,
         "weight_log": weight_log,
