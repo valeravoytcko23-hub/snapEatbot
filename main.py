@@ -499,7 +499,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workouts_per_week INT DEFAULT 2")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workout_type TEXT DEFAULT 'mixed'")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS food_pref TEXT DEFAULT 'balanced'")
-    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS allergies TEXT DEFAULT ''") 'balanced'")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS allergies TEXT DEFAULT ''")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_exp_warn_3d INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_exp_warn_0d INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_weekly_digest TEXT DEFAULT ''")
