@@ -5439,7 +5439,7 @@ async def admin_export_payments_csv(init_data: str = "", x_init_data: str = Head
         vals = [
             csv_safe_cell(r.get("charge_id")),
             str(r.get("uid") or ""),
-            '"' + str(r.get("username") or "").replace('"', '""') + '"',
+            csv_safe_cell(r.get("username")),
             csv_safe_cell(r.get("item_id")),
             str(r.get("stars") or 0),
             str(r.get("amount_rub") or 0),
