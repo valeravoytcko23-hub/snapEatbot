@@ -5203,6 +5203,9 @@ async def admin_users(
     if filter == "pro":
         where.append("pro_until > ?")
         params.append(now_ts)
+    elif filter == "free":
+        where.append("COALESCE(pro_until, 0) <= ?")
+        params.append(now_ts)
     elif filter == "credits":
         where.append("(COALESCE(extra_ai_credits,0) > 0 OR COALESCE(mealplan_credits,0) > 0)")
     elif filter == "active_24h":
