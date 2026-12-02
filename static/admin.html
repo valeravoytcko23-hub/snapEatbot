@@ -799,7 +799,7 @@
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'add_mealplan')">+Билет рациона</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс квот</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'set_ai_limits')">Сохранить AI-лимиты</button>
-                ${det.user.is_blocked ? '<button class="btn sm" onclick="runUserAction(\\'' + det.user.id + '\\', \\'unblock_user\\')">Разблокировать</button>' : '<button class="btn sm danger" onclick="if(confirm(\\'Заблокировать пользователя?\\'))runUserAction(\\'' + det.user.id + '\\', \\'block_user\\')">Заблокировать</button>'}
+                ${det.user.is_blocked ? "<button class='btn sm' onclick=\"runUserAction('" + det.user.id + "', 'unblock_user')\">Разблокировать</button>" : "<button class='btn sm danger' onclick=\"if(confirm('Заблокировать пользователя?'))runUserAction('" + det.user.id + "', 'block_user')\">Заблокировать</button>"}
               </div>
 
               <div class="item-row" style="margin-top:12px;">
