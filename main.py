@@ -3015,6 +3015,7 @@ def _serialize_admin_user(u: dict) -> dict:
         "kcal": u.get("kcal"),
         "created_at": int(u.get("created_at") or 0),
         "last_seen": int(u.get("last_seen") or 0),
+        "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
 
@@ -5548,7 +5549,17 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         raise HTTPException(404, "Пользователь не найден")
     pays = await arun("SELECT * FROM payments WHERE uid=? ORDER BY ts DESC LIMIT 15", (uid,))
     reqs = await arun("SELECT * FROM support_requests WHERE uid=? ORDER BY created_at DESC LIMIT 15", (uid,))
-    actions = await arun("SELECT * FROM admin_actions WHERE target_uid=? ORDER BY ts DESC LIMIT 15", (uid,))
+    actions = await arun("SELECT * FROM admin_actions WHERE target_uid=? ORDER BY ts DESC LIMIT 30", (uid,))
+    promo_history = await arun(
+        "SELECT r.code, r.redeemed_at, p.reward_type, p.reward_value FROM promo_redemptions r "
+        "LEFT JOIN promocodes p ON p.code=r.code WHERE r.uid=? ORDER BY r.redeemed_at DESC LIMIT 30",
+        (uid,),
+    )
+    ai_activity = await arun(
+        "SELECT src, COUNT(*) AS calls, MAX(ts) AS last_ts FROM entries "
+        "WHERE uid=? AND src IN ('text','photo','bot_chat','voice') GROUP BY src ORDER BY calls DESC",
+        (uid,),
+    )
     last_ai = await arun(
         "SELECT MAX(ts) AS last_ai_ts FROM entries WHERE uid=? AND src IN ('text','photo','bot_chat','voice')",
         (uid,),
@@ -5565,6 +5576,8 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "last_ai_ts": int((last_ai[0] or {}).get("last_ai_ts") or 0),
         "payments": pays,
         "requests": reqs,
+        "promo_history": promo_history,
+        "ai_activity": ai_activity,
         "admin_actions": actions,
     }
 
@@ -6020,6 +6033,62 @@ async def index_head():
 @app.get("/")
 async def index():
     return FileResponse(_resolve_static_file("index.html", "index_3.html", "index_2.html", "index2.html"), headers={"Cache-Control": "no-cache"})
+
+
+
+@app.get("/api/admin/finance")
+async def admin_finance(period: str = "month", init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    now_ts = int(time.time())
+    period_days = {"day": 1, "week": 7, "month": 30, "year": 365}.get(period, 30)
+    start_ts = now_ts - period_days * 86400
+    pay = (await arun(
+        "SELECT COUNT(*) AS total, "
+        "COUNT(*) FILTER (WHERE status='succeeded') AS succeeded, "
+        "COUNT(*) FILTER (WHERE status='failed') AS failed, "
+        "COUNT(*) FILTER (WHERE status='canceled') AS canceled, "
+        "COUNT(*) FILTER (WHERE status='refunded') AS refunded, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_rub, "
+        "COALESCE(SUM(stars) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_stars, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status='refunded'),0) AS refunds_rub "
+        "FROM payments WHERE ts >= ?", (start_ts,)
+    ))[0]
+    users = (await arun(
+        "SELECT COUNT(*) AS total, "
+        "COUNT(*) FILTER (WHERE pro_until > ?) AS active, "
+        "COUNT(*) FILTER (WHERE pro_until > ? AND pro_until <= ?) AS expiring, "
+        "COUNT(*) FILTER (WHERE pro_until > 0 AND pro_until <= ?) AS expired "
+        "FROM users",
+        (now_ts, now_ts, now_ts + 7 * 86400, now_ts)
+    ))[0]
+    trend_rows = await arun(
+        "SELECT TO_CHAR(TO_TIMESTAMP(ts) AT TIME ZONE 'UTC','YYYY-MM') AS month, "
+        "COUNT(*) FILTER (WHERE status='succeeded' AND provider <> 'manual') AS paid_orders, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_rub "
+        "FROM payments WHERE ts >= ? GROUP BY month ORDER BY month",
+        (now_ts - 365 * 86400,)
+    )
+    total_users = int(users.get("total") or 0)
+    active_subs = int(users.get("active") or 0)
+    succeeded = int(pay.get("succeeded") or 0)
+    revenue = float(pay.get("revenue_rub") or 0)
+    return {
+        "period": period,
+        "period_days": period_days,
+        "payments": {k: int(pay.get(k) or 0) for k in ("total","succeeded","failed","canceled","refunded")},
+        "revenue_rub": revenue,
+        "revenue_stars": int(pay.get("revenue_stars") or 0),
+        "refunds_rub": float(pay.get("refunds_rub") or 0),
+        "net_revenue_rub": revenue - float(pay.get("refunds_rub") or 0),
+        "active_subscriptions": active_subs,
+        "expiring_subscriptions": int(users.get("expiring") or 0),
+        "expired_subscriptions": int(users.get("expired") or 0),
+        "premium_conversion_pct": round(active_subs / total_users * 100, 2) if total_users else 0,
+        "average_revenue_per_user": round(revenue / total_users, 2) if total_users else 0,
+        "total_users": total_users,
+        "trend": [{"month": r["month"], "paid_orders": int(r["paid_orders"] or 0), "revenue_rub": float(r["revenue_rub"] or 0)} for r in trend_rows],
+        "note": "Историческая динамика активных подписок не хранится отдельно; график показывает успешные платные заказы по месяцам."
+    }
 
 
 @app.get("/admin")
