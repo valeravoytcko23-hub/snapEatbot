@@ -2315,22 +2315,7 @@
         const recent = Array.isArray(S.recent) ? S.recent : [];
         const smartList = Array.isArray(SUGGEST_ITEMS) ? SUGGEST_ITEMS : (Array.isArray(S.suggest) ? S.suggest : []);
 
-        const profileAvatar = window.Telegram?.WebApp?.initDataUnsafe?.user?.photo_url || "";
-        const profileInitials = String(S.user_name || p.name || "S").trim().split(/\s+/).slice(0,2).map(x => x[0] || "").join("").toUpperCase();
-        const profileCompact = localStorage.getItem("snapeat_profile_compact") === "1";
-        const profileReduceMotion = localStorage.getItem("snapeat_reduce_motion") === "1";
-        document.body.classList.toggle("profile-compact", profileCompact);
-        document.body.classList.toggle("reduce-motion", profileReduceMotion);
         app.innerHTML = headerCard + `
-          <section class="profile-command-card">
-            <div class="profile-command-identity">
-              ${profileAvatar ? `<img class="profile-command-avatar" src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">` : `<div class="profile-command-avatar profile-command-avatar-fallback">${esc(profileInitials || "S")}</div>`}
-              <div class="profile-command-name"><span>ЛИЧНОЕ ПРОСТРАНСТВО</span><h2>${esc(S.user_name || p.name || "Твой профиль")}</h2><p>${S.has_profile ? (p.goal === "lose" ? "Снижение веса" : p.goal === "gain" ? "Набор массы" : "Поддержание формы") : "Настрой свой путь к балансу"}</p></div>
-              <span class="profile-command-plan ${isPro ? "premium" : ""}">${isPro ? "✦ PRO" : "FREE"}</span>
-            </div>
-            <div class="profile-command-stats"><div><b>${num(S.streak)}</b><span>дней подряд</span></div><div><b>${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
-          </section>
-
           <div class="card-emerald">
             <div class="row">
               <h2 class="title">Добавить в ${mealLabel(SELECTED_MEAL).toLowerCase()}</h2>
@@ -2634,7 +2619,21 @@
       if (TAB === "profile") {
         const p = S.profile || {};
         const curWeightVal = p.weight != null ? num(p.weight, 70) : "";
+        const profileAvatar = window.Telegram?.WebApp?.initDataUnsafe?.user?.photo_url || "";
+        const profileInitials = String(S.user_name || p.name || "S").trim().split(/\s+/).slice(0,2).map(x => x[0] || "").join("").toUpperCase();
+        const profileCompact = localStorage.getItem("snapeat_profile_compact") === "1";
+        const profileReduceMotion = localStorage.getItem("snapeat_reduce_motion") === "1";
+        document.body.classList.toggle("profile-compact", profileCompact);
+        document.body.classList.toggle("reduce-motion", profileReduceMotion);
         app.innerHTML = headerCard + `
+          <section class="profile-command-card">
+            <div class="profile-command-identity">
+              ${profileAvatar ? `<img class="profile-command-avatar" src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">` : `<div class="profile-command-avatar profile-command-avatar-fallback">${esc(profileInitials || "S")}</div>`}
+              <div class="profile-command-name"><span>ЛИЧНОЕ ПРОСТРАНСТВО</span><h2>${esc(S.user_name || p.name || "Твой профиль")}</h2><p>${S.has_profile ? (p.goal === "lose" ? "Снижение веса" : p.goal === "gain" ? "Набор массы" : "Поддержание формы") : "Настрой свой путь к балансу"}</p></div>
+              <span class="profile-command-plan ${isPro ? "premium" : ""}">${isPro ? "✦ PRO" : "FREE"}</span>
+            </div>
+            <div class="profile-command-stats"><div><b>${num(S.streak)}</b><span>дней подряд</span></div><div><b>${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
+          </section>
           <div class="card-emerald profile-hero">
             <div class="row profile-identity">
               <div>
