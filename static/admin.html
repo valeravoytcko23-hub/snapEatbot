@@ -662,7 +662,9 @@
         vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
         mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked),
         input_cost_usd_per_1m: num(document.getElementById("aiInputRate")?.value, 0),
-        output_cost_usd_per_1m: num(document.getElementById("aiOutputRate")?.value, 0)
+        output_cost_usd_per_1m: num(document.getElementById("aiOutputRate")?.value, 0),
+        text_model: (document.getElementById("aiTextModel")?.value || "").trim(),
+        vision_model: (document.getElementById("aiVisionModel")?.value || "").trim()
       };
       await api("/api/admin/ai-settings", { method: "POST", body: JSON.stringify(payload) });
       toast("Настройки AI сохранены");
@@ -1125,6 +1127,10 @@
             <div class="row" style="gap:8px;margin-top:8px;">
               <div class="f1"><label>Цена входа · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m, 0)}" /></div>
               <div class="f1"><label>Цена выхода · USD / 1 млн токенов</label><input id="aiOutputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.output_cost_usd_per_1m, 0)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Модель текстовых запросов</label><input id="aiTextModel" value="${esc(cfg.text_model || "")}" maxlength="120" /></div>
+              <div class="f1"><label>Модель Vision / фото</label><input id="aiVisionModel" value="${esc(cfg.vision_model || "")}" maxlength="120" /></div>
             </div>
             <div class="row-tight" style="margin-top:10px;">
               <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiEnabled" type="checkbox" ${cfg.ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Все AI-функции</label>
