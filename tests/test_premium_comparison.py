@@ -55,6 +55,10 @@ class PremiumComparisonTests(unittest.TestCase):
         self.assertIn('"pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP', defaults)
         self.assertNotIn("_get_admin_int_setting(", defaults)
 
+    def test_blocked_user_keeps_forbidden_status(self):
+        auth = self.backend.split("def auth(init: str)", 1)[1].split("\ndef require_admin", 1)[0]
+        self.assertIn("except HTTPException:\n        raise", auth)
+
 
 if __name__ == "__main__":
     unittest.main()
