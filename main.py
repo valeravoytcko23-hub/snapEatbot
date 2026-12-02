@@ -291,6 +291,8 @@ _ADMIN_SETTING_DEFAULTS = {
     "mealplan_ai_enabled": True,
     "input_cost_usd_per_1m": 0.0,
     "output_cost_usd_per_1m": 0.0,
+    "text_model": AI_RELAY_TEXT_MODEL,
+    "vision_model": AI_RELAY_VISION_MODEL,
 }
 
 
@@ -325,6 +327,7 @@ def _load_admin_runtime_settings():
     loaded = dict(_ADMIN_SETTING_DEFAULTS)
     bool_keys = {"ai_enabled", "vision_enabled", "mealplan_ai_enabled"}
     float_keys = {"input_cost_usd_per_1m", "output_cost_usd_per_1m"}
+    string_keys = {"text_model", "vision_model"}
     for row in rows:
         key = str(row.get("key") or "")
         if key not in _ADMIN_SETTING_DEFAULTS:
@@ -332,6 +335,8 @@ def _load_admin_runtime_settings():
         raw = row.get("value")
         if key in bool_keys:
             loaded[key] = str(raw).strip().lower() in ("1", "true", "yes", "on")
+        elif key in string_keys:
+            loaded[key] = str(raw or _ADMIN_SETTING_DEFAULTS[key])[:120]
         elif key in float_keys:
             try:
                 loaded[key] = max(0.0, float(raw))
@@ -353,7 +358,7 @@ def _save_admin_runtime_settings(values: dict, admin_id: int):
     for key, value in values.items():
         if key not in allowed:
             continue
-        stored = "1" if value is True else "0" if value is False else (str(float(value)) if isinstance(value, float) else str(int(value)))
+        stored = "1" if value is True else "0" if value is False else (str(float(value)) if isinstance(value, float) else str(value)[:120] if key in {"text_model", "vision_model"} else str(int(value)))
         run(
             "INSERT INTO admin_settings(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by",
@@ -1733,7 +1738,7 @@ async def _call_relay_chain(
     if not relay_list:
         raise RuntimeError("AI_RELAY_URL не задан")
     has_image = any("inline_data" in p for p in parts)
-    task_model = AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL
+    task_model = str(_get_admin_setting("vision_model" if has_image else "text_model", AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL) or (AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL))[:120]
     errs = []
     for _lbl, _k, _u, _configured_model in relay_list:
         try:
@@ -5959,6 +5964,8 @@ class AdminAISettingsReq(BaseModel):
     mealplan_ai_enabled: bool = True
     input_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
     output_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
+    text_model: str = Field(AI_RELAY_TEXT_MODEL, min_length=1, max_length=120)
+    vision_model: str = Field(AI_RELAY_VISION_MODEL, min_length=1, max_length=120)
 
 
 @app.get("/api/admin/ai-settings")
@@ -5973,6 +5980,8 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
         "input_cost_usd_per_1m": _get_admin_float_setting("input_cost_usd_per_1m", 0.0),
         "output_cost_usd_per_1m": _get_admin_float_setting("output_cost_usd_per_1m", 0.0),
+        "text_model": _get_admin_setting("text_model", AI_RELAY_TEXT_MODEL),
+        "vision_model": _get_admin_setting("vision_model", AI_RELAY_VISION_MODEL),
     }
 
 
