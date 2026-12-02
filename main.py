@@ -499,6 +499,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workouts_per_week INT DEFAULT 2")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workout_type TEXT DEFAULT 'mixed'")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS food_pref TEXT DEFAULT 'balanced'")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS allergies TEXT DEFAULT ''") 'balanced'")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_exp_warn_3d INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_exp_warn_0d INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_weekly_digest TEXT DEFAULT ''")
@@ -4090,6 +4091,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
                     "workouts_per_week",
                     "workout_type",
                     "food_pref",
+                    "allergies",
                     "remind_hour",
                     "remind_on",
                 )
@@ -4306,6 +4308,7 @@ class Profile(BaseModel):
     workouts_per_week: int = Field(2, ge=0, le=14)
     workout_type: Literal["mixed", "strength", "cardio"] = "mixed"
     food_pref: Literal["balanced", "high_protein", "low_sweet", "low_carb"] = "balanced"
+    allergies: str = Field("", max_length=500)
     use_ai_tuning: bool = True
     target_weight: float | None = Field(None, ge=30, le=300)
     pace: float = Field(0.5, ge=0.1, le=1.0)
@@ -4365,7 +4368,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
     clean_name = _sanitize_name(p.name or "", cur_u.get("name") or tu.get("first_name") or "")
     await arun(
         "UPDATE users SET name=?,sex=?,age=?,height=?,weight=?,start_weight=?,act=?,goal=?,"
-        "workouts_per_week=?,workout_type=?,food_pref=?,target_weight=?,pace=?,manual=?,"
+        "workouts_per_week=?,workout_type=?,food_pref=?,allergies=?,target_weight=?,pace=?,manual=?,"
         "kcal=?,p=?,f=?,c=?,remind_on=?,remind_hour=? WHERE id=?",
         (
             clean_name,
@@ -4379,6 +4382,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             p.workouts_per_week,
             p.workout_type,
             p.food_pref,
+            p.allergies.strip(),
             p.target_weight,
             p.pace,
             int(p.manual),
