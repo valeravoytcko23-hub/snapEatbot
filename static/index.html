@@ -2664,16 +2664,16 @@
           <div class="card-emerald profile-hero">
             <div class="row profile-identity">
               <div class="profile-main-avatar">
-                \${profileAvatar ? \`<img src="\${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">\` : \`<span>\${esc(profileInitials || "S")}</span>\`}
+                ${profileAvatar ? \`<img src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">\` : \`<span>${esc(profileInitials || "S")}</span>\`}
               </div>
               <div class="profile-main-heading">
                 <span class="profile-eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
                 <h2 class="title">Мой профиль</h2>
-                <p class="sub">\${isPro ? \`SnapEat Pro · ещё <b>\${proDaysLeft} дн.</b> · до \${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}\` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
+                <p class="sub">${isPro ? \`SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}\` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
               </div>
-              <span class="pill \${isPro ? "pro" : "accent"}">\${isPro ? "👑 PRO" : "Free"}</span>
+              <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "👑 PRO" : "Free"}</span>
             </div>
-            <div class="profile-command-stats"><div><b>\${num(S.streak)}</b><span>дней подряд</span></div><div><b>\${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>\${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
+            <div class="profile-command-stats"><div><b>${num(S.streak)}</b><span>дней подряд</span></div><div><b>${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
             ${renderGoalChartCard(p, false)}
 
             <div class="profile-setting-card weight-entry" style="margin-top:12px;background:var(--card2);border:1px solid var(--border);border-radius:16px;padding:11px 12px;">
