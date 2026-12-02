@@ -2498,7 +2498,7 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         "Верни только JSON без markdown. Целевой дневной ориентир: "
         f"{targets['kcal']} ккал, белки {targets['p']} г, жиры {targets['f']} г, углеводы {targets['c']} г. "
         f"Предпочтения: {prefs or 'простые доступные продукты'}. Аллергии и строгие исключения: {profile.get('allergies') or 'не указаны'}. Исключи эти продукты и их очевидные производные. "
-        f"Профиль: {json.dumps(profile, ensure_ascii=False)}. Профиль: {json.dumps(profile, ensure_ascii=False)}. "
+        f"Профиль: {json.dumps(profile, ensure_ascii=False)}. "
         "В поле day используй Пн, Вт, Ср, Чт, Пт, Сб, Вс."
     )
     try:
