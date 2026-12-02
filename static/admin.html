@@ -633,7 +633,9 @@
         pro_monthly_cap: num(document.getElementById("aiProMonthly")?.value, 100),
         ai_enabled: Boolean(document.getElementById("aiEnabled")?.checked),
         vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
-        mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked)
+        mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked),
+        input_cost_usd_per_1m: num(document.getElementById("aiInputRate")?.value, 0),
+        output_cost_usd_per_1m: num(document.getElementById("aiOutputRate")?.value, 0)
       };
       await api("/api/admin/ai-settings", { method: "POST", body: JSON.stringify(payload) });
       toast("Настройки AI сохранены");
@@ -1072,12 +1074,16 @@
               <div class="f1"><label>Premium · запросов в день</label><input id="aiProDaily" type="number" min="0" max="10000" value="${num(cfg.pro_daily_limit, 40)}" /></div>
               <div class="f1"><label>Premium · запросов в месяц</label><input id="aiProMonthly" type="number" min="0" max="100000" value="${num(cfg.pro_monthly_cap, 100)}" /></div>
             </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Цена входа · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m, 0)}" /></div>
+              <div class="f1"><label>Цена выхода · USD / 1 млн токенов</label><input id="aiOutputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.output_cost_usd_per_1m, 0)}" /></div>
+            </div>
             <div class="row-tight" style="margin-top:10px;">
               <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiEnabled" type="checkbox" ${cfg.ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Все AI-функции</label>
               <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="visionEnabled" type="checkbox" ${cfg.vision_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Vision / фото</label>
               <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="mealplanAIEnabled" type="checkbox" ${cfg.mealplan_ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> AI-рационы</label>
             </div>
-            <div class="sub" style="margin-top:8px;">Изменения сохраняются в PostgreSQL и применяются без перезапуска сервиса. Индивидуальные лимиты пользователя имеют приоритет над глобальными.</div>
+            <div class="sub" style="margin-top:8px;">Изменения сохраняются в PostgreSQL и применяются без перезапуска сервиса. Индивидуальные лимиты пользователя имеют приоритет над глобальными. Стоимость считается оценочно по указанным смешанным тарифам.</div>
             <button class="btn gold" style="margin-top:10px;" onclick="saveAiSettings()">Сохранить настройки AI</button>
           </div>
 
