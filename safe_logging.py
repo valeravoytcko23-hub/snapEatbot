@@ -34,3 +34,12 @@ def install_access_log_redaction() -> None:
         for item in logger.filters
     ):
         logger.addFilter(AccessLogQueryRedactionFilter())
+
+
+def csv_safe_cell(value: object) -> str:
+    """Return a quoted CSV cell safe from spreadsheet formula execution."""
+    text = "" if value is None else str(value)
+    first_non_space = text.lstrip(" \t\r\n")
+    if text.startswith(("\t", "\r")) or first_non_space.startswith(("=", "+", "-", "@")):
+        text = "'" + text
+    return '"' + text.replace('"', '""') + '"'
