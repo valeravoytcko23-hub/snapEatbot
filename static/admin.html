@@ -586,13 +586,38 @@
       render();
     }
 
+    function getBroadcastPayload() {
+      return {
+        audience: document.getElementById("bcAudience")?.value || "all",
+        message: (document.getElementById("bcMessage")?.value || "").trim(),
+        photo_url: (document.getElementById("bcPhoto")?.value || "").trim(),
+        button_text: (document.getElementById("bcButtonText")?.value || "").trim(),
+        button_url: (document.getElementById("bcButtonUrl")?.value || "").trim()
+      };
+    }
+
+    function renderBroadcastPreview() {
+      const p = getBroadcastPayload();
+      const node = document.getElementById("bcPreview");
+      if (!node) return;
+      node.innerHTML = (p.photo_url ? "<div class='sub'>Фото: " + esc(p.photo_url) + "</div>" : "") +
+        "<div style='white-space:pre-wrap;margin-top:6px;'>" + esc(p.message || "Текст сообщения появится здесь") + "</div>" +
+        (p.button_text && p.button_url ? "<div class='pill accent' style='display:inline-flex;margin-top:8px;'>" + esc(p.button_text) + " ↗</div>" : "");
+    }
+
+    async function testBroadcast() {
+      const payload = getBroadcastPayload();
+      if (payload.message.length < 3) return toast("Введите текст рассылки");
+      await api("/api/admin/broadcast/test", { method: "POST", body: JSON.stringify(payload) });
+      toast("Тест отправлен в личный чат администратора");
+    }
+
     async function startBroadcast() {
-      const audience = document.getElementById("bcAudience")?.value || "all";
-      const message = (document.getElementById("bcMessage")?.value || "").trim();
-      if (message.length < 3) return toast("Введите текст рассылки");
+      const payload = getBroadcastPayload();
+      if (payload.message.length < 3) return toast("Введите текст рассылки");
       const res = await api("/api/admin/broadcast", {
         method: "POST",
-        body: JSON.stringify({ audience, message })
+        body: JSON.stringify(payload)
       });
       BROADCAST_JOB = res.job;
       toast("Рассылка запущена в фоне");
@@ -1046,8 +1071,17 @@
               </div>
             </div>
             <label>Текст сообщения</label>
-            <textarea id="bcMessage" rows="4" placeholder="Введите текст рассылки..."></textarea>
-            <button class="btn gold" style="margin-top:12px;" onclick="startBroadcast()">Запустить рассылку</button>
+            <textarea id="bcMessage" rows="4" placeholder="Введите текст рассылки..." oninput="renderBroadcastPreview()"></textarea>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Фото URL (необязательно)</label><input id="bcPhoto" placeholder="https://..." oninput="renderBroadcastPreview()" /></div>
+              <div class="f1"><label>Текст кнопки</label><input id="bcButtonText" placeholder="Например: Открыть предложение" oninput="renderBroadcastPreview()" /></div>
+              <div class="f1"><label>Ссылка кнопки</label><input id="bcButtonUrl" placeholder="https://..." oninput="renderBroadcastPreview()" /></div>
+            </div>
+            <div class="item-row" style="margin-top:10px;"><b>Предпросмотр</b><div id="bcPreview" class="sub" style="margin-top:6px;white-space:pre-wrap;">Текст сообщения появится здесь</div></div>
+            <div class="row-tight" style="margin-top:10px;">
+              <button class="btn secondary" onclick="testBroadcast()">Тест админу</button>
+              <button class="btn gold" onclick="startBroadcast()">Запустить рассылку</button>
+            </div>
 
             ${j ? `
               <div class="item-row" style="margin-top:12px;">
