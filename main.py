@@ -1675,17 +1675,18 @@ async def _call_gemini_raw_impl(
             log.info("Skipping ProxyAPI model %s during provider cooldown", p_mod)
             continue
         try:
-            return await _call_openai_compatible(
-                p_url,
-                p_key,
-                p_mod,
-                f"ProxyAPI ({p_mod})",
-                system_prompt,
-                parts,
-                temp=temp,
-                use_json_format=True,
-                max_tokens=max_tokens,
-            )
+            async with _ai_sem:
+                return await _call_openai_compatible(
+                    p_url,
+                    p_key,
+                    p_mod,
+                    f"ProxyAPI ({p_mod})",
+                    system_prompt,
+                    parts,
+                    temp=temp,
+                    use_json_format=True,
+                    max_tokens=max_tokens,
+                )
         except Exception as pe:
             _set_provider_cooldown(cooldown_key, 60)
             err_txt = f"ProxyAPI/{p_mod}: {_err(pe)}"
