@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl
 import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
-from safe_logging import install_access_log_redaction
+from safe_logging import install_access_log_redaction, redact_request_target
 
 install_access_log_redaction()
 
@@ -3773,8 +3773,8 @@ app = FastAPI(lifespan=lifespan)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, HTTPException):
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
-    log.error("Unhandled error on %s %s: %s", request.method, request.url.path, _err(exc))
-    await adb_log("ERROR", "unhandled_http_error", f"{request.method} {request.url.path}: {_err(exc)}")
+    log.error("Unhandled error on %s %s: %s", request.method, redact_request_target(request.url.path), _err(exc))
+    await adb_log("ERROR", "unhandled_http_error", f"{request.method} {redact_request_target(request.url.path)}: {_err(exc)}")
     return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера. Попробуйте ещё раз."})
 
 
