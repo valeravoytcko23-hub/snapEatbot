@@ -1099,6 +1099,11 @@
               <div class="item-row"><b>${num(AI_USAGE.calls_30d)} запросов · ${num(AI_USAGE.avg_ms_30d)} мс</b><div class="sub">Количество и среднее время за 30 дней</div></div>
               <div class="sub" style="margin-top:8px;">Вход: ${num(AI_USAGE.prompt_tokens_30d).toLocaleString("ru-RU")} · Выход: ${num(AI_USAGE.completion_tokens_30d).toLocaleString("ru-RU")} · Ошибки: ${num(AI_USAGE.errors_30d)}</div>
               <div class="sub">Кэш: ${num(AI_USAGE.cache_hits_since_restart)} попаданий / ${num(AI_USAGE.cache_misses_since_restart)} промахов · эффективность ${num(AI_USAGE.cache_hit_rate_pct)}%</div>
+              <div class="row-tight" style="margin-top:8px;">
+                <span class="pill gold">Сегодня: ${num(AI_USAGE.estimated_cost_today_usd).toFixed(4)}</span>
+                <span class="pill gold">30 дней: ${num(AI_USAGE.estimated_cost_30d_usd).toFixed(4)}</span>
+                <span class="pill">Среднее на пользователя: ${num(AI_USAGE.average_cost_per_user_usd).toFixed(5)}</span>
+              </div>
               <div class="sub" style="margin-top:8px;">Free: ${num(AI_USAGE.free_monthly_limit)} платных AI-запросов в месяц. Первый бесплатный рацион рассчитывается локально — без расхода токенов.</div>
               ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз.</b></div>`).join("")}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
