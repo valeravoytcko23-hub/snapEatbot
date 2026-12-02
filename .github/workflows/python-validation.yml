@@ -22,7 +22,7 @@ jobs:
           import re
           from pathlib import Path
           source = Path("static/index.html").read_text(encoding="utf-8")
-          scripts = re.findall(r"<script(?:\\s[^>]*)?>(.*?)</script>", source, re.S)
+          scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", source, re.S)
           inline_scripts = [script for script in scripts if script.strip()]
           if not inline_scripts:
               raise SystemExit("No inline Mini App script found")
