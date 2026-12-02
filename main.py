@@ -284,7 +284,7 @@ _ai_health_lock = threading.Lock()
 _ai_last_success: dict | None = None
 _ai_last_error: dict | None = None
 _ai_provider_stats: dict[str, dict] = {}
-_user_flood_hits: dict[int, list[float]] = {}
+_user_flood_hits: dict[tuple[int, str], list[float]] = {}
 _last_health_alert_ts: float = 0.0
 _last_backup_ts: float = 0.0
 _broadcast_jobs: dict[str, dict] = {}
@@ -766,7 +766,7 @@ def check_flood(uid: int, bucket: str = "ai") -> bool:
     if not uid or uid in ADMIN_IDS:
         return True
     now = time.monotonic()
-    k = uid * 10 + (1 if bucket == "support" else 0)
+    k = (int(uid), str(bucket or "ai"))
     with _ai_health_lock:
         arr = [t for t in _user_flood_hits.get(k, []) if now - t <= FLOOD_WINDOW_SEC]
         if arr:
@@ -884,7 +884,9 @@ def auth(init: str) -> dict:
         key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         if not hmac.compare_digest(hmac.new(key, check.encode(), hashlib.sha256).hexdigest(), got):
             raise ValueError
-        if time.time() - int(data["auth_date"]) > 172800:
+        auth_date = int(data["auth_date"])
+        now_ts = int(time.time())
+        if now_ts - auth_date > 172800 or auth_date > now_ts + 60:
             raise ValueError
         return json.loads(data["user"])
     except Exception:
@@ -2181,21 +2183,9 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                 for item in meal["items"]:
                     for key in totals:
                         totals[key] += float(item.get(key) or 0)
+            # Keep model portions and macros intact; report deviations instead of
+            # scaling every ingredient by one calorie-only factor.
             auto_adjusted = False
-            if norm_rem["kcal"] > 0 and totals["kcal"] > 0:
-                kcal_delta = abs(totals["kcal"] - float(norm_rem["kcal"])) / float(norm_rem["kcal"])
-                if kcal_delta > 0.10:
-                    factor = max(0.85, min(1.15, float(norm_rem["kcal"]) / totals["kcal"]))
-                    for meal in meals:
-                        for item_idx, item in enumerate(meal["items"]):
-                            new_grams = max(1.0, min(5000.0, float(item["grams"]) * factor))
-                            meal["items"][item_idx] = scale_item_by_grams(item, new_grams)
-                    auto_adjusted = True
-                    totals = {key: 0.0 for key in ("kcal", "p", "f", "c")}
-                    for meal in meals:
-                        for item in meal["items"]:
-                            for key in totals:
-                                totals[key] += float(item.get(key) or 0)
             deviations = {
                 key: round((totals[key] - float(norm_rem[key])) / max(float(norm_rem[key]), 1.0) * 100, 1)
                 for key in totals
@@ -3673,6 +3663,8 @@ async def mark_channel_prompt_shown(init_data: str = "", x_init_data: str = Head
 @app.post("/api/support/request")
 async def create_support_request(r: SupportRequestCreate, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
+    if not check_flood(tu["id"], "support"):
+        raise HTTPException(429, "Слишком много обращений. Подождите немного.")
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     msg_txt = re.sub(r"\s+", " ", r.message.strip())
     if len(msg_txt) < 3:
