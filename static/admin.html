@@ -786,8 +786,8 @@
                 <div class="f1"><label>Кол-во кредитов</label><input id="actAmount" type="number" value="10" /></div>
               </div>
               <div class="row" style="margin-top:8px;gap:8px;">
-                <div class="f1"><label>Лимит AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : 5}" /></div>
-                <div class="f1"><label>Лимит AI Premium / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : 40}" /></div>
+                <div class="f1"><label>Лимит AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : det.user.default_free_ai_limit}" /></div>
+                <div class="f1"><label>Лимит AI Premium / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : det.user.default_pro_ai_limit}" /></div>
               </div>
               <label style="display:flex;align-items:center;gap:6px;margin-top:8px;">
                 <input id="actNotify" type="checkbox" checked style="width:auto;margin:0;" /> Уведомить пользователя в боте
