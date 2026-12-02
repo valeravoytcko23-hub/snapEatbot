@@ -278,6 +278,73 @@ _ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
 _ai_cache: dict[str, tuple[float, object]] = {}
 _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
+_ADMIN_RUNTIME_SETTINGS = {}
+_ADMIN_RUNTIME_SETTINGS_LOCK = threading.Lock()
+_ADMIN_SETTING_DEFAULTS = {
+    "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+    "pro_daily_limit": PRO_LIMIT,
+    "pro_monthly_cap": global_pro_month_cap,
+    "ai_enabled": True,
+    "vision_enabled": True,
+    "mealplan_ai_enabled": True,
+}
+
+
+def _get_admin_setting(key: str, default=None):
+    with _ADMIN_RUNTIME_SETTINGS_LOCK:
+        return _ADMIN_RUNTIME_SETTINGS.get(key, _ADMIN_SETTING_DEFAULTS.get(key, default))
+
+
+def _get_admin_int_setting(key: str, default: int) -> int:
+    try:
+        return max(0, int(_get_admin_setting(key, default)))
+    except (TypeError, ValueError):
+        return max(0, int(default))
+
+
+def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
+    value = _get_admin_setting(key, default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_admin_runtime_settings():
+    rows = run("SELECT key, value FROM admin_settings")
+    loaded = dict(_ADMIN_SETTING_DEFAULTS)
+    bool_keys = {"ai_enabled", "vision_enabled", "mealplan_ai_enabled"}
+    for row in rows:
+        key = str(row.get("key") or "")
+        if key not in _ADMIN_SETTING_DEFAULTS:
+            continue
+        raw = row.get("value")
+        if key in bool_keys:
+            loaded[key] = str(raw).strip().lower() in ("1", "true", "yes", "on")
+        else:
+            try:
+                loaded[key] = max(0, int(raw))
+            except (TypeError, ValueError):
+                continue
+    with _ADMIN_RUNTIME_SETTINGS_LOCK:
+        _ADMIN_RUNTIME_SETTINGS.clear()
+        _ADMIN_RUNTIME_SETTINGS.update(loaded)
+
+
+def _save_admin_runtime_settings(values: dict, admin_id: int):
+    now_ts = int(time.time())
+    allowed = set(_ADMIN_SETTING_DEFAULTS)
+    for key, value in values.items():
+        if key not in allowed:
+            continue
+        stored = "1" if value is True else "0" if value is False else str(int(value))
+        run(
+            "INSERT INTO admin_settings(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by",
+            (key, stored, now_ts, int(admin_id)),
+        )
+    _load_admin_runtime_settings()
+
+
 _admin_stats_cache: tuple[float, dict] | None = None
 _ai_usage_admin_cache: tuple[float, dict] | None = None
 
@@ -688,6 +755,12 @@ def init_db():
         success INT NOT NULL DEFAULT 1
     )""")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
+    run("""CREATE TABLE IF NOT EXISTS admin_settings(
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at BIGINT NOT NULL,
+        updated_by BIGINT NOT NULL DEFAULT 0
+    )""")
     run("""CREATE TABLE IF NOT EXISTS gamification_events(
         id BIGSERIAL PRIMARY KEY,
         uid BIGINT NOT NULL,
@@ -713,6 +786,7 @@ def ensure_db_ready(retries: int = 5, delay: float = 1.0):
     for attempt in range(1, retries + 1):
         try:
             init_db()
+            _load_admin_runtime_settings()
             return
         except Exception as err:
             last_err = err
@@ -2159,6 +2233,10 @@ def _local_food_fallback(text: str) -> list[dict]:
 
 
 async def ask_ai(text: str, image: str, label_mode: bool = False):
+    if not _get_admin_bool_setting("ai_enabled", True):
+        raise HTTPException(503, "AI-функции временно отключены администратором.")
+    if image and not _get_admin_bool_setting("vision_enabled", True):
+        raise HTTPException(503, "Распознавание изображений временно отключено.")
     prepared_img = split_image(image) if image else None
     img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
     norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
@@ -2642,10 +2720,13 @@ def ai_status(u):
     today_str = _today_moscow_str()
     pro = (u.get("pro_until") or 0) > now_ts
 
+    global_free_limit = _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT)
+    global_pro_limit = _get_admin_int_setting("pro_daily_limit", PRO_LIMIT)
+    global_pro_month_cap = _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP)
     free_override = int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1)
     pro_override = int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1)
-    free_limit = max(0, free_override if free_override >= 0 else FREE_MONTHLY_LIMIT)
-    pro_daily_limit = max(0, pro_override if pro_override >= 0 else PRO_LIMIT)
+    free_limit = max(0, free_override if free_override >= 0 else global_free_limit)
+    pro_daily_limit = max(0, pro_override if pro_override >= 0 else global_pro_limit)
     trial_used = (u.get("trial_used") or 0) if (u.get("trial_month") or "") == cur_month else 0
     trial_remaining = max(free_limit - trial_used, 0)
 
@@ -2677,6 +2758,7 @@ def ai_status(u):
         "pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "pro_daily_limit": PRO_LIMIT,
         "effective_pro_daily_limit": pro_daily_limit,
+        "effective_pro_monthly_cap": global_pro_month_cap,
         "pro_month_used": pro_month_used,
         "pro_month_remaining": pro_month_remaining,
         "extra_ai_credits": extra_credits,
@@ -2695,6 +2777,8 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
     cur_month = _current_month_str()
     today_str = _today_moscow_str()
     now_ts = int(time.time())
+    global_pro_limit = _get_admin_int_setting("pro_daily_limit", PRO_LIMIT)
+    global_pro_month_cap = _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP)
 
     def _op(conn):
         with conn.cursor() as cur:
@@ -2712,14 +2796,14 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
             free_override = int(row.get("free_ai_limit_override") if row.get("free_ai_limit_override") is not None else -1)
             pro_override = int(row.get("pro_ai_limit_override") if row.get("pro_ai_limit_override") is not None else -1)
             effective_free_limit = max(0, free_override if free_override >= 0 else daily_limit)
-            effective_pro_limit = max(0, pro_override if pro_override >= 0 else PRO_LIMIT)
+            effective_pro_limit = max(0, pro_override if pro_override >= 0 else global_pro_limit)
             is_pro = (row.get("pro_until") or 0) > now_ts
             t_used = (row.get("trial_used") or 0) if (row.get("trial_month") or "") == cur_month else 0
             a_n = (row.get("ai_n") or 0) if (row.get("ai_day") or "") == today_str else 0
             p_used = (row.get("pro_month_used") or 0) if (row.get("pro_month") or "") == cur_month else 0
             extra = int(row.get("extra_ai_credits") or 0)
 
-            if is_pro and a_n < effective_pro_limit and p_used < PRO_MONTHLY_REQUEST_CAP:
+            if is_pro and a_n < effective_pro_limit and p_used < global_pro_month_cap:
                 cur.execute(
                     _pg_sql("UPDATE users SET ai_day=?, ai_n=?, pro_month=?, pro_month_used=? WHERE id=?"),
                     (today_str, a_n + 1, cur_month, p_used + 1, uid),
@@ -2746,7 +2830,7 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
 
 
 def consume_ai_quota(uid: int) -> tuple[str, str]:
-    return consume_free_ai_quota(uid, daily_limit=FREE_MONTHLY_LIMIT)
+    return consume_free_ai_quota(uid, daily_limit=_get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT))
 
 
 def refund_free_ai_quota(uid: int, source: str, period_month: str):
@@ -3036,8 +3120,8 @@ def _serialize_admin_user(u: dict) -> dict:
         "is_blocked": int(u.get("is_blocked") or 0) == 1,
         "free_ai_limit_override": int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1),
         "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
-        "default_free_ai_limit": FREE_MONTHLY_LIMIT,
-        "default_pro_ai_limit": PRO_LIMIT,
+        "default_free_ai_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+        "default_pro_ai_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
         "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
@@ -4740,7 +4824,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
                 "workout_type": u.get("workout_type"),
                 "food_pref": u.get("food_pref"),
             },
-            use_ai=mealplan_uses_ai(mp_source),
+            use_ai=mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True),
         )
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
@@ -5650,6 +5734,45 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "ai_activity": ai_activity,
         "admin_actions": actions,
     }
+
+
+
+class AdminAISettingsReq(BaseModel):
+    free_monthly_limit: int = Field(5, ge=0, le=10000)
+    pro_daily_limit: int = Field(40, ge=0, le=10000)
+    pro_monthly_cap: int = Field(100, ge=0, le=100000)
+    ai_enabled: bool = True
+    vision_enabled: bool = True
+    mealplan_ai_enabled: bool = True
+
+
+@app.get("/api/admin/ai-settings")
+async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    return {
+        "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+        "pro_daily_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        "pro_monthly_cap": _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+        "ai_enabled": _get_admin_bool_setting("ai_enabled", True),
+        "vision_enabled": _get_admin_bool_setting("vision_enabled", True),
+        "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
+    }
+
+
+@app.post("/api/admin/ai-settings")
+async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    values = r.model_dump()
+    await asyncio.to_thread(_save_admin_runtime_settings, values, int(admin["id"]))
+    await arun(
+        "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
+        (int(time.time()), int(admin["id"]), int(admin["id"]), "ai_settings_update",
+         json.dumps(values, ensure_ascii=False)[:300]),
+    )
+    await adb_log("WARNING", "admin_ai_settings_update", json.dumps(values, ensure_ascii=False)[:300], int(admin["id"]))
+    global _ai_usage_admin_cache
+    _ai_usage_admin_cache = None
+    return {"ok": True, **values}
 
 
 @app.get("/api/admin/ai-health")
