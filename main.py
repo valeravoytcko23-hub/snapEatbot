@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
@@ -279,6 +280,7 @@ _ai_cache: dict[str, tuple[float, object]] = {}
 _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
 _ADMIN_RUNTIME_SETTINGS = {}
+_current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
 _ADMIN_RUNTIME_SETTINGS_LOCK = threading.Lock()
 _ADMIN_SETTING_DEFAULTS = {
     "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
@@ -287,6 +289,8 @@ _ADMIN_SETTING_DEFAULTS = {
     "ai_enabled": True,
     "vision_enabled": True,
     "mealplan_ai_enabled": True,
+    "input_cost_usd_per_1m": 0.0,
+    "output_cost_usd_per_1m": 0.0,
 }
 
 
@@ -302,6 +306,13 @@ def _get_admin_int_setting(key: str, default: int) -> int:
         return max(0, int(default))
 
 
+def _get_admin_float_setting(key: str, default: float = 0.0) -> float:
+    try:
+        return max(0.0, float(_get_admin_setting(key, default)))
+    except (TypeError, ValueError):
+        return max(0.0, float(default))
+
+
 def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
     value = _get_admin_setting(key, default)
     if isinstance(value, bool):
@@ -313,6 +324,7 @@ def _load_admin_runtime_settings():
     rows = run("SELECT key, value FROM admin_settings")
     loaded = dict(_ADMIN_SETTING_DEFAULTS)
     bool_keys = {"ai_enabled", "vision_enabled", "mealplan_ai_enabled"}
+    float_keys = {"input_cost_usd_per_1m", "output_cost_usd_per_1m"}
     for row in rows:
         key = str(row.get("key") or "")
         if key not in _ADMIN_SETTING_DEFAULTS:
@@ -320,6 +332,11 @@ def _load_admin_runtime_settings():
         raw = row.get("value")
         if key in bool_keys:
             loaded[key] = str(raw).strip().lower() in ("1", "true", "yes", "on")
+        elif key in float_keys:
+            try:
+                loaded[key] = max(0.0, float(raw))
+            except (TypeError, ValueError):
+                continue
         else:
             try:
                 loaded[key] = max(0, int(raw))
@@ -336,7 +353,7 @@ def _save_admin_runtime_settings(values: dict, admin_id: int):
     for key, value in values.items():
         if key not in allowed:
             continue
-        stored = "1" if value is True else "0" if value is False else str(int(value))
+        stored = "1" if value is True else "0" if value is False else (str(float(value)) if isinstance(value, float) else str(int(value)))
         run(
             "INSERT INTO admin_settings(key,value,updated_at,updated_by) VALUES(?,?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by",
@@ -752,9 +769,14 @@ def init_db():
         completion_tokens INT DEFAULT 0,
         total_tokens INT DEFAULT 0,
         duration_ms INT DEFAULT 0,
-        success INT NOT NULL DEFAULT 1
+        success INT NOT NULL DEFAULT 1,
+        uid BIGINT DEFAULT 0,
+        estimated_cost_usd DOUBLE PRECISION DEFAULT 0
     )""")
+    run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS uid BIGINT DEFAULT 0")
+    run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_usage_uid_ts ON ai_usage(uid, ts DESC)")
     run("""CREATE TABLE IF NOT EXISTS admin_settings(
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -1005,6 +1027,7 @@ def auth(init: str) -> dict:
             blocked_rows = run("SELECT is_blocked FROM users WHERE id=? LIMIT 1", (user_id,))
             if blocked_rows and int(blocked_rows[0].get("is_blocked") or 0) == 1:
                 raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+            _current_ai_uid.set(user_id)
         return user_data
     except Exception:
         raise HTTPException(401, "Откройте приложение из Telegram")
@@ -3457,7 +3480,12 @@ class BlockedUserMiddleware(BaseMiddleware):
                     return None
             except Exception as exc:
                 log.warning("Blocked-user check skipped: %s", _err(exc))
-        return await handler(event, data)
+        token = _current_ai_uid.set(int(event_user.id)) if event_user else None
+        try:
+            return await handler(event, data)
+        finally:
+            if token is not None:
+                _current_ai_uid.reset(token)
 
 
 dp.message.middleware(BlockedUserMiddleware())
