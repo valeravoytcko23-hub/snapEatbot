@@ -25,6 +25,12 @@ services:
         value: ""
       - key: AI_RELAY_TRANSCRIBE_ENABLED
         value: "0"
+      - key: AI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: AI_FALLBACK_MODELS
+        value: "gemini-3.8-flash"
+      - key: DB_CONNECT_TIMEOUT_SEC
+        value: "5"
       - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY
