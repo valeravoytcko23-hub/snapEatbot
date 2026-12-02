@@ -1276,6 +1276,45 @@
     .game-congrats{border:1px solid rgba(61,220,151,.25);background:linear-gradient(135deg,rgba(61,220,151,.13),rgba(61,220,151,.035));border-radius:17px;padding:12px 13px;margin-bottom:12px}.game-congrats b{font-size:13px}.game-congrats p{margin:4px 0 0;color:#a8b8af;font-size:11px;line-height:1.4}
     @media(max-width:380px){.game-title{font-size:21px}.game-achievements{gap:6px}.game-achievement{padding:10px 8px}.game-stats{gap:6px}.game-stat strong{font-size:18px}}
 
+  
+    /* SnapEat profile refresh — cohesive mobile-first command center */
+    .profile-hero{padding:18px!important;margin:0 0 14px!important;border-radius:26px!important;background:linear-gradient(155deg,rgba(24,48,38,.98),rgba(15,27,22,.98))!important;border:1px solid rgba(89,220,164,.18)!important;box-shadow:0 18px 42px rgba(0,0,0,.24),inset 0 1px 0 rgba(255,255,255,.055)!important}
+    .profile-identity{display:flex;align-items:center!important;gap:12px!important;padding:0 0 14px!important;border-bottom:1px solid rgba(255,255,255,.075)}
+    .profile-main-avatar{width:54px;height:54px;flex:0 0 54px;border-radius:18px;overflow:hidden;display:grid;place-items:center;background:linear-gradient(145deg,#244c3a,#142a20);border:1px solid rgba(91,225,166,.32);color:#72e6b4;font-size:19px;font-weight:800}
+    .profile-main-avatar img{width:100%;height:100%;object-fit:cover}
+    .profile-main-heading{min-width:0;flex:1}
+    .profile-eyebrow{display:block;color:#70dcae;font-size:9px;font-weight:850;letter-spacing:1.55px;margin-bottom:3px}
+    .profile-main-heading .title{font-size:20px!important;line-height:1.15!important;letter-spacing:-.55px!important;margin:0!important}
+    .profile-main-heading .sub{font-size:11px!important;line-height:1.45!important;margin:5px 0 0!important;color:#9aaca3!important}
+    .profile-main-heading .sub b{color:#7be4b7}
+    .profile-identity>.pill{flex:0 0 auto;align-self:flex-start;margin-top:2px}
+    .profile-command-stats{margin:0!important;padding:13px 0 15px!important;border:0!important;gap:8px!important}
+    .profile-command-stats div{gap:2px!important}
+    .profile-command-stats b{font-size:19px!important;line-height:1.15;color:#f1faf5}
+    .profile-command-stats span{font-size:10px!important;color:#91a49a!important}
+    .profile-hero .goal-ring-box{border-radius:20px!important;border:1px solid rgba(255,255,255,.075)!important;background:rgba(8,19,14,.32)!important}
+    .profile-setting-card,.profile-preferences-card,.profile-achievements-card{margin-top:10px!important;padding:14px!important;border-radius:18px!important;background:rgba(255,255,255,.035)!important;border:1px solid rgba(255,255,255,.075)!important;box-shadow:none!important}
+    .profile-setting-card>div:first-child,.profile-preferences-card>b,.profile-preferences-title{font-size:13px!important;font-weight:750!important;letter-spacing:-.15px}
+    .profile-setting-card .row{align-items:center!important;gap:9px!important}
+    .profile-setting-card input:not([type=checkbox]),.profile-setting-card select{min-width:0;min-height:46px!important;border-radius:14px!important;background:rgba(5,14,10,.36)!important;border:1px solid rgba(255,255,255,.1)!important}
+    .profile-setting-card .btn{min-height:46px!important;border-radius:14px!important;padding:0 17px!important;font-weight:750!important;white-space:nowrap}
+    .profile-setting-card .sub{font-size:10px!important;line-height:1.5!important;margin:7px 0 0!important}
+    .profile-preferences-card label{min-height:48px!important;padding:9px 0!important;font-size:12px!important;color:#c5d3cc!important}
+    .profile-preferences-card label+label{border-top:1px solid rgba(255,255,255,.07)!important}
+    .profile-preferences-card input{width:19px!important;height:19px!important}
+    .profile-achievements-card{background:linear-gradient(145deg,rgba(255,184,77,.075),rgba(255,255,255,.025))!important;border-color:rgba(255,184,77,.17)!important}
+    .profile-achievements-card>span{display:inline-flex;align-items:center;gap:5px;margin:8px 5px 0 0;padding:8px 10px;border-radius:12px;background:rgba(255,184,77,.09);border:1px solid rgba(255,184,77,.12);font-size:10px!important}
+    .profile-achievements-card .chip{margin-top:10px!important}
+    .profile-hero>.row[style*="margin-top:12px"]{display:grid!important;grid-template-columns:1fr 1fr;gap:9px!important}
+    .profile-hero>.row[style*="margin-top:8px"]{display:block!important}
+    .profile-hero>.row .btn{min-height:46px!important;border-radius:15px!important;font-size:12px!important;font-weight:750!important}
+    .profile-hero>.row[style*="margin-top:8px"] .btn{width:100%}
+    .profile-hero .weight-stat{border-radius:15px!important;background:rgba(255,255,255,.035)!important;border:1px solid rgba(255,255,255,.07)!important}
+    .profile-hero .btn{transition:transform .18s ease,filter .18s ease}
+    .profile-hero .btn:active{transform:scale(.98)}
+    @media(max-width:390px){.profile-hero{padding:14px!important}.profile-main-avatar{width:48px;height:48px;flex-basis:48px;border-radius:15px}.profile-main-heading .title{font-size:18px!important}.profile-main-heading .sub{font-size:10px!important}.profile-command-stats b{font-size:18px!important}.profile-setting-card{padding:12px!important}}
+    @media(min-width:520px){.profile-hero{padding:22px!important}.profile-main-avatar{width:60px;height:60px;flex-basis:60px}}
+
   </style>
 </head>
 <body>
@@ -2622,23 +2661,19 @@
         document.body.classList.toggle("profile-compact", profileCompact);
         document.body.classList.toggle("reduce-motion", profileReduceMotion);
         app.innerHTML = headerCard + `
-          <section class="profile-command-card">
-            <div class="profile-command-identity">
-              ${profileAvatar ? `<img class="profile-command-avatar" src="${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">` : `<div class="profile-command-avatar profile-command-avatar-fallback">${esc(profileInitials || "S")}</div>`}
-              <div class="profile-command-name"><span>ЛИЧНОЕ ПРОСТРАНСТВО</span><h2>${esc(S.user_name || p.name || "Твой профиль")}</h2><p>${S.has_profile ? (p.goal === "lose" ? "Снижение веса" : p.goal === "gain" ? "Набор массы" : "Поддержание формы") : "Настрой свой путь к балансу"}</p></div>
-              <span class="profile-command-plan ${isPro ? "premium" : ""}">${isPro ? "✦ PRO" : "FREE"}</span>
-            </div>
-            <div class="profile-command-stats"><div><b>${num(S.streak)}</b><span>дней подряд</span></div><div><b>${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
-          </section>
           <div class="card-emerald profile-hero">
             <div class="row profile-identity">
-              <div>
-                <h2 class="title">${esc(S.user_name || p.name || "Профиль")}</h2>
-                <p class="sub">${isPro ? `Подписка SnapEat Pro · осталось <b>${proDaysLeft} дн.</b> (до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")})` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
+              <div class="profile-main-avatar">
+                \${profileAvatar ? \`<img src="\${esc(profileAvatar)}" alt="Аватар" referrerpolicy="no-referrer">\` : \`<span>\${esc(profileInitials || "S")}</span>\`}
               </div>
-              <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "👑 PRO" : "Free"}</span>
+              <div class="profile-main-heading">
+                <span class="profile-eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
+                <h2 class="title">Мой профиль</h2>
+                <p class="sub">\${isPro ? \`SnapEat Pro · ещё <b>\${proDaysLeft} дн.</b> · до \${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}\` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
+              </div>
+              <span class="pill \${isPro ? "pro" : "accent"}">\${isPro ? "👑 PRO" : "Free"}</span>
             </div>
-
+            <div class="profile-command-stats"><div><b>\${num(S.streak)}</b><span>дней подряд</span></div><div><b>\${num((S.gamification || {}).records && S.gamification.records.diary_days)}</b><span>дней в дневнике</span></div><div><b>\${num((S.gamification || {}).level && S.gamification.level.level, 1)}</b><span>уровень</span></div></div>
             ${renderGoalChartCard(p, false)}
 
             <div class="profile-setting-card weight-entry" style="margin-top:12px;background:var(--card2);border:1px solid var(--border);border-radius:16px;padding:11px 12px;">
