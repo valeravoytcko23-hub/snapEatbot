@@ -340,14 +340,15 @@ def _get_pool() -> ConnectionPool:
         if _pool is None or _pool.closed:
             _pool = ConnectionPool(
                 conninfo=DATABASE_URL,
-                min_size=1,
+                # Do not keep a minimum idle SSL socket alive indefinitely on
+                # free Postgres plans; the provider may close it while the app sleeps.
+                min_size=0,
                 max_size=max(2, min(10, int(os.getenv("DB_POOL_MAX_SIZE", "5")))),
-                # Validate connections on checkout and recycle idle/old sockets.
-                # This avoids handing Neon/PostgreSQL SSL connections back after
-                # the server or network has already closed them.
+                timeout=8,
+                max_waiting=20,
                 check=ConnectionPool.check_connection,
-                max_lifetime=1800,
-                max_idle=300,
+                max_lifetime=900,
+                max_idle=180,
                 reconnect_timeout=15,
                 num_workers=2,
                 open=True,
