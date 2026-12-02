@@ -43,9 +43,9 @@ class PremiumComparisonTests(unittest.TestCase):
         self.assertIn('item.id === "sub_30d"', paywall)
 
     def test_pro_limits_are_read_from_backend_state(self):
-        self.assertIn('"pro_daily_limit": PRO_LIMIT', self.backend)
-        self.assertIn('"pro_monthly_cap": PRO_MONTHLY_REQUEST_CAP', self.backend)
-        self.assertIn('"effective_pro_monthly_cap": global_pro_month_cap', self.backend)
+        self.assertIn('"pro_daily_limit": pro_daily_limit', self.backend)
+        self.assertIn('"pro_monthly_cap": global_pro_month_cap', self.backend)
+        self.assertIn('global_pro_month_cap = _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP)', self.backend)
         self.assertIn('global_pro_month_cap = _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP)', self.backend)
 
 
