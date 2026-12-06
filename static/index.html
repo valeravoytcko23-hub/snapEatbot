@@ -1490,11 +1490,14 @@
       const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
       if (initData) headers["X-Init-Data"] = initData;
 
+      const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 60000;
+      const fetchOpts = Object.assign({}, opts);
+      delete fetchOpts.timeoutMs;
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const tid = ctrl ? setTimeout(() => ctrl.abort(), 60000) : null;
+      const tid = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
       let res;
       try {
-        res = await fetch(url.toString(), Object.assign({}, opts, {
+        res = await fetch(url.toString(), Object.assign({}, fetchOpts, {
           headers,
           signal: ctrl ? ctrl.signal : undefined
         }));
@@ -2394,6 +2397,7 @@
                 <button class="btn" id="btnAiRun" style="margin-top:12px;" onclick="runAiAnalyze()">
                   ${LABEL_MODE ? "🏷️ Считать этикетку через ИИ" : "✨ Рассчитать КБЖУ через ИИ"}
                 </button>
+                <div id="aiStatus" class="sub" role="status" aria-live="polite" style="margin-top:8px;min-height:18px;"></div>
 
                 <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
                   <label>🔎 Быстро найти продукт по штрихкоду</label>
@@ -3131,16 +3135,39 @@
         || null;
       if (!text && !file) return toast("Введите описание или снимите/выберите фото");
       const btn = document.getElementById("btnAiRun");
-      if (btn) btn.disabled = true;
+      const status = document.getElementById("aiStatus");
+      const setStatus = (message) => { if (status) status.textContent = message; };
+      const originalLabel = btn ? btn.textContent : "";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "⏳ Подключаем ИИ…";
+      }
       try {
+        setStatus("Связываемся с ИИ. Первый запуск после простоя может занять немного больше времени…");
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
         AI_PREVIEW_SRC = image ? "photo" : "text";
-        const res = await api("/api/ai", {
-          method: "POST",
-          body: JSON.stringify({ text, image, label_mode: LABEL_MODE })
-        });
-        AI_PREVIEW = (Array.isArray(res.items) ? res.items : []).map(item => {
+        let res = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await api("/api/ai", {
+              method: "POST",
+              timeoutMs: 110000,
+              body: JSON.stringify({ text, image, label_mode: LABEL_MODE })
+            });
+            break;
+          } catch (err) {
+            const retryable = [0, 502, 503, 504].includes(Number(err && err.status));
+            if (attempt === 0 && retryable) {
+              setStatus("ИИ ещё запускается или временно недоступен. Повторяем запрос…");
+              if (btn) btn.textContent = "⏳ Повторяем подключение…";
+              await new Promise(resolve => setTimeout(resolve, 2500));
+              continue;
+            }
+            throw err;
+          }
+        }
+        AI_PREVIEW = (Array.isArray(res && res.items) ? res.items : []).map(item => {
           const g = Math.max(1, num(item.grams, 100));
           return {
             ...item,
@@ -3154,14 +3181,19 @@
           };
         });
         window._AI_SELECTED_FILE = null;
+        setStatus("");
         if (!AI_PREVIEW.length) toast("ИИ не распознал позиции");
         else haptic("success");
         render();
       } catch (e) {
         haptic("error");
-        toast(e.message);
+        setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
+        toast("ИИ временно недоступен. Попробуйте ещё раз.");
       } finally {
-        if (btn) btn.disabled = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = originalLabel;
+        }
       }
     }
 
