@@ -1548,13 +1548,28 @@ async def _call_relay_ask(
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 60.0), connect=5.0)) as cl:
-        try:
-            r = await cl.post(endpoint, headers=headers, json=payload)
-        except Exception as e:
-            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-            await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
-            raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 90.0), connect=20.0)) as cl:
+        r = None
+        for attempt in range(2):
+            try:
+                r = await cl.post(endpoint, headers=headers, json=payload)
+                if r.status_code in (502, 503, 504) and attempt == 0:
+                    log.warning("AI Relay returned transient HTTP %s; retrying once", r.status_code)
+                    await asyncio.sleep(1.0)
+                    continue
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                if attempt == 0:
+                    log.warning("AI Relay connection failed (%s); retrying once", type(e).__name__)
+                    await asyncio.sleep(1.0)
+                    continue
+                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+                await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+                raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
+            except Exception as e:
+                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+                await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+                raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
         if r.status_code >= 400:
             err_snippet = _err(r.text[:240])
             task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
