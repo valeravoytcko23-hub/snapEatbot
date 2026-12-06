@@ -3963,15 +3963,21 @@ async def on_text_food_msg(m: Message):
 
 async def _ping_self():
     keepalive_url = (os.getenv("KEEPALIVE_URL") or "").strip() or (f"{BASE_URL}/health" if BASE_URL else "")
-    if not keepalive_url:
-        return
-    try:
-        async with httpx.AsyncClient(timeout=15) as cl:
-            r = await cl.get(keepalive_url)
-            if r.status_code >= 400:
-                log.warning("Keepalive ping returned %s for %s", r.status_code, keepalive_url)
-    except Exception as e:
-        log.warning("Keepalive ping failed: %s", _err(e))
+    targets = [("SnapEat", keepalive_url)]
+    relay_ask_url = _normalize_relay_ask_url(AI_RELAY_URL)
+    if relay_ask_url:
+        relay_health_url = relay_ask_url.rsplit("/v1/ask", 1)[0] + "/health"
+        targets.append(("AI Relay", relay_health_url))
+    async with httpx.AsyncClient(timeout=15) as cl:
+        for service_name, target_url in targets:
+            if not target_url:
+                continue
+            try:
+                r = await cl.get(target_url)
+                if r.status_code >= 400:
+                    log.warning("Keepalive ping returned %s for %s", r.status_code, service_name)
+            except Exception as e:
+                log.warning("Keepalive ping failed for %s: %s", service_name, _err(e))
 
 
 async def _run_periodic_backup(now_s: int):
@@ -4116,6 +4122,8 @@ async def reminder_loop():
     global _last_health_alert_ts
     keepalive_enabled = (os.getenv("KEEPALIVE_ENABLED", "1") or "1").strip().lower() not in ("0", "false", "no", "off")
     last_prune_ts = 0
+    if keepalive_enabled:
+        await _ping_self()
     while True:
         await asyncio.sleep(600)
         now_s = int(time.time())
