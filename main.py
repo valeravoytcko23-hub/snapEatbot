@@ -1630,13 +1630,21 @@ async def _call_openai_compatible(
             b64 = p["inline_data"]["data"]
             content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
 
+    # OpenAI-compatible text-only chat endpoints expect a string. Vision
+    # endpoints receive the multimodal content array.
+    user_content = content if has_image else "\n".join(
+        str(part.get("text") or "") for part in parts if "text" in part
+    ).strip()
+    if not user_content:
+        raise RuntimeError(f"{provider_name}: пустой пользовательский prompt")
+
     payload: dict = {
         "model": model,
         "temperature": temp,
         "max_tokens": max(64, min(8192, int(max_tokens))),
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": content},
+            {"role": "user", "content": user_content},
         ],
     }
     if "groq" in provider_name.lower() and model.startswith("openai/gpt-oss"):
@@ -1736,7 +1744,8 @@ def _free_fallback_targets(has_image: bool = False) -> list[tuple[str, str, str,
     for label, key, url, models in FREE_SLOTS:
         for m in models:
             targets.append((label, key, url, m))
-    if GROQ_API_KEY and GROQ_BASE_URL and GROQ_MODELS:
+    # Groq GPT-OSS models are text-only; do not send image_url content to them.
+    if not has_image and GROQ_API_KEY and GROQ_BASE_URL and GROQ_MODELS:
         for m in GROQ_MODELS:
             targets.append(("Groq", GROQ_API_KEY, GROQ_BASE_URL, m))
     if not PROXYAPI_PRIORITY:
