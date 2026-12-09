@@ -155,6 +155,12 @@ AI_RELAY_MODELS = [
 AI_RELAY_TEXT_MODEL = (os.getenv("AI_RELAY_TEXT_MODEL") or PROXYAPI_TEXT_MODEL).strip()
 AI_RELAY_VISION_MODEL = (os.getenv("AI_RELAY_VISION_MODEL") or PROXYAPI_VISION_MODEL).strip()
 AI_RELAY_HEADER = (os.getenv("AI_RELAY_HEADER") or "X-Relay-Secret").strip()
+# A configured Relay is the primary route by default. Legacy PROXYAPI_PRIORITY
+# remains relevant only when Relay is not configured/explicitly disabled.
+AI_RELAY_PRIMARY = (
+    (os.getenv("AI_RELAY_PRIMARY") or ("1" if AI_RELAY_URL and RELAY_SECRET else "0"))
+    .strip().lower() in ("1", "true", "yes", "on")
+) and bool(AI_RELAY_URL and RELAY_SECRET)
 
 AI_CONCURRENCY = max(1, min(8, int(os.getenv("AI_CONCURRENCY", "3"))))
 AI_CACHE_TTL = max(60, int(os.getenv("AI_CACHE_TTL", "172800")))
@@ -786,6 +792,25 @@ def init_db():
     run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_uid_ts ON ai_usage(uid, ts DESC)")
+    # Persistent shared product catalogue: barcode hits survive app restarts and
+    # are reused across all users instead of relying only on the process cache.
+    run("""CREATE TABLE IF NOT EXISTS food_products(
+        id BIGSERIAL PRIMARY KEY,
+        barcode VARCHAR(14) UNIQUE,
+        name VARCHAR(160) NOT NULL,
+        brand VARCHAR(120) DEFAULT '',
+        quantity VARCHAR(100) DEFAULT '',
+        kcal_100 DOUBLE PRECISION NOT NULL DEFAULT 0,
+        p_100 DOUBLE PRECISION NOT NULL DEFAULT 0,
+        f_100 DOUBLE PRECISION NOT NULL DEFAULT 0,
+        c_100 DOUBLE PRECISION NOT NULL DEFAULT 0,
+        source VARCHAR(40) NOT NULL DEFAULT 'unknown',
+        verified INT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_food_products_name ON food_products(LOWER(name))")
+    run("CREATE INDEX IF NOT EXISTS ix_food_products_updated ON food_products(updated_at DESC)")
     run("""CREATE TABLE IF NOT EXISTS broadcast_campaigns(
         job_id VARCHAR(24) PRIMARY KEY,
         admin_id BIGINT NOT NULL,
@@ -1723,7 +1748,7 @@ async def _call_openai_compatible(
 
 
 def _relay_targets() -> list[tuple[str, str, str, str]]:
-    if not AI_RELAY_URL:
+    if not AI_RELAY_URL or not RELAY_SECRET or not AI_RELAY_PRIMARY:
         return []
     # Model fallback belongs to the Relay service; avoid repeating the same chain in the bot.
     primary_model = AI_RELAY_MODELS[0] if AI_RELAY_MODELS else ""
@@ -1748,7 +1773,7 @@ def _free_fallback_targets(has_image: bool = False) -> list[tuple[str, str, str,
     if not has_image and GROQ_API_KEY and GROQ_BASE_URL and GROQ_MODELS:
         for m in GROQ_MODELS:
             targets.append(("Groq", GROQ_API_KEY, GROQ_BASE_URL, m))
-    if not PROXYAPI_PRIORITY:
+    if AI_RELAY_PRIMARY or not PROXYAPI_PRIORITY:
         targets.extend(_proxyapi_targets(has_image))
     return targets
 
@@ -1976,7 +2001,7 @@ async def _call_gemini_raw_impl(
     max_tokens: int = 900,
 ) -> str:
     has_image = any("inline_data" in part for part in parts)
-    proxy_targets = _proxyapi_targets(has_image) if PROXYAPI_PRIORITY else []
+    proxy_targets = _proxyapi_targets(has_image) if (PROXYAPI_PRIORITY and not AI_RELAY_PRIMARY) else []
     relay_targets = _relay_targets()
     free_targets = _free_fallback_targets(has_image)
     has_any_fallback = bool(relay_targets or free_targets or OPENAI_API_KEY or proxy_targets or GROQ_API_KEY)
@@ -1991,7 +2016,7 @@ async def _call_gemini_raw_impl(
     started_at = time.monotonic()
 
     # Keep the optional relay only when it is explicitly configured as the primary route.
-    if relay_targets and not PROXYAPI_PRIORITY:
+    if relay_targets and AI_RELAY_PRIMARY:
         try:
             return await _call_relay_chain(
                 system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 60.0), max_tokens=max_tokens
@@ -4495,6 +4520,30 @@ async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Head
     cached = _cache_get(cache_key)
     if cached is not None:
         return json.loads(json.dumps(cached))
+    # Durable DB cache first; this avoids repeated external calls and works
+    # even when Open Food Facts is temporarily unavailable.
+    try:
+        stored = await arun(
+            "SELECT name,brand,quantity,kcal_100,p_100,f_100,c_100,source FROM food_products WHERE barcode=?",
+            (code,),
+        )
+        if stored:
+            row = stored[0]
+            cached_item = _normalize_ai_item({
+                "name": row["name"], "grams": 100, "kcal": row["kcal_100"],
+                "p": row["p_100"], "f": row["f_100"], "c": row["c_100"],
+            })
+            if cached_item:
+                cached_item["brand"] = row.get("brand") or ""
+                cached_item["quantity"] = row.get("quantity") or ""
+                cached_item["source"] = row.get("source") or "SnapEat"
+                result = {"item": cached_item, "source": cached_item["source"],
+                          "warning": "Значения сохранены в базе SnapEat. Сверьте с упаковкой."}
+                _cache_set(cache_key, result)
+                return result
+    except Exception as exc:
+        log.warning("Product catalogue lookup unavailable: %s", _err(exc))
+
     url = f"https://world.openfoodfacts.org/api/v2/product/{code}.json"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0), headers={"User-Agent": "SnapEat/1.0 (nutrition diary)"}) as client:
@@ -4533,6 +4582,25 @@ async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Head
     item["quantity"] = str(product.get("quantity") or "")[:80]
     item["source"] = "Open Food Facts"
     result = {"item": item, "source": "Open Food Facts", "warning": "Значения взяты из открытой базы и могут быть неполными. Сверьте с упаковкой."}
+    # Store only products with usable nutrition data. Barcode is unique so
+    # concurrent lookups safely converge on one catalogue row.
+    try:
+        await arun(
+            """INSERT INTO food_products(
+                barcode,name,brand,quantity,kcal_100,p_100,f_100,c_100,source,verified,created_at,updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,0,?,?)
+            ON CONFLICT(barcode) DO UPDATE SET
+                name=EXCLUDED.name, brand=EXCLUDED.brand, quantity=EXCLUDED.quantity,
+                kcal_100=EXCLUDED.kcal_100, p_100=EXCLUDED.p_100,
+                f_100=EXCLUDED.f_100, c_100=EXCLUDED.c_100,
+                source=EXCLUDED.source, updated_at=EXCLUDED.updated_at""",
+            (code, item["name"], item.get("brand", ""), item.get("quantity", ""),
+             float(item.get("kcal") or 0), float(item.get("p") or 0),
+             float(item.get("f") or 0), float(item.get("c") or 0),
+             "Open Food Facts", int(time.time()), int(time.time())),
+        )
+    except Exception as exc:
+        log.warning("Product catalogue write skipped: %s", _err(exc))
     _cache_set(cache_key, result)
     return result
 
