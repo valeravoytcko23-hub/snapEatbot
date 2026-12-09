@@ -1604,38 +1604,37 @@ async def _call_relay_ask(
         await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
         raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
     if r.status_code >= 400:
-            err_snippet = _err(r.text[:240])
-            task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-            await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
-            await adb_log(
-                "WARNING",
-                "ai_relay_http_err",
-                f"AI Relay {r.status_code} ({'vision' if img_b64 else 'text'}): {err_snippet}",
-            )
-            raise RuntimeError(f"AI Relay {r.status_code}: {err_snippet}")
-
-        try:
-            data = r.json()
-        except Exception:
-            raise RuntimeError("AI Relay вернул некорректный JSON")
-        answer = (data.get("answer") or "").strip()
-        if not answer:
-            raise RuntimeError("AI Relay вернул пустой ответ")
-        resp_model = str(data.get("model") or used_model)
-        usage = data.get("usage") or {}
-        log.info(
-            "AI Relay usage model=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s",
-            resp_model,
-            usage.get("prompt_tokens"),
-            usage.get("completion_tokens"),
-            usage.get("total_tokens"),
+        err_snippet = _err(r.text[:240])
+        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+        await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+        await adb_log(
+            "WARNING",
+            "ai_relay_http_err",
+            f"AI Relay {r.status_code} ({'vision' if img_b64 else 'text'}): {err_snippet}",
         )
-        mode = "vision" if img_b64 else "text"
-        _record_ai_success("AI Relay", resp_model, mode)
-        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-        await _record_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
-        return answer
+        raise RuntimeError(f"AI Relay {r.status_code}: {err_snippet}")
 
+    try:
+        data = r.json()
+    except Exception:
+        raise RuntimeError("AI Relay вернул некорректный JSON")
+    answer = (data.get("answer") or "").strip()
+    if not answer:
+        raise RuntimeError("AI Relay вернул пустой ответ")
+    resp_model = str(data.get("model") or used_model)
+    usage = data.get("usage") or {}
+    log.info(
+        "AI Relay usage model=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s",
+        resp_model,
+        usage.get("prompt_tokens"),
+        usage.get("completion_tokens"),
+        usage.get("total_tokens"),
+    )
+    mode = "vision" if img_b64 else "text"
+    _record_ai_success("AI Relay", resp_model, mode)
+    task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
+    await _record_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
+    return answer
 async def _call_openai_compatible(
     url: str,
     api_key: str,
