@@ -1799,6 +1799,8 @@ async def _call_relay_chain(
     relay_list = _relay_targets()
     if not relay_list:
         raise RuntimeError("AI_RELAY_URL не задан")
+    if _is_provider_on_cooldown("AI Relay:primary"):
+        raise RuntimeError("AI Relay временно пропущен после ошибки соединения; используется быстрый резерв")
     has_image = any("inline_data" in p for p in parts)
     task_model = str(_get_admin_setting("vision_model" if has_image else "text_model", AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL) or (AI_RELAY_VISION_MODEL if has_image else AI_RELAY_TEXT_MODEL))[:120]
     errs = []
@@ -2027,15 +2029,22 @@ async def _call_gemini_raw_impl(
     started_at = time.monotonic()
 
     # Keep the optional relay only when it is explicitly configured as the primary route.
-    if relay_targets and AI_RELAY_PRIMARY:
+    if relay_targets and AI_RELAY_PRIMARY and not _is_provider_on_cooldown("AI Relay:primary"):
         try:
-            return await _call_relay_chain(
+            relay_answer = await _call_relay_chain(
                 system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 60.0), max_tokens=max_tokens
             )
+            _ai_cooldowns.pop("AI Relay:primary", None)
+            return relay_answer
         except Exception as exc:
+            # A broken upstream connection should not add multiple seconds to every
+            # user's request. Briefly bypass Relay and use the independent fast routes.
+            _set_provider_cooldown("AI Relay:primary", 60)
             primary_err = f"AI Relay: {_err(exc)}"
             last_err = primary_err
-            log.warning("AI Relay failed: %s", _err(exc))
+            log.warning("AI Relay failed; cooling down primary route for 60s: %s", _err(exc))
+    elif relay_targets and AI_RELAY_PRIMARY:
+        log.info("Skipping AI Relay during connection cooldown; trying fast fallback routes")
 
     # Hedge the two fastest text routes. Groq GPT-OSS 20B is very fast and low-cost;
     # Gemini Flash-Lite remains the independent fallback. Only valid JSON can win.
