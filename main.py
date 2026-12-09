@@ -1575,18 +1575,18 @@ async def _call_relay_ask(
     # Sign the exact bytes sent over the wire. Relay verifies timestamp, nonce,
     # and body hash, preventing forged requests and replay within the time window.
     body_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    relay_timestamp = str(int(time.time()))
-    relay_nonce = uuid.uuid4().hex
-    signed_message = f"{relay_timestamp}\\n{relay_nonce}\\n{hashlib.sha256(body_bytes).hexdigest()}".encode("utf-8")
-    headers["X-Relay-Timestamp"] = relay_timestamp
-    headers["X-Relay-Nonce"] = relay_nonce
-    headers["X-Relay-Signature"] = hmac.new(RELAY_SECRET.encode("utf-8"), signed_message, hashlib.sha256).hexdigest()
-
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
     started_at = time.monotonic()
     async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 90.0), connect=20.0)) as cl:
         r = None
         for attempt in range(2):
+            # Each retry gets a fresh nonce to avoid the replay guard rejecting it.
+            relay_timestamp = str(int(time.time()))
+            relay_nonce = uuid.uuid4().hex
+            signed_message = f"{relay_timestamp}\\n{relay_nonce}\\n{hashlib.sha256(body_bytes).hexdigest()}".encode("utf-8")
+            headers["X-Relay-Timestamp"] = relay_timestamp
+            headers["X-Relay-Nonce"] = relay_nonce
+            headers["X-Relay-Signature"] = hmac.new(RELAY_SECRET.encode("utf-8"), signed_message, hashlib.sha256).hexdigest()
             try:
                 r = await cl.post(endpoint, headers=headers, content=body_bytes)
                 if r.status_code in (502, 503, 504) and attempt == 0:
