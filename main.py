@@ -1565,11 +1565,22 @@ async def _call_relay_ask(
         payload["image_mime"] = img_mime
 
     headers = {"Content-Type": "application/json"}
-    if RELAY_SECRET:
-        hdr_name = AI_RELAY_HEADER or "X-Relay-Secret"
-        headers[hdr_name] = RELAY_SECRET
-        if hdr_name.lower() != "authorization":
-            headers["Authorization"] = f"Bearer {RELAY_SECRET}"
+    if not RELAY_SECRET:
+        raise RuntimeError("AI Relay: RELAY_SECRET не задан")
+    hdr_name = AI_RELAY_HEADER or "X-Relay-Secret"
+    headers[hdr_name] = RELAY_SECRET
+    if hdr_name.lower() != "authorization":
+        headers["Authorization"] = f"Bearer {RELAY_SECRET}"
+
+    # Sign the exact bytes sent over the wire. Relay verifies timestamp, nonce,
+    # and body hash, preventing forged requests and replay within the time window.
+    body_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    relay_timestamp = str(int(time.time()))
+    relay_nonce = uuid.uuid4().hex
+    signed_message = f"{relay_timestamp}\\n{relay_nonce}\\n{hashlib.sha256(body_bytes).hexdigest()}".encode("utf-8")
+    headers["X-Relay-Timestamp"] = relay_timestamp
+    headers["X-Relay-Nonce"] = relay_nonce
+    headers["X-Relay-Signature"] = hmac.new(RELAY_SECRET.encode("utf-8"), signed_message, hashlib.sha256).hexdigest()
 
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
     started_at = time.monotonic()
@@ -1577,7 +1588,7 @@ async def _call_relay_ask(
         r = None
         for attempt in range(2):
             try:
-                r = await cl.post(endpoint, headers=headers, json=payload)
+                r = await cl.post(endpoint, headers=headers, content=body_bytes)
                 if r.status_code in (502, 503, 504) and attempt == 0:
                     log.warning("AI Relay returned transient HTTP %s; retrying once", r.status_code)
                     await asyncio.sleep(1.0)
