@@ -282,6 +282,9 @@ _ALL_SECRETS = tuple(
 )
 
 _ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
+# Reuse one keep-alive HTTP pool for Relay calls instead of opening a new TCP/TLS
+# connection for every meal analysis.
+_relay_http_client: httpx.AsyncClient | None = None
 _ai_cache: dict[str, tuple[float, object]] = {}
 _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
@@ -1577,36 +1580,30 @@ async def _call_relay_ask(
     body_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     used_model = model or (AI_RELAY_MODELS[0] if AI_RELAY_MODELS else "default")
     started_at = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(min(float(timeout_sec), 90.0), connect=20.0)) as cl:
-        r = None
-        for attempt in range(2):
-            # Each retry gets a fresh nonce to avoid the replay guard rejecting it.
-            relay_timestamp = str(int(time.time()))
-            relay_nonce = uuid.uuid4().hex
-            signed_message = f"{relay_timestamp}\\n{relay_nonce}\\n{hashlib.sha256(body_bytes).hexdigest()}".encode("utf-8")
-            headers["X-Relay-Timestamp"] = relay_timestamp
-            headers["X-Relay-Nonce"] = relay_nonce
-            headers["X-Relay-Signature"] = hmac.new(RELAY_SECRET.encode("utf-8"), signed_message, hashlib.sha256).hexdigest()
-            try:
-                r = await cl.post(endpoint, headers=headers, content=body_bytes)
-                if r.status_code in (502, 503, 504) and attempt == 0:
-                    log.warning("AI Relay returned transient HTTP %s; retrying once", r.status_code)
-                    await asyncio.sleep(1.0)
-                    continue
-                break
-            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-                if attempt == 0:
-                    log.warning("AI Relay connection failed (%s); retrying once", type(e).__name__)
-                    await asyncio.sleep(1.0)
-                    continue
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-                await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
-                raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
-            except Exception as e:
-                task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-                await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
-                raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
-        if r.status_code >= 400:
+    cl = _relay_http_client
+    if cl is None:
+        raise RuntimeError("AI Relay HTTP pool is not initialized")
+    # The Relay itself handles model fallbacks. Repeating the same request here
+    # only adds latency and can duplicate upstream work, so one bounded attempt
+    # falls through to the independent Gemini/Groq routes on failure.
+    relay_timestamp = str(int(time.time()))
+    relay_nonce = uuid.uuid4().hex
+    signed_message = f"{relay_timestamp}\\n{relay_nonce}\\n{hashlib.sha256(body_bytes).hexdigest()}".encode("utf-8")
+    headers["X-Relay-Timestamp"] = relay_timestamp
+    headers["X-Relay-Nonce"] = relay_nonce
+    headers["X-Relay-Signature"] = hmac.new(RELAY_SECRET.encode("utf-8"), signed_message, hashlib.sha256).hexdigest()
+    try:
+        r = await cl.post(
+            endpoint,
+            headers=headers,
+            content=body_bytes,
+            timeout=httpx.Timeout(min(float(timeout_sec), 60.0), connect=3.0),
+        )
+    except Exception as e:
+        task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
+        await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+        raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
+    if r.status_code >= 400:
             err_snippet = _err(r.text[:240])
             task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
             await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
@@ -2448,7 +2445,10 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
                 parsed_item["_needs_clarification"] = needs_clarification
             if not parsed and not prepared_img:
                 parsed = _local_food_fallback(text)
-            _cache_set(cache_key, parsed)
+            # Cache only usable results; an empty/uncertain parse must be
+            # retryable after the user clarifies the food or uploads a better photo.
+            if parsed:
+                _cache_set(cache_key, parsed)
             return parsed
         except Exception as e:
             local_items = _local_food_fallback(text) if not prepared_img else []
@@ -4257,7 +4257,11 @@ async def broadcast_scheduler():
 
 @asynccontextmanager
 async def lifespan(app):
-    global BOT_USERNAME
+    global BOT_USERNAME, _relay_http_client
+    _relay_http_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=3.0),
+        limits=httpx.Limits(max_connections=24, max_keepalive_connections=12, keepalive_expiry=30.0),
+    )
     log.info("Initializing PostgreSQL schema")
     await asyncio.to_thread(ensure_db_ready, 3, 1.0)
     log.info("PostgreSQL schema ready")
@@ -4294,6 +4298,9 @@ async def lifespan(app):
         broadcast_task.cancel()
         await asyncio.gather(cleanup_task, task, broadcast_task, return_exceptions=True)
         _close_pool()
+        if _relay_http_client is not None:
+            await _relay_http_client.aclose()
+            _relay_http_client = None
         await bot.session.close()
 
 
