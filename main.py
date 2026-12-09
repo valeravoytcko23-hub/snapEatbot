@@ -4523,7 +4523,7 @@ async def create_support_request(r: SupportRequestCreate, init_data: str = "", x
 async def product_search(q: str = "", init_data: str = "", x_init_data: str = Header(default="")):
     """Search foods the current user has already logged; no AI request is made."""
     tu = auth(x_init_data or init_data)
-    query = re.sub(r"\\s+", " ", (q or "").strip())[:80]
+    query = re.sub(r"\s+", " ", (q or "").strip())[:80]
     if len(query) < 2:
         return {"items": []}
     rows = await arun(
