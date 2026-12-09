@@ -4519,6 +4519,37 @@ async def create_support_request(r: SupportRequestCreate, init_data: str = "", x
     return {"ok": True}
 
 
+@app.get("/api/products/search")
+async def product_search(q: str = "", init_data: str = "", x_init_data: str = Header(default="")):
+    """Search foods the current user has already logged; no AI request is made."""
+    tu = auth(x_init_data or init_data)
+    query = re.sub(r"\\s+", " ", (q or "").strip())[:80]
+    if len(query) < 2:
+        return {"items": []}
+    rows = await arun(
+        """SELECT name,
+                  AVG(kcal * 100.0 / NULLIF(grams, 0)) AS kcal_100,
+                  AVG(p * 100.0 / NULLIF(grams, 0)) AS p_100,
+                  AVG(f * 100.0 / NULLIF(grams, 0)) AS f_100,
+                  AVG(c * 100.0 / NULLIF(grams, 0)) AS c_100,
+                  COUNT(*) AS uses
+           FROM entries
+           WHERE uid=? AND grams > 0 AND name ILIKE ?
+           GROUP BY name
+           ORDER BY uses DESC, name ASC
+           LIMIT 12""",
+        (tu["id"], f"%{query}%"),
+    )
+    return {"items": [
+        {"name": row["name"], "kcal_100": round(float(row["kcal_100"] or 0), 1),
+         "p_100": round(float(row["p_100"] or 0), 1),
+         "f_100": round(float(row["f_100"] or 0), 1),
+         "c_100": round(float(row["c_100"] or 0), 1),
+         "uses": int(row["uses"] or 0), "source": "diary_history"}
+        for row in rows
+    ]}
+
+
 @app.get("/api/barcode/{code}")
 async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
