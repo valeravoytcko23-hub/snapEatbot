@@ -5132,6 +5132,8 @@ def _activate_meal_plan(uid: int, plan_id: str, restore: bool = False) -> dict:
                 raise HTTPException(409, "Этот рацион нельзя подтвердить в текущем состоянии")
             if row["status"] == "current":
                 return dict(row)
+            if restore:
+                cur.execute(_pg_sql("DELETE FROM meal_plans WHERE uid=? AND status='draft'"), (uid,))
             cur.execute(_pg_sql("UPDATE meal_plans SET status='archived' WHERE uid=? AND status='current'"), (uid,))
             cur.execute(_pg_sql("UPDATE meal_plans SET status='current',confirmed_at=? WHERE id=? AND uid=?"), (now_ts, plan_id, uid))
             cur.execute(_pg_sql("SELECT id,plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=?"), (plan_id, uid))
@@ -5257,7 +5259,7 @@ class MealPlanReplacementReq(BaseModel):
 @app.post("/api/meal-plans/{plan_id}/alternatives")
 async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
-    if not check_flood(tu["id"], "mealplan"):
+    if not check_flood(tu["id"], "mealplan_replace"):
         raise HTTPException(429, "Слишком частые запросы замен. Подождите немного.")
     rows = await arun("SELECT plan_type,status,plan_json,preferences FROM meal_plans WHERE id=? AND uid=?", (plan_id, tu["id"]))
     if not rows or rows[0]["status"] != "draft":
