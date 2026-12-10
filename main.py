@@ -5292,8 +5292,9 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
+    plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, r.prefs)
     updated_u = await asyncio.to_thread(get_user, u["id"])
-    return {**plan_data, "plan_source": mp_source, "ai": ai_status(updated_u)}
+    return {**plan_data, "plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source, "ai": ai_status(updated_u)}
 
 
 class WeeklyMealPlanReq(BaseModel):
@@ -5314,7 +5315,8 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     cached = _cache_get(cache_key)
     if cached is not None:
         cached_result = json.loads(json.dumps(cached))
-        cached_result["plan_source"] = "cache"
+        plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", cached_result, clean_prefs)
+        cached_result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": "cache"})
         return cached_result
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
     if not mp_source:
@@ -5333,7 +5335,8 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
                 raise HTTPException(502, "Не удалось безопасно учесть указанные аллергии. Попробуйте позже или уточните список исключений.") from exc
             result = _local_weekly_mealplan_fallback(targets)
             _cache_set(cache_key, result)
-        result["plan_source"] = mp_source
+        plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", result, clean_prefs)
+        result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
         return result
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
