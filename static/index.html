@@ -2154,6 +2154,31 @@
       } catch (e) { toast(e.message); }
     }
 
+
+    async function repeatPlanMeal(sourceDayIndex, mealIndex) {
+      if (!CURRENT_DRAFT_ID || !WEEK_MENU_DATA) return toast("Повтор доступен в черновике недельного меню");
+      const days = WEEK_MENU_DATA.days || [];
+      const html = '<h3 class="h3">Повторить блюдо</h3><p class="sub">В выбранный день заменится приём пищи того же типа. Остальные блюда останутся.</p>' +
+        days.map((d, idx) => idx === sourceDayIndex ? '' :
+          '<button class="btn secondary" style="width:100%;margin-top:7px;" onclick="applyRepeatPlanMeal(' + sourceDayIndex + ',' + mealIndex + ',' + idx + ')">' +
+          esc(d.day || ("День " + (idx + 1))) + '</button>').join("");
+      openSheet(html);
+    }
+
+    async function applyRepeatPlanMeal(sourceDayIndex, mealIndex, targetDayIndex) {
+      if (!CURRENT_DRAFT_ID) return toast("Черновик больше недоступен");
+      try {
+        const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/repeat", {
+          method: "POST", body: JSON.stringify({ source_day_index: sourceDayIndex, meal_index: mealIndex, target_day_index: targetDayIndex })
+        });
+        WEEK_MENU_DATA = res.data;
+        PREP_PLAN_DATA = null;
+        closeSheet();
+        render();
+        toast("Блюдо повторено в выбранный день");
+      } catch (e) { toast(e.message); }
+    }
+
     async function generateBatchPrep() {
       const planId = CURRENT_DRAFT_ID || ACTIVE_PLAN?.id;
       if (!planId || !WEEK_MENU_DATA) return toast("Сначала открой недельный рацион");
@@ -2703,7 +2728,7 @@
                     <div class="row"><b>${esc(d.day)}</b><span class="sub">${Math.round(num(d.totals?.kcal))} ккал</span></div>
                     ${(d.meals || []).map((m, mi) => `
                       <div style="margin-top:8px;">
-                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div>
+                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm secondary" onclick="repeatPlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Повторить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div>
                         ${(m.items || []).map((i, ii) => `<div class="row-tight" style="justify-content:space-between;margin-top:4px;"><div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div><button class="btn sm secondary" onclick="replacePlanIngredient(${di},${mi},${ii})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>↔</button></div>`).join("")}
                       </div>
                     `).join("")}
