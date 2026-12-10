@@ -2599,7 +2599,7 @@
                     <div class="row"><b>${esc(d.day)}</b><span class="sub">${Math.round(num(d.totals?.kcal))} ккал</span></div>
                     ${(d.meals || []).map((m, mi) => `
                       <div style="margin-top:8px;">
-                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(0,${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div></div>
+                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div>
                         ${(m.items || []).map(i => `<div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div>`).join("")}
                       </div>
                     `).join("")}
@@ -2620,7 +2620,7 @@
                   <div class="tariff">
                     <div class="row">
                       <b>${esc(m.title || mealLabel(m.meal))}</b>
-                      <button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button>
+                      <div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(0,${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div>
                     </div>
                     ${(m.items || []).map(i => `<div class="meal-meta" style="margin-top:4px;">• ${esc(i.name)} (${Math.round(num(i.grams))}г) — ${Math.round(num(i.kcal))} ккал</div>`).join("")}
                   </div>
