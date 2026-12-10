@@ -5152,12 +5152,43 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
         for day in out.get("days") or []:
             meals = day.get("meals") or []
             day["totals"] = {k: round(sum(float(i.get(k) or 0) for m in meals for i in (m.get("items") or [])), 1) for k in ("kcal", "p", "f", "c")}
+            target = out.get("target") or {}
+            if target:
+                day["deviation_pct"] = {k: round((day["totals"][k] - float(target.get(k) or 0)) / max(float(target.get(k) or 1), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
+                day["kcal_deviation_pct"] = day["deviation_pct"]["kcal"]
+                day["needs_review"] = any(abs(v) > 25 for v in day["deviation_pct"].values())
             for meal in meals:
                 for item in meal.get("items") or []:
                     name = str(item.get("name") or "Продукт")
                     grocery[name] = round(grocery.get(name, 0) + float(item.get("grams") or 0), 1)
         out["grocery"] = [{"name": k, "grams": v} for k, v in sorted(grocery.items())]
     return out
+
+
+def _replace_meal_plan_draft(uid: int, plan_id: str, plan_type: str, day_index: int, meal_index: int, replacement: dict) -> dict:
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
+            row = cur.fetchone()
+            if not row or row["status"] != "draft":
+                raise HTTPException(409, "Черновик уже подтверждён или больше недоступен")
+            data = json.loads(row["plan_json"])
+            days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
+            if day_index >= len(days) or meal_index >= len(days[day_index].get("meals") or []):
+                raise HTTPException(404, "Приём пищи не найден")
+            old_meal = days[day_index]["meals"][meal_index]
+            days[day_index]["meals"][meal_index] = {
+                "meal": old_meal.get("meal", "snack"),
+                "title": str(replacement.get("title") or "Новое блюдо")[:60],
+                "items": replacement["items"],
+            }
+            if row["plan_type"] == "daily":
+                data["meals"] = days[0]["meals"]
+            data = _recalculate_meal_plan(data, row["plan_type"])
+            cur.execute(_pg_sql("UPDATE meal_plans SET plan_json=? WHERE id=? AND uid=? AND status='draft'"),
+                        (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, uid))
+            return data
+    return _run_in_conn(_op)
 
 
 @app.get("/api/meal-plans")
@@ -5270,32 +5301,15 @@ async def replace_meal_in_plan(plan_id: str, r: MealPlanReplacementReq, init_dat
     tu = auth(x_init_data or init_data)
     if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
         raise HTTPException(400, "Некорректный идентификатор рациона")
-    rows = await arun("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=?", (plan_id, tu["id"]))
-    if not rows or rows[0]["status"] != "draft":
-        raise HTTPException(404, "Черновик рациона не найден")
-    row = rows[0]
-    data = json.loads(row["plan_json"])
-    days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
-    if r.day_index >= len(days) or r.meal_index >= len(days[r.day_index].get("meals") or []):
-        raise HTTPException(404, "Приём пищи не найден")
     clean_items = [it.model_dump() for it in r.meal.items]
     user = await asyncio.to_thread(get_user, int(tu["id"]))
     blocked = _meal_plan_exclusion_terms(str(user.get("allergies") or ""))
     if any(term in item["name"].lower() for item in clean_items for term in blocked):
         raise HTTPException(400, "В выбранной замене есть продукт из списка исключений")
-    if not clean_items:
-        raise HTTPException(400, "В замене должны быть продукты")
-    old_meal = days[r.day_index]["meals"][r.meal_index]
-    days[r.day_index]["meals"][r.meal_index] = {
-        "meal": old_meal.get("meal", "snack"),
-        "title": r.meal.title,
-        "items": clean_items,
-    }
-    if row["plan_type"] == "daily":
-        data["meals"] = days[0]["meals"]
-    data = _recalculate_meal_plan(data, row["plan_type"])
-    await arun("UPDATE meal_plans SET plan_json=? WHERE id=? AND uid=? AND status='draft'",
-               (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, tu["id"]))
+    data = await asyncio.to_thread(
+        _replace_meal_plan_draft, int(tu["id"]), plan_id, "", r.day_index, r.meal_index,
+        {"title": r.meal.title, "items": clean_items},
+    )
     return {"ok": True, "data": data}
 
 
