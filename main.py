@@ -5300,7 +5300,11 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
-    plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, r.prefs)
+    try:
+        plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, r.prefs)
+    except BaseException:
+        await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+        raise
     updated_u = await asyncio.to_thread(get_user, u["id"])
     return {**plan_data, "plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source, "ai": ai_status(updated_u)}
 
