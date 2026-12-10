@@ -3404,7 +3404,12 @@
         const plans = Array.isArray(res.plans) ? res.plans : [];
         ACTIVE_PLAN = res.current || null;
         SAVED_PLAN_HISTORY = plans.filter(p => p.status === "archived");
-        if (!CURRENT_DRAFT_ID && ACTIVE_PLAN) {
+        const pendingDraft = res.draft || null;
+        if (pendingDraft) {
+          CURRENT_DRAFT_ID = pendingDraft.id;
+          if (pendingDraft.type === "weekly") { WEEK_MENU_DATA = pendingDraft.data; MEALPLAN_DATA = null; }
+          else { MEALPLAN_DATA = pendingDraft.data; WEEK_MENU_DATA = null; }
+        } else if (!CURRENT_DRAFT_ID && ACTIVE_PLAN) {
           if (ACTIVE_PLAN.type === "weekly") { WEEK_MENU_DATA = ACTIVE_PLAN.data; MEALPLAN_DATA = null; }
           else { MEALPLAN_DATA = ACTIVE_PLAN.data; WEEK_MENU_DATA = null; }
         }
