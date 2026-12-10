@@ -5660,6 +5660,8 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     if u.get("kcal") is None:
         raise HTTPException(400, "Сначала заполните профиль и расчёт КБЖУ")
     clean_prefs = re.sub(r"\s+", " ", r.prefs.strip())[:300]
+    pantry_rows = await arun("SELECT name,grams FROM user_pantry WHERE uid=? ORDER BY updated_at DESC LIMIT 20", (tu["id"],))
+    clean_prefs = _mealplan_preferences_with_pantry(clean_prefs, pantry_rows)
     targets = {k: int(u.get(k) or 0) for k in ("kcal", "p", "f", "c")}
     cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower(), "allergies": (u.get("allergies") or "").strip().lower()}, sort_keys=True).encode()).hexdigest()[:24]
     cached = _cache_get(cache_key)
