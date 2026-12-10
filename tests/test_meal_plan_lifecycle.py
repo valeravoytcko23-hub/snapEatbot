@@ -50,6 +50,43 @@ class MealPlanLifecycleTests(unittest.TestCase):
         self.assertIn("В выбранной замене есть продукт из списка исключений", self.backend)
         self.assertIn("def _replace_meal_plan_draft", self.backend)
 
+    def test_pantry_is_user_scoped_and_influences_generation_and_shopping(self):
+        self.assertIn("CREATE TABLE IF NOT EXISTS user_pantry", self.backend)
+        self.assertIn('@app.get("/api/pantry")', self.backend)
+        self.assertIn('@app.post("/api/pantry")', self.backend)
+        self.assertIn('@app.delete("/api/pantry/{item_id}")', self.backend)
+        self.assertIn("WHERE uid=?", self.backend)
+        self.assertIn("_mealplan_preferences_with_pantry", self.backend)
+        self.assertIn("renderShoppingList(WEEK_MENU_DATA.grocery || [])", self.frontend)
+        self.assertIn("Что есть дома", self.frontend)
+
+    def test_ingredient_replacement_uses_server_stored_ai_options(self):
+        self.assertIn('@app.post("/api/meal-plans/{plan_id}/ingredient-alternatives")', self.backend)
+        self.assertIn('@app.post("/api/meal-plans/{plan_id}/ingredient-replace")', self.backend)
+        self.assertIn("def _store_meal_plan_options", self.backend)
+        self.assertIn("def _apply_meal_plan_ingredient_option", self.backend)
+        self.assertIn("option_index: int = Field(ge=0, le=2)", self.backend)
+        self.assertIn("replacePlanIngredient(", self.frontend)
+
+    def test_full_meal_replacement_does_not_trust_browser_nutrition_payload(self):
+        self.assertIn("option_index: int = Field(ge=0, le=2)", self.backend)
+        self.assertIn("kind='meal'", self.backend)
+        self.assertIn("option_index: optionIndex", self.frontend)
+        self.assertNotIn("meal_index: mealIndex, meal", self.frontend)
+
+    def test_batch_cooking_is_ai_backed_and_persisted(self):
+        self.assertIn('@app.post("/api/meal-plans/{plan_id}/prep")', self.backend)
+        self.assertIn("def _save_meal_plan_prep", self.backend)
+        self.assertIn("await _call_gemini_raw", self.backend)
+        self.assertIn("generateBatchPrep()", self.frontend)
+        self.assertIn("renderBatchPrep()", self.frontend)
+
+    def test_weekly_cached_generation_still_consumes_quota(self):
+        weekly = self.backend[self.backend.index("async def ai_weekly_plan("):]
+        cached = weekly[weekly.index("if cached is not None:"):weekly.index("mp_source = await asyncio.to_thread(consume_mealplan_quota", weekly.index("if cached is not None:") + 1)]
+        self.assertIn("consume_mealplan_quota", cached)
+        self.assertIn("refund_mealplan_quota", cached)
+
     def test_pending_draft_is_restored_after_mini_app_reload(self):
         self.assertIn('res.draft || null', self.frontend)
         self.assertIn('CURRENT_DRAFT_ID = pendingDraft.id', self.frontend)
