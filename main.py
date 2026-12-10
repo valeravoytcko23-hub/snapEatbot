@@ -5135,7 +5135,7 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
 async def list_meal_plans(init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
     rows = await arun(
-        "SELECT id,plan_type,status,plan_json,created_at,confirmed_at FROM meal_plans WHERE uid=? AND status IN ('current','archived') ORDER BY CASE WHEN status='current' THEN 0 ELSE 1 END, created_at DESC LIMIT 12",
+        "SELECT id,plan_type,status,plan_json,created_at,confirmed_at FROM meal_plans WHERE uid=? AND status IN ('draft','current','archived') ORDER BY CASE WHEN status='draft' THEN 0 WHEN status='current' THEN 1 ELSE 2 END, created_at DESC LIMIT 13",
         (tu["id"],),
     )
     plans = []
@@ -5146,7 +5146,7 @@ async def list_meal_plans(init_data: str = "", x_init_data: str = Header(default
             payload = {}
         plans.append({"id": row["id"], "type": row["plan_type"], "status": row["status"], "data": payload,
                       "created_at": row["created_at"], "confirmed_at": row["confirmed_at"]})
-    return {"plans": plans, "current": next((p for p in plans if p["status"] == "current"), None)}
+    return {"plans": plans, "draft": next((p for p in plans if p["status"] == "draft"), None), "current": next((p for p in plans if p["status"] == "current"), None)}
 
 
 @app.post("/api/meal-plans/{plan_id}/confirm")
@@ -5293,6 +5293,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
                 "workouts_per_week": u.get("workouts_per_week"),
                 "workout_type": u.get("workout_type"),
                 "food_pref": u.get("food_pref"),
+                "allergies": u.get("allergies") or "",
             },
             use_ai=mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True),
         )
