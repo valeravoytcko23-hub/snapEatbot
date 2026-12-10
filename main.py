@@ -810,6 +810,28 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_meal_plans_uid_status ON meal_plans(uid, status, created_at DESC)")
     run("CREATE UNIQUE INDEX IF NOT EXISTS ux_meal_plans_one_current ON meal_plans(uid) WHERE status='current'")
     run("CREATE UNIQUE INDEX IF NOT EXISTS ux_meal_plans_one_draft ON meal_plans(uid) WHERE status='draft'")
+    run("""CREATE TABLE IF NOT EXISTS user_pantry(
+        id BIGSERIAL PRIMARY KEY,
+        uid BIGINT NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        name_key VARCHAR(120) NOT NULL,
+        grams DOUBLE PRECISION NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL,
+        UNIQUE(uid, name_key)
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_user_pantry_uid ON user_pantry(uid, name_key)")
+    run("""CREATE TABLE IF NOT EXISTS meal_plan_options(
+        id BIGSERIAL PRIMARY KEY,
+        uid BIGINT NOT NULL,
+        plan_id TEXT NOT NULL,
+        kind VARCHAR(20) NOT NULL,
+        day_index INTEGER NOT NULL DEFAULT 0,
+        meal_index INTEGER NOT NULL DEFAULT 0,
+        item_index INTEGER NOT NULL DEFAULT 0,
+        options_json TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        UNIQUE(uid, plan_id, kind, day_index, meal_index, item_index)
+    )""")
     # Persistent shared product catalogue: barcode hits survive app restarts and
     # are reused across all users instead of relying only on the process cache.
     run("""CREATE TABLE IF NOT EXISTS food_products(
@@ -5158,6 +5180,12 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
         target = out.get("target") or {}
         out["deviation_pct"] = {k: round((out["totals"][k] - float(target.get(k) or 0)) / max(float(target.get(k) or 1), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
         out["needs_review"] = any(abs(v) > 20 for v in out["deviation_pct"].values())
+        grocery = {}
+        for meal in meals:
+            for item in meal.get("items") or []:
+                name = str(item.get("name") or "Продукт")
+                grocery[name] = round(grocery.get(name, 0) + float(item.get("grams") or 0), 1)
+        out["grocery"] = [{"name": k, "grams": v} for k, v in sorted(grocery.items())]
     else:
         grocery = {}
         for day in out.get("days") or []:
@@ -5324,6 +5352,221 @@ async def replace_meal_in_plan(plan_id: str, r: MealPlanReplacementReq, init_dat
     return {"ok": True, "data": data}
 
 
+
+class PantryItemReq(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    grams: float = Field(gt=0, le=100000)
+
+
+class IngredientAlternativesReq(BaseModel):
+    day_index: int = Field(0, ge=0, le=6)
+    meal_index: int = Field(0, ge=0, le=3)
+    item_index: int = Field(0, ge=0, le=5)
+
+
+class IngredientReplaceReq(BaseModel):
+    day_index: int = Field(0, ge=0, le=6)
+    meal_index: int = Field(0, ge=0, le=3)
+    item_index: int = Field(0, ge=0, le=5)
+    option_index: int = Field(ge=0, le=2)
+
+
+def _store_meal_plan_options(uid: int, plan_id: str, kind: str, day_index: int, meal_index: int, item_index: int, options: list[dict]) -> None:
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT status FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
+            row = cur.fetchone()
+            if not row or row["status"] != "draft":
+                raise HTTPException(409, "Черновик уже подтверждён или недоступен")
+            cur.execute(_pg_sql("""INSERT INTO meal_plan_options(uid,plan_id,kind,day_index,meal_index,item_index,options_json,created_at)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(uid,plan_id,kind,day_index,meal_index,item_index)
+                DO UPDATE SET options_json=EXCLUDED.options_json, created_at=EXCLUDED.created_at"""),
+                (uid, plan_id, kind, day_index, meal_index, item_index,
+                 json.dumps(options, ensure_ascii=False, separators=(",", ":")), int(time.time())))
+    _run_in_conn(_op)
+
+
+def _apply_meal_plan_ingredient_option(uid: int, plan_id: str, day_index: int, meal_index: int, item_index: int, option_index: int) -> dict:
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
+            row = cur.fetchone()
+            if not row or row["status"] != "draft":
+                raise HTTPException(409, "Черновик уже подтверждён или недоступен")
+            cur.execute(_pg_sql("""SELECT options_json,created_at FROM meal_plan_options
+                WHERE uid=? AND plan_id=? AND kind='ingredient' AND day_index=? AND meal_index=? AND item_index=? FOR UPDATE"""),
+                (uid, plan_id, day_index, meal_index, item_index))
+            saved = cur.fetchone()
+            if not saved or int(time.time()) - int(saved["created_at"] or 0) > 1200:
+                raise HTTPException(410, "Варианты устарели. Запросите замену ещё раз.")
+            options = json.loads(saved["options_json"] or "[]")
+            if option_index >= len(options):
+                raise HTTPException(400, "Такого варианта больше нет")
+            replacement = options[option_index]
+            data = json.loads(row["plan_json"])
+            days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
+            if day_index >= len(days) or meal_index >= len(days[day_index].get("meals") or []):
+                raise HTTPException(404, "Приём пищи не найден")
+            items = days[day_index]["meals"][meal_index].get("items") or []
+            if item_index >= len(items):
+                raise HTTPException(404, "Ингредиент не найден")
+            items[item_index] = replacement
+            if row["plan_type"] == "daily":
+                data["meals"] = days[0]["meals"]
+            data = _recalculate_meal_plan(data, row["plan_type"])
+            cur.execute(_pg_sql("UPDATE meal_plans SET plan_json=? WHERE id=? AND uid=? AND status='draft'"),
+                (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, uid))
+            cur.execute(_pg_sql("DELETE FROM meal_plan_options WHERE uid=? AND plan_id=? AND kind='ingredient' AND day_index=? AND meal_index=? AND item_index=?"),
+                (uid, plan_id, day_index, meal_index, item_index))
+            return data
+    return _run_in_conn(_op)
+
+
+def _save_meal_plan_prep(uid: int, plan_id: str, prep: dict) -> dict:
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
+            row = cur.fetchone()
+            if not row or row["status"] not in ("draft", "current") or row["plan_type"] != "weekly":
+                raise HTTPException(404, "Недельный рацион не найден")
+            data = json.loads(row["plan_json"])
+            data["prep"] = prep
+            cur.execute(_pg_sql("UPDATE meal_plans SET plan_json=? WHERE id=? AND uid=?"),
+                (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, uid))
+            return data
+    return _run_in_conn(_op)
+
+
+def _pantry_shortfall(grocery: list[dict], pantry: list[dict]) -> list[dict]:
+    stock = {re.sub(r"\\s+", " ", str(x.get("name") or "").strip().lower()): float(x.get("grams") or 0) for x in pantry}
+    out = []
+    for item in grocery or []:
+        name = str(item.get("name") or "Продукт")
+        need = max(0.0, float(item.get("grams") or 0) - stock.get(re.sub(r"\\s+", " ", name.strip().lower()), 0))
+        if need > 0:
+            out.append({"name": name, "grams": round(need, 1)})
+    return out
+
+
+@app.get("/api/pantry")
+async def get_pantry(init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    rows = await arun("SELECT id,name,grams,updated_at FROM user_pantry WHERE uid=? ORDER BY name_key LIMIT 200", (tu["id"],))
+    return {"items": rows}
+
+
+@app.post("/api/pantry")
+async def upsert_pantry_item(r: PantryItemReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    name = re.sub(r"\\s+", " ", r.name.strip())
+    key = name.casefold()
+    if not name or not key:
+        raise HTTPException(400, "Укажите название продукта")
+    rows = await arun("""INSERT INTO user_pantry(uid,name,name_key,grams,updated_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(uid,name_key) DO UPDATE SET name=EXCLUDED.name,grams=EXCLUDED.grams,updated_at=EXCLUDED.updated_at
+        RETURNING id,name,grams,updated_at""", (tu["id"], name, key, round(r.grams, 1), int(time.time())))
+    return {"item": rows[0]}
+
+
+@app.delete("/api/pantry/{item_id}")
+async def delete_pantry_item(item_id: int, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    changed = await arun_rc("DELETE FROM user_pantry WHERE id=? AND uid=?", (item_id, tu["id"]))
+    if not changed:
+        raise HTTPException(404, "Продукт не найден")
+    return {"ok": True}
+
+
+@app.post("/api/meal-plans/{plan_id}/ingredient-alternatives")
+async def meal_plan_ingredient_alternatives(plan_id: str, r: IngredientAlternativesReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
+        raise HTTPException(400, "Некорректный идентификатор рациона")
+    if not check_flood(tu["id"], "mealplan_replace"):
+        raise HTTPException(429, "Слишком частые запросы замен. Подождите немного.")
+    rows = await arun("SELECT plan_type,status,plan_json,preferences FROM meal_plans WHERE id=? AND uid=?", (plan_id, tu["id"]))
+    if not rows or rows[0]["status"] != "draft":
+        raise HTTPException(404, "Черновик рациона не найден")
+    row = rows[0]
+    data = json.loads(row["plan_json"])
+    days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
+    if r.day_index >= len(days) or r.meal_index >= len(days[r.day_index].get("meals") or []):
+        raise HTTPException(404, "Приём пищи не найден")
+    meal = days[r.day_index]["meals"][r.meal_index]
+    items = meal.get("items") or []
+    if r.item_index >= len(items):
+        raise HTTPException(404, "Ингредиент не найден")
+    current = items[r.item_index]
+    user = await asyncio.to_thread(get_user, int(tu["id"]))
+    allergy_text = str(user.get("allergies") or "")
+    blocked = _meal_plan_exclusion_terms(allergy_text)
+    schema = {"type":"OBJECT","required":["options"],"properties":{"options":{"type":"ARRAY","items":{"type":"OBJECT","required":["name","grams","kcal","p","f","c"],"properties":{"name":{"type":"STRING"},"grams":{"type":"NUMBER"},"kcal":{"type":"NUMBER"},"p":{"type":"NUMBER"},"f":{"type":"NUMBER"},"c":{"type":"NUMBER"}}}}}}
+    prompt = ("Подбери ровно 3 доступные в России замены ОДНОМУ ингредиенту для блюда SnapEat. "
+        "Не меняй остальные ингредиенты блюда. Используй обычные продукты магазинов у дома, без брокколи, киноа, авокадо и экзотики. "
+        "Сохрани примерно ту же роль ингредиента, массу и калорийность. Верни только JSON. "
+        "Строгие исключения/аллергии: " + (allergy_text or "не указаны") + ". "
+        "Текущий ингредиент: " + json.dumps(current, ensure_ascii=False) + ". Блюдо: " +
+        json.dumps(meal, ensure_ascii=False) + ". Пожелания: " + str(row.get("preferences") or ""))
+    raw = await _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900)
+    parsed = _extract_json_obj(raw)
+    options = []
+    for raw_item in (parsed.get("options") or [])[:3]:
+        item = _normalize_ai_item(raw_item)
+        if item and not any(term in item["name"].lower() for term in blocked):
+            options.append(item)
+    if not options:
+        raise HTTPException(502, "ИИ не смог подобрать безопасную замену ингредиента. Попробуйте ещё раз.")
+    await asyncio.to_thread(_store_meal_plan_options, int(tu["id"]), plan_id, "ingredient", r.day_index, r.meal_index, r.item_index, options)
+    return {"options": options}
+
+
+@app.post("/api/meal-plans/{plan_id}/ingredient-replace")
+async def replace_meal_plan_ingredient(plan_id: str, r: IngredientReplaceReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
+        raise HTTPException(400, "Некорректный идентификатор рациона")
+    user = await asyncio.to_thread(get_user, int(tu["id"]))
+    blocked = _meal_plan_exclusion_terms(str(user.get("allergies") or ""))
+    # The selected item is loaded from the server-side option set, never trusted from the browser.
+    rows = await arun("""SELECT options_json FROM meal_plan_options WHERE uid=? AND plan_id=? AND kind='ingredient'
+        AND day_index=? AND meal_index=? AND item_index=?""", (tu["id"], plan_id, r.day_index, r.meal_index, r.item_index))
+    if not rows:
+        raise HTTPException(410, "Варианты устарели. Запросите замену ещё раз.")
+    opts = json.loads(rows[0]["options_json"] or "[]")
+    if r.option_index >= len(opts):
+        raise HTTPException(400, "Такого варианта больше нет")
+    if any(term in str(opts[r.option_index].get("name") or "").lower() for term in blocked):
+        raise HTTPException(400, "В выбранной замене есть продукт из списка исключений")
+    data = await asyncio.to_thread(_apply_meal_plan_ingredient_option, int(tu["id"]), plan_id, r.day_index, r.meal_index, r.item_index, r.option_index)
+    return {"ok": True, "data": data}
+
+
+@app.post("/api/meal-plans/{plan_id}/prep")
+async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
+        raise HTTPException(400, "Некорректный идентификатор рациона")
+    rows = await arun("SELECT plan_type,status,plan_json,preferences FROM meal_plans WHERE id=? AND uid=?", (plan_id, tu["id"]))
+    if not rows or rows[0]["plan_type"] != "weekly" or rows[0]["status"] not in ("draft", "current"):
+        raise HTTPException(404, "Недельный рацион не найден")
+    data = json.loads(rows[0]["plan_json"])
+    schema = {"type":"OBJECT","required":["batches","storage_note"],"properties":{"batches":{"type":"ARRAY","items":{"type":"OBJECT","required":["title","covers_days","ingredients","steps"],"properties":{"title":{"type":"STRING"},"covers_days":{"type":"ARRAY","items":{"type":"INTEGER"}},"ingredients":{"type":"ARRAY","items":{"type":"STRING"}},"steps":{"type":"ARRAY","items":{"type":"STRING"}}}}},"storage_note":{"type":"STRING"}}}
+    prompt = ("Составь удобный план заготовок на 2-3 дня для недельного меню SnapEat. "
+        "Используй только блюда и продукты из переданного меню; объединяй повторяющиеся основы (крупы, запечённое мясо, нарезанные овощи), "
+        "но не предлагай заранее смешивать блюда, которые потеряют текстуру. Дай короткие пошаговые действия и укажи, какие дни покрывает каждая заготовка. "
+        "Не выдумывай холодильные сроки и температуры; добавь напоминание быстро охлаждать, хранить в холодильнике в закрытых контейнерах и разогревать до горячего состояния. "
+        "Меню: " + json.dumps(data.get("days") or [], ensure_ascii=False) + ". Пожелания: " + str(rows[0].get("preferences") or ""))
+    raw = await _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600)
+    prep = _extract_json_obj(raw)
+    batches = prep.get("batches") or []
+    if not batches:
+        raise HTTPException(502, "ИИ не смог составить план заготовок. Попробуйте ещё раз.")
+    prep["batches"] = batches[:8]
+    prep["storage_note"] = str(prep.get("storage_note") or "")[:500]
+    updated = await asyncio.to_thread(_save_meal_plan_prep, int(tu["id"]), plan_id, prep)
+    return {"prep": prep, "data": updated}
+
+
 class MealPlanReq(BaseModel):
     day: str = ""
     prefs: str = Field("", max_length=300)
@@ -5392,9 +5635,16 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     cache_key = "weekly:" + hashlib.sha256(json.dumps({"uid": tu["id"], "targets": targets, "prefs": clean_prefs.lower(), "allergies": (u.get("allergies") or "").strip().lower()}, sort_keys=True).encode()).hexdigest()[:24]
     cached = _cache_get(cache_key)
     if cached is not None:
+        mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
+        if not mp_source:
+            raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
         cached_result = json.loads(json.dumps(cached))
         cached_result.setdefault("target", targets)
-        plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", cached_result, clean_prefs)
+        try:
+            plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", cached_result, clean_prefs)
+        except BaseException:
+            await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+            raise
         cached_result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": "cache"})
         return cached_result
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
