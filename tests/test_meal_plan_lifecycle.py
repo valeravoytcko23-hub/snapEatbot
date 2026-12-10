@@ -1,4 +1,5 @@
 from pathlib import Path
+import ast
 import unittest
 
 
@@ -10,6 +11,23 @@ class MealPlanLifecycleTests(unittest.TestCase):
     def setUpClass(cls):
         cls.backend = (ROOT / "main.py").read_text(encoding="utf-8")
         cls.frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+
+    def test_fastapi_route_method_and_path_pairs_are_unique(self):
+        tree = ast.parse(self.backend)
+        routes = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
+                    continue
+                if not isinstance(decorator.func.value, ast.Name) or decorator.func.value.id != "app":
+                    continue
+                if decorator.func.attr not in {"get", "post", "put", "patch", "delete"}:
+                    continue
+                if decorator.args and isinstance(decorator.args[0], ast.Constant):
+                    routes.append((decorator.func.attr.upper(), decorator.args[0].value))
+        self.assertEqual(len(routes), len(set(routes)), "Duplicate FastAPI method/path route detected")
 
     def test_meal_plans_are_user_scoped_and_have_draft_current_history_states(self):
         self.assertIn("CREATE TABLE IF NOT EXISTS meal_plans", self.backend)
