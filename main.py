@@ -2652,19 +2652,20 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                 for item in meal["items"]:
                     for key in totals:
                         totals[key] += float(item.get(key) or 0)
-            # Keep model portions and macros intact; report deviations instead of
-            # scaling every ingredient by one calorie-only factor.
+            # Do not silently distort ingredient portions to force a numerical match.
+            # Report each macro independently and flag a plan early enough for the user
+            # to review it before adding meals to the diary.
             auto_adjusted = False
             deviations = {
                 key: round((totals[key] - float(norm_rem[key])) / max(float(norm_rem[key]), 1.0) * 100, 1)
                 for key in totals
             }
-            if any(abs(value) > 20 for value in deviations.values()):
+            if any(abs(value) > 15 for value in deviations.values()):
                 log.warning(
                     "Meal plan differs from target; target=%s actual=%s deviation_pct=%s",
                     norm_rem, {k: round(v, 1) for k, v in totals.items()}, deviations,
                 )
-            needs_review = any(abs(value) > 20 for value in deviations.values())
+            needs_review = any(abs(value) > 15 for value in deviations.values())
             res = {
                 "meals": meals,
                 "tip": str(data.get("tip") or "")[:240],
@@ -2736,7 +2737,7 @@ def _local_weekly_mealplan_fallback(targets: dict) -> dict:
         days.append({
             "day": day_name, "meals": meals, "totals": totals,
             "kcal_deviation_pct": deviations["kcal"], "deviation_pct": deviations,
-            "needs_review": any(abs(v) > 25 for v in deviations.values()),
+            "needs_review": any(abs(v) > 15 for v in deviations.values()),
         })
     return {
         "days": days,
@@ -2767,6 +2768,14 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         "Основа: курица, яйца, творог, гречка, рис, макароны, картофель, капуста, морковь, огурцы, помидоры и сезонные фрукты. "
         "Не используй брокколи, киноа, авокадо, креветки, дорогую или редкую рыбу без прямой просьбы. "
         "Режим Choice: разнообразное домашнее меню без диетической экзотики; повторяй часть ингредиентов между днями для разумного списка покупок, но не повторяй одинаковые блюда подряд. "
+        "КРИТИЧЕСКИ ВАЖНО: эти значения — персональная дневная норма конкретного пользователя, а не пример. "
+        "Каждый из 7 дней должен быть рассчитан отдельно и максимально близко к каждой цели КБЖУ; "
+        "стремись к отклонению не более 10% по калориям, белкам, жирам и углеводам. "
+        "Не считай калории отдельно от макросов: ориентир энергии = белки*4 + жиры*9 + углеводы*4; "
+        "не завышай и не занижай значения продуктов ради красивого совпадения. "
+        "Распредели дневную норму между тремя приёмами пищи примерно 30/40/30 процентов, "
+        "но сохраняй нормальные человеческие порции и не используй один продукт в чрезмерном количестве. "
+        "Если все четыре цели нельзя одновременно приблизить обычными продуктами, честно укажи это в tip. "
         "Верни только JSON без markdown. Целевой дневной ориентир: "
         f"{targets['kcal']} ккал, белки {targets['p']} г, жиры {targets['f']} г, углеводы {targets['c']} г. "
         f"Предпочтения: {prefs or 'простые доступные продукты'}. Аллергии и строгие исключения: {profile.get('allergies') or 'не указаны'}. Исключи эти продукты и их очевидные производные. "
@@ -2820,8 +2829,24 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
                 })
         if len(days) != 7:
             raise ValueError(f"Incomplete weekly meal plan: {len(days)} complete days")
+        # Aggregate the whole week as well as each day so the client can
+        # compare the plan with the same personal targets used by the diary.
+        week_totals = {
+            key: round(sum(float(day.get("totals", {}).get(key) or 0) for day in days), 1)
+            for key in ("kcal", "p", "f", "c")
+        }
+        weekly_targets = {key: round(float(targets.get(key) or 0) * 7, 1) for key in ("kcal", "p", "f", "c")}
+        week_deviations = {
+            key: round((week_totals[key] - weekly_targets[key]) / max(weekly_targets[key], 1.0) * 100, 1)
+            for key in week_totals
+        }
         result = {
             "days": days,
+            "target": dict(targets),
+            "week_totals": week_totals,
+            "week_target": weekly_targets,
+            "week_deviation_pct": week_deviations,
+            "needs_review": any(day.get("needs_review") for day in days),
             "grocery": [{"name": k, "grams": v} for k, v in sorted(grocery.items())],
             "tip": str(data.get("tip") or "")[:240],
         }
