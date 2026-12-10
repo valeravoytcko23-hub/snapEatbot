@@ -2147,6 +2147,7 @@
           method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, item_index: itemIndex, option_index: optionIndex })
         });
         if (WEEK_MENU_DATA) WEEK_MENU_DATA = res.data; else MEALPLAN_DATA = res.data;
+        PREP_PLAN_DATA = null;
         closeSheet();
         render();
         toast("Ингредиент заменён, КБЖУ пересчитаны");
@@ -3608,6 +3609,7 @@
           method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, option_index: optionIndex })
         });
         if (WEEK_MENU_DATA) WEEK_MENU_DATA = res.data; else MEALPLAN_DATA = res.data;
+        PREP_PLAN_DATA = null;
         closeSheet();
         haptic("success");
         toast("Блюдо заменено, КБЖУ обновлены");
