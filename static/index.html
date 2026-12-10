@@ -2581,11 +2581,11 @@
             <p class="sub">Персональное меню из доступных продуктов строго под остаток калорий и макросов (в стиле Yazio и Lifesum).</p>
             <label>Пожелания (продукты дома, сладкое, ограничения)</label>
             <div class="chips" style="margin:8px 0;">
-              <button class="chip" onclick="toggleMealPlanChoice('Разнообразно')">Разнообразно</button>
-              <button class="chip" onclick="toggleMealPlanChoice('Привычная домашняя еда')">Домашняя еда</button>
-              <button class="chip" onclick="toggleMealPlanChoice('Быстро приготовить')">Быстро</button>
-              <button class="chip" onclick="toggleMealPlanChoice('Без повторов')">Без повторов</button>
-              <button class="chip" onclick="toggleMealPlanChoice('Бюджетно')">Бюджетно</button>
+              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Разнообразно") ? "active" : ""}" onclick="toggleMealPlanChoice('Разнообразно')">Разнообразно</button>
+              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Привычная домашняя еда") ? "active" : ""}" onclick="toggleMealPlanChoice('Привычная домашняя еда')">Домашняя еда</button>
+              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Быстро приготовить") ? "active" : ""}" onclick="toggleMealPlanChoice('Быстро приготовить')">Быстро</button>
+              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Без повторов") ? "active" : ""}" onclick="toggleMealPlanChoice('Без повторов')">Без повторов</button>
+              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Бюджетно") ? "active" : ""}" onclick="toggleMealPlanChoice('Бюджетно')">Бюджетно</button>
             </div>
             <textarea id="mpPrefs" rows="2" placeholder="Что есть дома, что любишь или не хочешь видеть в меню..."></textarea>
             <p class="sub" style="margin-top:6px;">Россия · обычные продукты · режим Choice. Аллергии и строгие ограничения учитываются отдельно в профиле.</p>
