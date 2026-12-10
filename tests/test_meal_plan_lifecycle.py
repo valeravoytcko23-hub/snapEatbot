@@ -84,10 +84,12 @@ class MealPlanLifecycleTests(unittest.TestCase):
     def test_weekly_cached_generation_still_consumes_quota(self):
         weekly = self.backend[self.backend.index("async def ai_weekly_plan("):]
         cached_start = weekly.index("if cached is not None:")
-        cached_end = weekly.index('cached_result.update({"plan_id": plan_id', cached_start)
-        cached = weekly[cached_start:cached_end]
-        self.assertIn("consume_mealplan_quota", cached)
-        self.assertIn("refund_mealplan_quota", cached)
+        consume_index = weekly.index("consume_mealplan_quota", cached_start)
+        refund_index = weekly.index("refund_mealplan_quota", cached_start)
+        return_index = weekly.index("return cached_result", cached_start)
+        self.assertLess(cached_start, consume_index)
+        self.assertLess(consume_index, return_index)
+        self.assertLess(refund_index, return_index)
 
     def test_pending_draft_is_restored_after_mini_app_reload(self):
         self.assertIn('res.draft || null', self.frontend)
