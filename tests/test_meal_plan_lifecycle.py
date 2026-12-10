@@ -120,6 +120,13 @@ class MealPlanLifecycleTests(unittest.TestCase):
         self.assertLess(consume_index, return_index)
         self.assertLess(refund_index, return_index)
 
+    def test_meal_plan_targets_are_explicit_and_review_threshold_is_not_too_loose(self):
+        self.assertIn("эти значения — персональная дневная норма конкретного пользователя", self.backend)
+        self.assertIn("отклонению не более 10%", self.backend)
+        self.assertIn("needs_review = any(abs(value) > 15", self.backend)
+        self.assertIn('"target": dict(targets)', self.backend)
+        self.assertIn('"week_deviation_pct": week_deviations', self.backend)
+
     def test_pending_draft_is_restored_after_mini_app_reload(self):
         self.assertIn('res.draft || null', self.frontend)
         self.assertIn('CURRENT_DRAFT_ID = pendingDraft.id', self.frontend)
