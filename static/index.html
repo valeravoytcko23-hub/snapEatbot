@@ -1369,6 +1369,10 @@
     let LABEL_MODE = false;
     let MEALPLAN_DATA = null;
     let WEEK_MENU_DATA = null;
+    let CURRENT_DRAFT_ID = "";
+    let ACTIVE_PLAN = null;
+    let SAVED_PLAN_HISTORY = [];
+    let MEALPLAN_STYLE_PREFS = [];
     let LAST_ERROR = null;
     let SHOW_FULL_PROFILE_FORM = false;
     let WEEK_DATA = null;
@@ -2805,6 +2809,7 @@
         S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`);
         render();
         if (TAB === "today") loadWeek();
+        if (TAB === "plan") loadMealPlans();
       } catch (e) {
         LAST_ERROR = e;
         if (!S) renderFallback(e);
@@ -3378,17 +3383,112 @@
       } catch (e) { toast(e.message); }
     }
 
+    async function loadMealPlans() {
+      try {
+        const res = await api("/api/meal-plans");
+        const plans = Array.isArray(res.plans) ? res.plans : [];
+        ACTIVE_PLAN = res.current || null;
+        SAVED_PLAN_HISTORY = plans.filter(p => p.status === "archived");
+        if (!CURRENT_DRAFT_ID && ACTIVE_PLAN) {
+          if (ACTIVE_PLAN.type === "weekly") { WEEK_MENU_DATA = ACTIVE_PLAN.data; MEALPLAN_DATA = null; }
+          else { MEALPLAN_DATA = ACTIVE_PLAN.data; WEEK_MENU_DATA = null; }
+        }
+        if (TAB === "plan") render();
+      } catch (e) { console.warn("Meal plan history unavailable", e); }
+    }
+
+    function mealPlanPrefsText() {
+      const typed = (document.getElementById("mpPrefs")?.value || "").trim();
+      return [MEALPLAN_STYLE_PREFS.join(", "), typed].filter(Boolean).join(". ").slice(0, 300);
+    }
+
+    function toggleMealPlanChoice(value) {
+      MEALPLAN_STYLE_PREFS = MEALPLAN_STYLE_PREFS.includes(value)
+        ? MEALPLAN_STYLE_PREFS.filter(x => x !== value)
+        : [...MEALPLAN_STYLE_PREFS, value];
+      render();
+    }
+
+    async function confirmMealPlan() {
+      if (!CURRENT_DRAFT_ID) return toast("Сначала создайте рацион");
+      try {
+        const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/confirm", { method: "POST", body: "{}" });
+        ACTIVE_PLAN = { id: res.id, type: WEEK_MENU_DATA ? "weekly" : "daily", status: "current", data: res.data };
+        CURRENT_DRAFT_ID = "";
+        haptic("success");
+        toast("Рацион сохранён");
+        await loadMealPlans();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function discardMealPlanDraft() {
+      if (!CURRENT_DRAFT_ID) return;
+      try { await api("/api/meal-plans/" + CURRENT_DRAFT_ID, { method: "DELETE" }); } catch (_) {}
+      CURRENT_DRAFT_ID = "";
+      MEALPLAN_DATA = null;
+      WEEK_MENU_DATA = null;
+      render();
+    }
+
+    async function restoreMealPlan(id) {
+      try {
+        const res = await api("/api/meal-plans/" + id + "/restore", { method: "POST", body: "{}" });
+        ACTIVE_PLAN = { id: res.id, status: "current", type: Array.isArray(res.data.days) ? "weekly" : "daily", data: res.data };
+        CURRENT_DRAFT_ID = "";
+        if (Array.isArray(res.data.days)) { WEEK_MENU_DATA = res.data; MEALPLAN_DATA = null; }
+        else { MEALPLAN_DATA = res.data; WEEK_MENU_DATA = null; }
+        haptic("success");
+        toast("Предыдущий рацион восстановлен");
+        await loadMealPlans();
+      } catch (e) { toast(e.message); }
+    }
+
+    async function replacePlanMeal(dayIndex, mealIndex) {
+      if (!CURRENT_DRAFT_ID) return toast("Для замены сначала создайте новый рацион");
+      try {
+        toast("Подбираю варианты...");
+        const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/alternatives", {
+          method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex }), timeoutMs: 55000
+        });
+        const options = Array.isArray(res.options) ? res.options : [];
+        window._PLAN_REPLACEMENT_OPTIONS = options;
+        const html = '<h3 class="h3">Выбери замену</h3><p class="sub">Подобрал варианты с обычными продуктами. КБЖУ пересчитаются после выбора.</p>' +
+          options.map((m, idx) => '<div class="tariff" style="margin-top:9px;"><b>' + esc(m.title) + '</b>' +
+            (m.items || []).map(it => '<div class="meal-meta">• ' + esc(it.name) + ' — ' + Math.round(num(it.grams)) + ' г · ' + Math.round(num(it.kcal)) + ' ккал</div>').join('') +
+            '<button class="btn sm" style="margin-top:8px;width:100%;" onclick="applyPlanReplacement(' + dayIndex + ',' + mealIndex + ',' + idx + ')">Выбрать это блюдо</button></div>').join('');
+        openSheet(html);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function applyPlanReplacement(dayIndex, mealIndex, optionIndex) {
+      const options = window._PLAN_REPLACEMENT_OPTIONS || [];
+      const meal = options[optionIndex];
+      if (!meal || !CURRENT_DRAFT_ID) return toast("Вариант устарел. Запросите замену ещё раз.");
+      try {
+        const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/replace", {
+          method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, meal })
+        });
+        if (WEEK_MENU_DATA) WEEK_MENU_DATA = res.data; else MEALPLAN_DATA = res.data;
+        closeSheet();
+        haptic("success");
+        toast("Блюдо заменено, КБЖУ обновлены");
+        render();
+      } catch (e) { toast(e.message); }
+    }
+
     async function genWeeklyPlan() {
-      const prefs = (document.getElementById("mpPrefs")?.value || "").trim();
+      const prefs = mealPlanPrefsText();
       const btn = document.getElementById("btnGenWeeklyPlan");
       if (btn) btn.disabled = true;
       try {
         toast("Составляю меню на неделю одним запросом...");
+        if (CURRENT_DRAFT_ID) await discardMealPlanDraft();
         WEEK_MENU_DATA = await api("/api/ai/weekly-plan", {
           method: "POST", body: JSON.stringify({ prefs })
         });
+        CURRENT_DRAFT_ID = WEEK_MENU_DATA.plan_id || "";
         haptic("success");
-        toast("Меню и список покупок готовы");
+        toast("Меню готово — проверь и подтверди сохранение");
         render();
       } catch (e) { haptic("error"); toast(e.message); }
       finally { if (btn) btn.disabled = false; }
@@ -3400,12 +3500,14 @@
       if (btn) btn.disabled = true;
       try {
         toast("Составляю рацион...");
+        if (CURRENT_DRAFT_ID) await discardMealPlanDraft();
         MEALPLAN_DATA = await api("/api/ai/mealplan", {
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, prefs })
         });
+        CURRENT_DRAFT_ID = MEALPLAN_DATA.plan_id || "";
         haptic("success");
-        toast("Рацион готов");
+        toast("Рацион готов — проверь и подтверди сохранение");
         render();
       } catch (e) {
         haptic("error");
