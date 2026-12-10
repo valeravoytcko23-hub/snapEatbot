@@ -2616,6 +2616,7 @@
             ` : ""}
             ${MEALPLAN_DATA ? `
               <div style="margin-top:14px;">
+                <div class="row"><b>Рацион на сегодня</b><span class="pill ${CURRENT_DRAFT_ID ? "gold" : "accent"}">${CURRENT_DRAFT_ID ? "Черновик · не сохранён" : "Сохранённый рацион"}</span></div>
                 ${(MEALPLAN_DATA.meals || []).map((m, mi) => `
                   <div class="tariff">
                     <div class="row">
