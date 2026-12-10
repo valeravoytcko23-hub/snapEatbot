@@ -2499,6 +2499,72 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
     return [dict(x) for x in res]
 
 
+def _balance_meal_plan(meals: list[dict], target: dict) -> bool:
+    """Make small, bounded portion adjustments toward personal kcal/macros goals.
+
+    Nutrients are scaled from the model/catalog values already attached to each
+    item. No foods are added, removed, or silently assigned invented nutrition.
+    Returns True only when at least one portion was changed.
+    """
+    keys = ("kcal", "p", "f", "c")
+    goals = {key: max(0.0, float(target.get(key) or 0)) for key in keys}
+    if not any(goals.values()):
+        return False
+
+    refs = []
+    for meal in meals:
+        for item in meal.get("items") or []:
+            grams = float(item.get("grams") or 0)
+            if grams <= 0:
+                continue
+            refs.append((item, grams, {key: float(item.get(key) or 0) / grams for key in keys}))
+    if not refs:
+        return False
+
+    def totals_now():
+        return {key: sum(float(item.get(key) or 0) for item, _, _ in refs) for key in keys}
+
+    def score(totals):
+        # Equal relative importance prevents kcal from drowning out a macro.
+        errors = []
+        for key in keys:
+            if goals[key] > 0:
+                errors.append(((totals[key] - goals[key]) / goals[key]) ** 2)
+        return sum(errors) / max(len(errors), 1)
+
+    changed = False
+    initial = {id(item): grams for item, grams, _ in refs}
+    # Coordinate descent with narrow bounds: no item may be scaled beyond
+    # 65–150% of its original serving, or outside 15–600 g.
+    for _ in range(3):
+        for item, original_grams, per_gram in refs:
+            current = float(item.get("grams") or original_grams)
+            low = max(15.0, original_grams * 0.65)
+            high = min(600.0, original_grams * 1.50)
+            current_totals = totals_now()
+            best_grams = current
+            best_score = score(current_totals)
+            for candidate in (current * 0.90, current * 0.95, current * 1.05, current * 1.10):
+                candidate = round(min(high, max(low, candidate)), 1)
+                if abs(candidate - current) < 0.05:
+                    continue
+                trial = dict(current_totals)
+                delta = candidate - current
+                for key in keys:
+                    trial[key] += per_gram[key] * delta
+                candidate_score = score(trial)
+                if candidate_score + 1e-10 < best_score:
+                    best_score = candidate_score
+                    best_grams = candidate
+            if abs(best_grams - current) >= 0.5:
+                ratio = best_grams / current
+                item["grams"] = round(best_grams, 1)
+                for key in keys:
+                    item[key] = round(float(item.get(key) or 0) * ratio, 1)
+                changed = True
+    return changed
+
+
 def _local_mealplan_fallback(target: dict, excluded: str = "") -> dict:
     """Fast offline meal plan using familiar Russian-market foods and user exclusions."""
     wanted = (
@@ -2530,6 +2596,7 @@ def _local_mealplan_fallback(target: dict, excluded: str = "") -> dict:
             ).model_dump())
         if items:
             meals.append({"meal": meal_key, "title": title, "items": items})
+    auto_adjusted = _balance_meal_plan(meals, target)
     totals = {key: round(sum(float(item.get(key) or 0) for meal in meals for item in meal["items"]), 1) for key in ("kcal", "p", "f", "c")}
     deviations = {key: round((totals[key] - float(target.get(key) or 0)) / max(float(target.get(key) or 1), 1) * 100, 1) for key in totals}
     return {
@@ -2539,7 +2606,7 @@ def _local_mealplan_fallback(target: dict, excluded: str = "") -> dict:
         "target": target,
         "deviation_pct": deviations,
         "needs_review": any(abs(value) > 15 for value in deviations.values()),
-        "auto_adjusted": False,
+        "auto_adjusted": auto_adjusted,
         "fallback": True,
     }
 
@@ -2652,10 +2719,10 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                 for item in meal["items"]:
                     for key in totals:
                         totals[key] += float(item.get(key) or 0)
-            # Do not silently distort ingredient portions to force a numerical match.
-            # Report each macro independently and flag a plan early enough for the user
-            # to review it before adding meals to the diary.
-            auto_adjusted = False
+            # Apply a bounded, deterministic portion correction before reporting.
+            # Food choices and original nutrition estimates remain intact.
+            auto_adjusted = _balance_meal_plan(meals, norm_rem)
+            totals = {key: sum(float(item.get(key) or 0) for meal in meals for item in meal["items"]) for key in totals}
             deviations = {
                 key: round((totals[key] - float(norm_rem[key])) / max(float(norm_rem[key]), 1.0) * 100, 1)
                 for key in totals
@@ -2732,6 +2799,7 @@ def _local_weekly_mealplan_fallback(targets: dict) -> dict:
                 items.append(item)
                 grocery[row["name"]] = round(grocery.get(row["name"], 0) + grams, 1)
             meals.append({"meal": meal_key, "title": title, "items": items})
+        _balance_meal_plan(meals, targets)
         totals = {k: round(sum(float(i.get(k) or 0) for m in meals for i in m["items"]), 1) for k in ("kcal", "p", "f", "c")}
         deviations = {k: round((totals[k] - float(targets.get(k) or 0)) / max(float(targets.get(k) or 1), 1) * 100, 1) for k in totals}
         days.append({
@@ -2739,10 +2807,24 @@ def _local_weekly_mealplan_fallback(targets: dict) -> dict:
             "kcal_deviation_pct": deviations["kcal"], "deviation_pct": deviations,
             "needs_review": any(abs(v) > 15 for v in deviations.values()),
         })
+    # Rebuild shopping quantities after portion balancing.
+    grocery = {}
+    for day in days:
+        for meal in day.get("meals") or []:
+            for item in meal.get("items") or []:
+                grocery[item["name"]] = round(grocery.get(item["name"], 0) + float(item.get("grams") or 0), 1)
+    week_totals = {key: round(sum(float(day["totals"].get(key) or 0) for day in days), 1) for key in ("kcal", "p", "f", "c")}
+    week_target = {key: round(float(targets.get(key) or 0) * 7, 1) for key in ("kcal", "p", "f", "c")}
+    week_deviation = {key: round((week_totals[key] - week_target[key]) / max(week_target[key], 1.0) * 100, 1) for key in week_totals}
     return {
         "days": days,
+        "target": dict(targets),
+        "week_totals": week_totals,
+        "week_target": week_target,
+        "week_deviation_pct": week_deviation,
+        "needs_review": any(day.get("needs_review") for day in days),
         "grocery": [{"name": name, "grams": grams} for name, grams in sorted(grocery.items())],
-        "tip": "Резервное меню рассчитано по встроенной таблице продуктов. КБЖУ ориентировочные; проверьте порции и состав.",
+        "tip": "Резервное меню рассчитано по встроенной таблице продуктов. Порции скорректированы в безопасных пределах; КБЖУ ориентировочные.",
         "fallback": True,
     }
 
@@ -2817,6 +2899,7 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
                     for item in items:
                         grocery[item["name"]] = round(grocery.get(item["name"], 0) + float(item["grams"]), 1)
             if len(meals) == 3:
+                _balance_meal_plan(meals, targets)
                 totals = {k: round(sum(float(i.get(k) or 0) for m in meals for i in m["items"]), 1) for k in ("kcal", "p", "f", "c")}
                 deviations = {k: round((totals[k] - float(targets[k])) / max(float(targets[k]), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
                 days.append({
@@ -2829,6 +2912,12 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
                 })
         if len(days) != 7:
             raise ValueError(f"Incomplete weekly meal plan: {len(days)} complete days")
+        # Rebuild shopping quantities from final, balanced portions.
+        grocery = {}
+        for day in days:
+            for meal in day.get("meals") or []:
+                for item in meal.get("items") or []:
+                    grocery[item["name"]] = round(grocery.get(item["name"], 0) + float(item.get("grams") or 0), 1)
         # Aggregate the whole week as well as each day so the client can
         # compare the plan with the same personal targets used by the diary.
         week_totals = {

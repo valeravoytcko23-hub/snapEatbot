@@ -2780,6 +2780,7 @@
             ${WEEK_MENU_DATA ? `
               <div style="margin-top:14px;">
                 <div class="row"><b>Меню на неделю</b><span class="pill ${CURRENT_DRAFT_ID ? "gold" : "accent"}">${CURRENT_DRAFT_ID ? "Черновик · не сохранён" : "Сохранённый рацион"}</span></div>
+                ${WEEK_MENU_DATA.target ? `<p class="sub" style="margin:7px 0 10px;">Твоя цель в день: ${Math.round(num(WEEK_MENU_DATA.target.kcal))} ккал · Б ${num(WEEK_MENU_DATA.target.p)} г · Ж ${num(WEEK_MENU_DATA.target.f)} г · У ${num(WEEK_MENU_DATA.target.c)} г</p>` : ""}
                 ${(WEEK_MENU_DATA.days || []).map((d, di) => `
                   <details class="tariff mealplan-day" ${di === 0 ? "open" : ""}>
                     <summary><span>${esc(d.day)}</span><span class="sub">${Math.round(num(d.totals?.kcal))} ккал · Б ${num(d.totals?.p)} · Ж ${num(d.totals?.f)} · У ${num(d.totals?.c)}</span></summary>
@@ -2797,7 +2798,7 @@
                         </div>
                       </details>
                     `).join("")}
-                    ${d.needs_review ? `<div class="sub" style="color:var(--gold);margin-top:8px;">⚠️ Калорийность дня отклоняется от цели на ${num(d.kcal_deviation_pct)}%. Проверьте порции.</div>` : ""}
+                    ${d.needs_review ? `<div class="sub" style="color:var(--gold);margin-top:8px;">⚠️ Отклонение от цели: ккал ${num(d.deviation_pct?.kcal ?? d.kcal_deviation_pct)}%, Б ${num(d.deviation_pct?.p)}%, Ж ${num(d.deviation_pct?.f)}%, У ${num(d.deviation_pct?.c)}%. Порции можно изменить перед сохранением.</div>` : ""}
                     </div>
                   </details>
                 `).join("")}

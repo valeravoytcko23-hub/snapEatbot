@@ -127,6 +127,32 @@ class MealPlanLifecycleTests(unittest.TestCase):
         self.assertIn('"target": dict(targets)', self.backend)
         self.assertIn('"week_deviation_pct": week_deviations', self.backend)
 
+    def test_deterministic_balancer_is_bounded_and_moves_toward_target(self):
+        tree = ast.parse(self.backend)
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_balance_meal_plan")
+        namespace = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<balancer>", "exec"), namespace)
+        meals = [{"items": [
+            {"name": "rice", "grams": 100.0, "kcal": 130.0, "p": 2.7, "f": 0.3, "c": 28.0},
+            {"name": "chicken", "grams": 100.0, "kcal": 165.0, "p": 31.0, "f": 3.6, "c": 0.0},
+        ]}]
+        target = {"kcal": 400, "p": 50, "f": 6, "c": 42}
+        def error():
+            totals = {key: sum(item[key] for meal in meals for item in meal["items"]) for key in target}
+            return sum(((totals[key] - target[key]) / target[key]) ** 2 for key in target)
+        before = error()
+        changed = namespace["_balance_meal_plan"](meals, target)
+        self.assertTrue(changed)
+        self.assertLess(error(), before)
+        for item in meals[0]["items"]:
+            self.assertGreaterEqual(item["grams"], 65.0)
+            self.assertLessEqual(item["grams"], 150.0)
+    def test_weekly_local_fallback_returns_the_same_personal_target_contract(self):
+        self.assertIn('"week_target": week_target', self.backend)
+        self.assertIn('"week_totals": week_totals', self.backend)
+        self.assertIn('_balance_meal_plan(meals, targets)', self.backend)
+        self.assertIn('grocery = {}', self.backend[self.backend.index('def _local_weekly_mealplan_fallback'):self.backend.index('async def ask_ai_weekly_plan')])
+
     def test_pending_draft_is_restored_after_mini_app_reload(self):
         self.assertIn('res.draft || null', self.frontend)
         self.assertIn('CURRENT_DRAFT_ID = pendingDraft.id', self.frontend)
