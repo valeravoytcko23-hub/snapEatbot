@@ -3507,6 +3507,7 @@
       try {
         toast("Составляю меню на неделю одним запросом...");
         if (CURRENT_DRAFT_ID) await discardMealPlanDraft();
+        MEALPLAN_DATA = null;
         WEEK_MENU_DATA = await api("/api/ai/weekly-plan", {
           method: "POST", body: JSON.stringify({ prefs })
         });
@@ -3525,6 +3526,7 @@
       try {
         toast("Составляю рацион...");
         if (CURRENT_DRAFT_ID) await discardMealPlanDraft();
+        WEEK_MENU_DATA = null;
         MEALPLAN_DATA = await api("/api/ai/mealplan", {
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, prefs })
