@@ -5225,6 +5225,8 @@ def _replace_meal_plan_draft(uid: int, plan_id: str, day_index: int, meal_index:
                 raise HTTPException(400, "Такого варианта больше нет")
             replacement = options[option_index]
             data = json.loads(row["plan_json"])
+            data.pop("prep", None)
+            data.pop("prep", None)
             days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
             if day_index >= len(days) or meal_index >= len(days[day_index].get("meals") or []):
                 raise HTTPException(404, "Приём пищи не найден")
