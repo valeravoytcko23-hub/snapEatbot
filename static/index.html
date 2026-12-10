@@ -3542,7 +3542,7 @@
         if (pendingDraft) {
           CURRENT_DRAFT_ID = pendingDraft.id;
           if (pendingDraft.type === "weekly") { WEEK_MENU_DATA = pendingDraft.data; PREP_PLAN_DATA = pendingDraft.data.prep || null; MEALPLAN_DATA = null; }
-          else { MEALPLAN_DATA = pendingDraft.data; WEEK_MENU_DATA = null; }
+          else { MEALPLAN_DATA = pendingDraft.data; WEEK_MENU_DATA = null; PREP_PLAN_DATA = null; }
         } else if (ACTIVE_PLAN) {
           CURRENT_DRAFT_ID = "";
           if (ACTIVE_PLAN.type === "weekly") { WEEK_MENU_DATA = ACTIVE_PLAN.data; PREP_PLAN_DATA = ACTIVE_PLAN.data.prep || null; MEALPLAN_DATA = null; }
@@ -3601,7 +3601,7 @@
         ACTIVE_PLAN = { id: res.id, status: "current", type: Array.isArray(res.data.days) ? "weekly" : "daily", data: res.data };
         CURRENT_DRAFT_ID = "";
         if (Array.isArray(res.data.days)) { WEEK_MENU_DATA = res.data; MEALPLAN_DATA = null; }
-        else { MEALPLAN_DATA = res.data; WEEK_MENU_DATA = null; }
+        else { MEALPLAN_DATA = res.data; WEEK_MENU_DATA = null; PREP_PLAN_DATA = null; }
         haptic("success");
         toast("Предыдущий рацион восстановлен");
         await loadMealPlans();
