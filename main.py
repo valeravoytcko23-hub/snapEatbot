@@ -5116,6 +5116,12 @@ def _meal_plan_exclusion_terms(raw: str) -> list[str]:
             item = re.sub(r"\s+", " ", item).strip(" .:")
             if len(item) >= 3:
                 terms.append(item)
+                # Add a conservative stem so common Russian inflections still match
+                # catalog names (e.g. "молока" -> "молок", "орехи" -> "орех").
+                for suffix in ("ами", "ями", "ого", "его", "ыми", "ими", "ов", "ев", "ы", "и", "а", "я", "у", "ю", "е", "о"):
+                    if item.endswith(suffix) and len(item) - len(suffix) >= 4:
+                        terms.append(item[:-len(suffix)])
+                        break
     return list(dict.fromkeys(terms))
 
 
