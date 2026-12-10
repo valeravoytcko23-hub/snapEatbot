@@ -2599,6 +2599,7 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                 PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, timeout_sec=50.0, max_tokens=4096
             )
             data = _extract_json_obj(raw)
+            blocked_foods = [x.strip().lower() for x in re.split(r"[,;\n]+", str(ctx.get("allergies") or "")) if x.strip()]
             meals = []
             for ml in (data.get("meals") or [])[:4]:
                 if not isinstance(ml, dict):
@@ -2609,7 +2610,7 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                     if isinstance(it, dict):
                         try:
                             normalized_item = _normalize_ai_item(it)
-                            if normalized_item:
+                            if normalized_item and not any(term in normalized_item["name"].lower() for term in blocked_foods):
                                 valid_items.append(normalized_item)
                         except Exception:
                             continue
@@ -2652,6 +2653,8 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
         except Exception as e:
             log.warning("Mealplan AI failed; using local fallback: %s", _err(e))
             await adb_log("WARNING", "mealplan_fallback", _err(e))
+            if ctx.get("allergies"):
+                raise HTTPException(502, "Не удалось безопасно составить рацион с учётом аллергий. Попробуйте ещё раз или уточните исключения.") from e
             fallback = _local_mealplan_fallback(norm_rem)
             if fallback.get("meals"):
                 _cache_set(cache_key, fallback)
@@ -2758,6 +2761,7 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         return fallback
     try:
         data = _extract_json_obj(raw)
+        blocked_foods = [x.strip().lower() for x in re.split(r"[,;\n]+", str(profile.get("allergies") or "")) if x.strip()]
         days = []
         grocery = {}
         for day in (data.get("days") or [])[:7]:
@@ -2771,7 +2775,7 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
                 items = []
                 for raw_item in (meal.get("items") or [])[:4]:
                     item = _normalize_ai_item(raw_item)
-                    if item:
+                    if item and not any(term in item["name"].lower() for term in blocked_foods):
                         items.append(item)
                 if len(items) >= 2:
                     meals.append({"meal": meal_key, "title": str(meal.get("title") or meal_key)[:60], "items": items})
