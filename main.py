@@ -5164,7 +5164,9 @@ def _activate_meal_plan(uid: int, plan_id: str, restore: bool = False) -> dict:
             if row["status"] == "current":
                 return dict(row)
             if restore:
+                cur.execute(_pg_sql("DELETE FROM meal_plan_options WHERE uid=? AND plan_id IN (SELECT id FROM meal_plans WHERE uid=? AND status='draft')"), (uid, uid))
                 cur.execute(_pg_sql("DELETE FROM meal_plans WHERE uid=? AND status='draft'"), (uid,))
+            cur.execute(_pg_sql("DELETE FROM meal_plan_options WHERE uid=? AND plan_id=?"), (uid, plan_id))
             cur.execute(_pg_sql("UPDATE meal_plans SET status='archived' WHERE uid=? AND status='current'"), (uid,))
             cur.execute(_pg_sql("UPDATE meal_plans SET status='current',confirmed_at=? WHERE id=? AND uid=?"), (now_ts, plan_id, uid))
             cur.execute(_pg_sql("SELECT id,plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=?"), (plan_id, uid))
@@ -5204,13 +5206,23 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
     return out
 
 
-def _replace_meal_plan_draft(uid: int, plan_id: str, day_index: int, meal_index: int, replacement: dict) -> dict:
+def _replace_meal_plan_draft(uid: int, plan_id: str, day_index: int, meal_index: int, option_index: int) -> dict:
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
             row = cur.fetchone()
             if not row or row["status"] != "draft":
                 raise HTTPException(409, "Черновик уже подтверждён или больше недоступен")
+            cur.execute(_pg_sql("""SELECT options_json,created_at FROM meal_plan_options
+                WHERE uid=? AND plan_id=? AND kind='meal' AND day_index=? AND meal_index=? AND item_index=0 FOR UPDATE"""),
+                (uid, plan_id, day_index, meal_index))
+            saved = cur.fetchone()
+            if not saved or int(time.time()) - int(saved["created_at"] or 0) > 1200:
+                raise HTTPException(410, "Варианты устарели. Запросите замену ещё раз.")
+            options = json.loads(saved["options_json"] or "[]")
+            if option_index >= len(options):
+                raise HTTPException(400, "Такого варианта больше нет")
+            replacement = options[option_index]
             data = json.loads(row["plan_json"])
             days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
             if day_index >= len(days) or meal_index >= len(days[day_index].get("meals") or []):
@@ -5225,7 +5237,11 @@ def _replace_meal_plan_draft(uid: int, plan_id: str, day_index: int, meal_index:
                 data["meals"] = days[0]["meals"]
             data = _recalculate_meal_plan(data, row["plan_type"])
             cur.execute(_pg_sql("UPDATE meal_plans SET plan_json=? WHERE id=? AND uid=? AND status='draft'"),
-                        (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, uid))
+                (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, uid))
+            cur.execute(_pg_sql("DELETE FROM meal_plan_options WHERE uid=? AND plan_id=? AND kind='meal' AND day_index=? AND meal_index=?"),
+                (uid, plan_id, day_index, meal_index))
+            cur.execute(_pg_sql("DELETE FROM meal_plan_options WHERE uid=? AND plan_id=? AND kind='ingredient' AND day_index=? AND meal_index=?"),
+                (uid, plan_id, day_index, meal_index))
             return data
     return _run_in_conn(_op)
 
@@ -5271,6 +5287,7 @@ async def discard_meal_plan(plan_id: str, init_data: str = "", x_init_data: str 
     tu = auth(x_init_data or init_data)
     if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
         raise HTTPException(400, "Некорректный идентификатор рациона")
+    await arun_rc("DELETE FROM meal_plan_options WHERE uid=? AND plan_id=?", (tu["id"], plan_id))
     changed = await arun_rc("DELETE FROM meal_plans WHERE id=? AND uid=? AND status='draft'", (plan_id, tu["id"]))
     if not changed:
         raise HTTPException(404, "Черновик не найден")
@@ -5290,7 +5307,7 @@ class MealPlanReplacementMeal(BaseModel):
 class MealPlanReplacementReq(BaseModel):
     day_index: int = Field(0, ge=0, le=6)
     meal_index: int = Field(0, ge=0, le=3)
-    meal: MealPlanReplacementMeal
+    option_index: int = Field(ge=0, le=2)
 
 
 @app.post("/api/meal-plans/{plan_id}/alternatives")
@@ -5332,6 +5349,7 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
             options.append({"meal": current.get("meal", "snack"), "title": str(option.get("title") or "Новый вариант")[:60], "items": items})
     if not options:
         raise HTTPException(502, "ИИ не смог подобрать замену. Попробуйте ещё раз.")
+    await asyncio.to_thread(_store_meal_plan_options, int(tu["id"]), plan_id, "meal", r.day_index, r.meal_index, 0, options)
     return {"options": options}
 
 
@@ -5340,14 +5358,19 @@ async def replace_meal_in_plan(plan_id: str, r: MealPlanReplacementReq, init_dat
     tu = auth(x_init_data or init_data)
     if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
         raise HTTPException(400, "Некорректный идентификатор рациона")
-    clean_items = [it.model_dump() for it in r.meal.items]
+    rows = await arun("""SELECT options_json FROM meal_plan_options WHERE uid=? AND plan_id=? AND kind='meal'
+        AND day_index=? AND meal_index=? AND item_index=0""", (tu["id"], plan_id, r.day_index, r.meal_index))
+    if not rows:
+        raise HTTPException(410, "Варианты устарели. Запросите замену ещё раз.")
+    options = json.loads(rows[0]["options_json"] or "[]")
+    if r.option_index >= len(options):
+        raise HTTPException(400, "Такого варианта больше нет")
     user = await asyncio.to_thread(get_user, int(tu["id"]))
     blocked = _meal_plan_exclusion_terms(str(user.get("allergies") or ""))
-    if any(term in item["name"].lower() for item in clean_items for term in blocked):
+    if any(term in item["name"].lower() for item in options[r.option_index].get("items") or [] for term in blocked):
         raise HTTPException(400, "В выбранной замене есть продукт из списка исключений")
     data = await asyncio.to_thread(
-        _replace_meal_plan_draft, int(tu["id"]), plan_id, r.day_index, r.meal_index,
-        {"title": r.meal.title, "items": clean_items},
+        _replace_meal_plan_draft, int(tu["id"]), plan_id, r.day_index, r.meal_index, r.option_index,
     )
     return {"ok": True, "data": data}
 
@@ -5567,6 +5590,13 @@ async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data
     return {"prep": prep, "data": updated}
 
 
+def _mealplan_preferences_with_pantry(prefs: str, pantry_rows: list[dict]) -> str:
+    base = re.sub(r"\\s+", " ", str(prefs or "").strip())[:300]
+    stock = [f"{str(x.get('name') or '')[:50]} ({round(float(x.get('grams') or 0))} г)" for x in (pantry_rows or [])[:20] if float(x.get("grams") or 0) > 0]
+    suffix = "Продукты уже дома: " + ", ".join(stock) if stock else ""
+    return " ".join(x for x in (base, suffix) if x)[:700]
+
+
 class MealPlanReq(BaseModel):
     day: str = ""
     prefs: str = Field("", max_length=300)
@@ -5594,9 +5624,11 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
         rem = {k: (u[k] or 0) - tot[k] for k in tot}
         if rem["kcal"] < 250:
             rem = {k: u[k] or 0 for k in ("kcal", "p", "f", "c")}
+        pantry_rows = await arun("SELECT name,grams FROM user_pantry WHERE uid=? ORDER BY updated_at DESC LIMIT 20", (tu["id"],))
+        effective_prefs = _mealplan_preferences_with_pantry(r.prefs, pantry_rows)
         plan_data = await ask_mealplan_ai(
             rem,
-            r.prefs,
+            effective_prefs,
             user_ctx={
                 "goal": u.get("goal"),
                 "workouts_per_week": u.get("workouts_per_week"),
@@ -5610,7 +5642,8 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
     try:
-        plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, r.prefs)
+        plan_data = _recalculate_meal_plan(plan_data, "daily")
+        plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, effective_prefs)
     except BaseException:
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
