@@ -5165,7 +5165,7 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
     return out
 
 
-def _replace_meal_plan_draft(uid: int, plan_id: str, plan_type: str, day_index: int, meal_index: int, replacement: dict) -> dict:
+def _replace_meal_plan_draft(uid: int, plan_id: str, day_index: int, meal_index: int, replacement: dict) -> dict:
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
@@ -5307,7 +5307,7 @@ async def replace_meal_in_plan(plan_id: str, r: MealPlanReplacementReq, init_dat
     if any(term in item["name"].lower() for item in clean_items for term in blocked):
         raise HTTPException(400, "В выбранной замене есть продукт из списка исключений")
     data = await asyncio.to_thread(
-        _replace_meal_plan_draft, int(tu["id"]), plan_id, "", r.day_index, r.meal_index,
+        _replace_meal_plan_draft, int(tu["id"]), plan_id, r.day_index, r.meal_index,
         {"title": r.meal.title, "items": clean_items},
     )
     return {"ok": True, "data": data}
@@ -5382,6 +5382,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     cached = _cache_get(cache_key)
     if cached is not None:
         cached_result = json.loads(json.dumps(cached))
+        cached_result.setdefault("target", targets)
         plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", cached_result, clean_prefs)
         cached_result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": "cache"})
         return cached_result
@@ -5402,6 +5403,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
                 raise HTTPException(502, "Не удалось безопасно учесть указанные аллергии. Попробуйте позже или уточните список исключений.") from exc
             result = _local_weekly_mealplan_fallback(targets)
             _cache_set(cache_key, result)
+        result.setdefault("target", targets)
         plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", result, clean_prefs)
         result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
         return result
