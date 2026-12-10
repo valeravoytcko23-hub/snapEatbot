@@ -2576,6 +2576,8 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
             ctx_parts.append(f"тренировок/нед={ctx['workouts_per_week']}({ctx.get('workout_type') or 'mixed'})")
         if ctx.get("food_pref"):
             ctx_parts.append(f"рацион={ctx['food_pref']}")
+        if ctx.get("allergies"):
+            ctx_parts.append(f"АЛЛЕРГИИ И СТРОГИЕ ИСКЛЮЧЕНИЯ={ctx['allergies']}")
         ctx_line = f"Контекст: {', '.join(ctx_parts)}. " if ctx_parts else ""
 
         prompt = (
@@ -2749,6 +2751,8 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         )
     except Exception as exc:
         log.warning("Weekly mealplan AI failed; using local fallback: %s", _err(exc))
+        if profile.get("allergies"):
+            raise HTTPException(502, "Не удалось безопасно составить меню с учётом аллергий. Попробуйте позже.") from exc
         fallback = _local_weekly_mealplan_fallback(targets)
         _cache_set(cache_key, fallback)
         return fallback
@@ -2793,6 +2797,8 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         }
     except Exception as exc:
         log.warning("Weekly mealplan response invalid; using complete local fallback: %s", _err(exc))
+        if profile.get("allergies"):
+            raise HTTPException(502, "Ответ ИИ не прошёл проверку ограничений. Попробуйте ещё раз.") from exc
         result = _local_weekly_mealplan_fallback(targets)
     _cache_set(cache_key, result)
     return result
