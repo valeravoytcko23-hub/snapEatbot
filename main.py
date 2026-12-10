@@ -809,6 +809,7 @@ def init_db():
     )""")
     run("CREATE INDEX IF NOT EXISTS ix_meal_plans_uid_status ON meal_plans(uid, status, created_at DESC)")
     run("CREATE UNIQUE INDEX IF NOT EXISTS ux_meal_plans_one_current ON meal_plans(uid) WHERE status='current'")
+    run("CREATE UNIQUE INDEX IF NOT EXISTS ux_meal_plans_one_draft ON meal_plans(uid) WHERE status='draft'")
     # Persistent shared product catalogue: barcode hits survive app restarts and
     # are reused across all users instead of relying only on the process cache.
     run("""CREATE TABLE IF NOT EXISTS food_products(
@@ -5090,11 +5091,29 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
 
 def _create_meal_plan_draft(uid: int, plan_type: str, data: dict, preferences: str = "") -> str:
     plan_id = uuid.uuid4().hex
-    run(
-        "INSERT INTO meal_plans(id,uid,plan_type,status,plan_json,preferences,created_at,confirmed_at) VALUES(?,?,?,'draft',?,?,?,0)",
-        (plan_id, int(uid), plan_type, json.dumps(data, ensure_ascii=False, separators=(",", ":")), str(preferences or "")[:300], int(time.time())),
-    )
+    values = (plan_id, int(uid), plan_type, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+              str(preferences or "")[:300], int(time.time()))
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
+            if not cur.fetchone():
+                raise HTTPException(404, "Пользователь не найден")
+            # Keep one editable draft per user; the active plan is never touched here.
+            cur.execute(_pg_sql("DELETE FROM meal_plans WHERE uid=? AND status='draft'"), (uid,))
+            cur.execute(_pg_sql("INSERT INTO meal_plans(id,uid,plan_type,status,plan_json,preferences,created_at,confirmed_at) VALUES(?,?,?,'draft',?,?,?,0)"), values)
+    _run_in_conn(_op)
     return plan_id
+
+
+def _meal_plan_exclusion_terms(raw: str) -> list[str]:
+    terms = []
+    for part in re.split(r"[,;\\n]+", str(raw or "").lower()):
+        clean = re.sub(r"^(?:у меня\\s+)?(?:аллергия(?:\\s+на)?|непереносимость(?:\\s+на)?|не ем|не употребляю|исключить|без)\\s*", "", part.strip())
+        for item in re.split(r"\\s+и\\s+", clean):
+            item = re.sub(r"\\s+", " ", item).strip(" .:")
+            if len(item) >= 3:
+                terms.append(item)
+    return list(dict.fromkeys(terms))
 
 
 def _activate_meal_plan(uid: int, plan_id: str, restore: bool = False) -> dict:
@@ -5193,10 +5212,15 @@ class MealPlanAlternativesReq(BaseModel):
     meal_index: int = Field(0, ge=0, le=3)
 
 
+class MealPlanReplacementMeal(BaseModel):
+    title: str = Field(min_length=1, max_length=60)
+    items: list[Item] = Field(min_length=1, max_length=6)
+
+
 class MealPlanReplacementReq(BaseModel):
     day_index: int = Field(0, ge=0, le=6)
     meal_index: int = Field(0, ge=0, le=3)
-    meal: dict
+    meal: MealPlanReplacementMeal
 
 
 @app.post("/api/meal-plans/{plan_id}/alternatives")
@@ -5254,13 +5278,17 @@ async def replace_meal_in_plan(plan_id: str, r: MealPlanReplacementReq, init_dat
     days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
     if r.day_index >= len(days) or r.meal_index >= len(days[r.day_index].get("meals") or []):
         raise HTTPException(404, "Приём пищи не найден")
-    clean_items = [Item.model_validate(x).model_dump() for x in (r.meal.get("items") or [])[:6]]
+    clean_items = [it.model_dump() for it in r.meal.items]
+    user = await asyncio.to_thread(get_user, int(tu["id"]))
+    blocked = _meal_plan_exclusion_terms(str(user.get("allergies") or ""))
+    if any(term in item["name"].lower() for item in clean_items for term in blocked):
+        raise HTTPException(400, "В выбранной замене есть продукт из списка исключений")
     if not clean_items:
         raise HTTPException(400, "В замене должны быть продукты")
     old_meal = days[r.day_index]["meals"][r.meal_index]
     days[r.day_index]["meals"][r.meal_index] = {
         "meal": old_meal.get("meal", "snack"),
-        "title": str(r.meal.get("title") or "Новое блюдо")[:60],
+        "title": r.meal.title,
         "items": clean_items,
     }
     if row["plan_type"] == "daily":
