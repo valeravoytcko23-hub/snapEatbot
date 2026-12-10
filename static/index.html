@@ -1373,6 +1373,8 @@
     let ACTIVE_PLAN = null;
     let SAVED_PLAN_HISTORY = [];
     let MEALPLAN_STYLE_PREFS = [];
+    let PANTRY_ITEMS = [];
+    let PREP_PLAN_DATA = null;
     let LAST_ERROR = null;
     let SHOW_FULL_PROFILE_FORM = false;
     let WEEK_DATA = null;
@@ -2072,6 +2074,107 @@
       '<section class="card"><div class="game-section-head"><div><h3 class="h3" style="margin:0;">Отчёт за неделю</h3><div class="sub">'+esc(report.week_start || '')+' — '+esc(report.week_end || '')+'</div></div><span style="font-size:22px;">📊</span></div><div class="game-stats" style="margin:0;"><div class="game-stat"><strong>'+Number(cur.days_logged || 0)+'/7</strong><span>Дней в дневнике</span></div><div class="game-stat"><strong>'+Number(cur.meals || 0)+'</strong><span>Приёмов пищи</span></div><div class="game-stat"><strong>'+Number(cur.avg_protein || 0)+' г</strong><span>Белка в среднем</span></div></div><div class="game-week-days">'+weekStrip+'</div><div class="item-row" style="margin-top:12px;"><div class="row"><span class="sub" style="margin:0;">Средняя калорийность</span><b>'+Number(cur.avg_kcal || 0)+' ккал/день</b></div><div class="row" style="margin-top:7px;"><span class="sub" style="margin:0;">К прошлой неделе</span><b style="color:'+(kcalDiff>0?'var(--gold)':'var(--accent)')+';">'+(prev.days_logged?(kcalDiff>0?'+':'')+kcalDiff+' ккал · белок '+(proteinDiff>0?'+':'')+proteinDiff+' г':'Собираем первую неделю')+'</b></div></div><div class="sub" style="margin-top:9px;">Отчёт обновляется автоматически по записям в дневнике. Цифры помогают видеть привычки, а не оценивать себя.</div></section>';
     }
 
+
+    async function loadPantry() {
+      try {
+        const res = await api("/api/pantry");
+        PANTRY_ITEMS = Array.isArray(res.items) ? res.items : [];
+        if (TAB === "plan") render();
+      } catch (e) { console.warn("Pantry unavailable", e); }
+    }
+
+    function renderShoppingList(grocery) {
+      const stock = new Map(PANTRY_ITEMS.map(x => [String(x.name || "").trim().toLocaleLowerCase("ru-RU"), num(x.grams)]));
+      if (!Array.isArray(grocery) || !grocery.length) return '<p class="sub">Список покупок пока пуст.</p>';
+      return grocery.map(g => {
+        const have = stock.get(String(g.name || "").trim().toLocaleLowerCase("ru-RU")) || 0;
+        const need = Math.max(0, num(g.grams) - have);
+        return '<div class="row-tight sub" style="justify-content:space-between;margin-top:6px;"><span>' + esc(g.name) +
+          (have > 0 ? ' <span style="color:var(--muted);">(дома ' + Math.round(have) + ' г)</span>' : '') +
+          '</span><b>' + (need > 0 ? Math.round(need) + ' г купить' : '✓ хватает дома') + '</b></div>';
+      }).join("");
+    }
+
+    function renderPantryCard() {
+      return `<div class="card" style="margin-top:12px;">
+        <div class="row"><h3 class="h3" style="margin:0;">🥫 Что есть дома</h3><span class="pill accent">${PANTRY_ITEMS.length} продуктов</span></div>
+        <p class="sub">Добавляй продукты и примерный остаток. Список покупок будет вычитать то, что уже есть.</p>
+        <div class="row" style="gap:7px;margin-top:10px;">
+          <input id="pantryName" class="f1" placeholder="Например, гречка" maxlength="120">
+          <input id="pantryGrams" type="number" min="1" max="100000" step="1" placeholder="г" style="width:86px;">
+        </div>
+        <button class="btn sm" style="width:100%;margin-top:8px;" onclick="addPantryItem()">Добавить продукт</button>
+        ${PANTRY_ITEMS.length ? PANTRY_ITEMS.map(x => `<div class="row-tight" style="justify-content:space-between;margin-top:8px;"><span>${esc(x.name)} · ${Math.round(num(x.grams))} г</span><button class="btn sm secondary" onclick="deletePantryItem(${num(x.id)})">Убрать</button></div>`).join("") : '<p class="sub" style="margin-top:10px;">Пока ничего не добавлено.</p>'}
+      </div>`;
+    }
+
+    async function addPantryItem() {
+      const name = (document.getElementById("pantryName")?.value || "").trim();
+      const grams = num(document.getElementById("pantryGrams")?.value);
+      if (!name || grams <= 0) return toast("Укажи продукт и его количество в граммах");
+      try {
+        await api("/api/pantry", { method: "POST", body: JSON.stringify({ name, grams }) });
+        await loadPantry();
+        toast("Добавлено в кладовую");
+      } catch (e) { toast(e.message); }
+    }
+
+    async function deletePantryItem(id) {
+      try { await api("/api/pantry/" + id, { method: "DELETE" }); await loadPantry(); }
+      catch (e) { toast(e.message); }
+    }
+
+    async function replacePlanIngredient(dayIndex, mealIndex, itemIndex) {
+      if (!CURRENT_DRAFT_ID) return toast("Сначала создайте черновик рациона");
+      try {
+        toast("Подбираю замену ингредиента...");
+        const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/ingredient-alternatives", {
+          method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, item_index: itemIndex }), timeoutMs: 45000
+        });
+        window._PLAN_INGREDIENT_OPTIONS = res.options || [];
+        const html = '<h3 class="h3">Замена ингредиента</h3><p class="sub">Остальные продукты блюда останутся без изменений.</p>' +
+          window._PLAN_INGREDIENT_OPTIONS.map((x, idx) => '<div class="tariff" style="margin-top:8px;"><b>' + esc(x.name) + '</b><div class="meal-meta">' +
+            Math.round(num(x.grams)) + ' г · ' + Math.round(num(x.kcal)) + ' ккал · Б ' + num(x.p) + ' · Ж ' + num(x.f) + ' · У ' + num(x.c) +
+            '</div><button class="btn sm" style="width:100%;margin-top:8px;" onclick="applyPlanIngredient(' + dayIndex + ',' + mealIndex + ',' + itemIndex + ',' + idx + ')">Выбрать</button></div>').join("");
+        openSheet(html);
+      } catch (e) { toast(e.message); }
+    }
+
+    async function applyPlanIngredient(dayIndex, mealIndex, itemIndex, optionIndex) {
+      if (!CURRENT_DRAFT_ID) return toast("Черновик больше недоступен");
+      try {
+        const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/ingredient-replace", {
+          method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, item_index: itemIndex, option_index: optionIndex })
+        });
+        if (WEEK_MENU_DATA) WEEK_MENU_DATA = res.data; else MEALPLAN_DATA = res.data;
+        closeSheet();
+        render();
+        toast("Ингредиент заменён, КБЖУ пересчитаны");
+      } catch (e) { toast(e.message); }
+    }
+
+    async function generateBatchPrep() {
+      const planId = CURRENT_DRAFT_ID || ACTIVE_PLAN?.id;
+      if (!planId || !WEEK_MENU_DATA) return toast("Сначала открой недельный рацион");
+      try {
+        toast("Планирую заготовки...");
+        const res = await api("/api/meal-plans/" + planId + "/prep", { method: "POST", body: "{}", timeoutMs: 55000 });
+        PREP_PLAN_DATA = res.prep || null;
+        if (ACTIVE_PLAN?.id === planId) ACTIVE_PLAN.data = res.data;
+        if (WEEK_MENU_DATA) WEEK_MENU_DATA.prep = PREP_PLAN_DATA;
+        render();
+        toast("План готовки готов");
+      } catch (e) { toast(e.message); }
+    }
+
+    function renderBatchPrep() {
+      if (!PREP_PLAN_DATA) return "";
+      return `<div class="tariff" style="margin-top:10px;"><b>🍳 Заготовки на несколько дней</b>
+        ${(PREP_PLAN_DATA.batches || []).map((b, i) => `<div style="margin-top:10px;"><b>${esc(b.title)}</b><div class="sub">Дни: ${(b.covers_days || []).map(x => "День " + x).join(", ")}</div>
+          <div class="meal-meta">${(b.ingredients || []).map(esc).join(" · ")}</div><ol style="padding-left:20px;">${(b.steps || []).map(x => "<li>" + esc(x) + "</li>").join("")}</ol></div>`).join("")}
+        <p class="sub" style="margin-top:8px;">${esc(PREP_PLAN_DATA.storage_note || "")}</p></div>`;
+    }
+
     function render() {
       const app = document.getElementById("app");
       const nav = document.getElementById("nav");
@@ -2600,7 +2703,7 @@
                     ${(d.meals || []).map((m, mi) => `
                       <div style="margin-top:8px;">
                         <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div>
-                        ${(m.items || []).map(i => `<div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div>`).join("")}
+                        ${(m.items || []).map((i, ii) => `<div class="row-tight" style="justify-content:space-between;margin-top:4px;"><div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div><button class="btn sm secondary" onclick="replacePlanIngredient(${di},${mi},${ii})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>↔</button></div>`).join("")}
                       </div>
                     `).join("")}
                     <div class="sub">Б ${num(d.totals?.p)} г · Ж ${num(d.totals?.f)} г · У ${num(d.totals?.c)} г</div>
@@ -2608,8 +2711,10 @@
                   </div>
                 `).join("")}
                 <details style="margin-top:10px;"><summary style="cursor:pointer;font-weight:700;">🛒 Список покупок на неделю</summary>
-                  ${(WEEK_MENU_DATA.grocery || []).map(g => `<div class="row-tight sub" style="justify-content:space-between;margin-top:5px;"><span>${esc(g.name)}</span><b>${Math.round(num(g.grams))} г</b></div>`).join("")}
+                  ${renderShoppingList(WEEK_MENU_DATA.grocery || [])}
                 </details>
+                <button class="btn secondary" style="width:100%;margin-top:10px;" onclick="generateBatchPrep()">🍳 Составить план готовки на 2–3 дня</button>
+                ${renderBatchPrep()}
                 ${WEEK_MENU_DATA.tip ? `<p class="sub">💡 ${esc(WEEK_MENU_DATA.tip)}</p>` : ""}
                 ${CURRENT_DRAFT_ID ? `<div class="row" style="margin-top:12px;"><button class="btn secondary f1" onclick="discardMealPlanDraft()">Отменить</button><button class="btn gold f1" onclick="confirmMealPlan()">Подтвердить и сохранить</button></div>` : ""}
               </div>
@@ -2623,7 +2728,7 @@
                       <b>${esc(m.title || mealLabel(m.meal))}</b>
                       <div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(0,${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div>
                     </div>
-                    ${(m.items || []).map(i => `<div class="meal-meta" style="margin-top:4px;">• ${esc(i.name)} (${Math.round(num(i.grams))}г) — ${Math.round(num(i.kcal))} ккал</div>`).join("")}
+                    ${(m.items || []).map((i, ii) => `<div class="row-tight" style="justify-content:space-between;margin-top:4px;"><div class="meal-meta">• ${esc(i.name)} (${Math.round(num(i.grams))}г) — ${Math.round(num(i.kcal))} ккал</div><button class="btn sm secondary" onclick="replacePlanIngredient(0,${mi},${ii})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>↔</button></div>`).join("")}
                   </div>
                 `).join("")}
                 <div class="sub" style="margin-top:8px;">
@@ -2633,6 +2738,7 @@
                   У ${Math.round((MEALPLAN_DATA.meals || []).reduce((acc, ml) => acc + (ml.items || []).reduce((s, x) => s + num(x.c), 0), 0) * 10) / 10}г
                 </div>
                 ${MEALPLAN_DATA.needs_review ? `<p class="sub" style="margin-top:8px;color:var(--gold);">⚠️ Автопроверка нашла отклонение от целевых КБЖУ. Проверьте итоговые значения и порции перед добавлением.</p>` : ""}
+                <details style="margin-top:10px;"><summary style="cursor:pointer;font-weight:700;">🛒 Что нужно докупить</summary>${renderShoppingList(MEALPLAN_DATA.grocery || [])}</details>
                 ${MEALPLAN_DATA.tip ? `<p class="sub" style="margin-top:8px;color:var(--text);">💡 ${esc(MEALPLAN_DATA.tip)}</p>` : ""}
                 ${CURRENT_DRAFT_ID ? `<div class="row" style="margin-top:12px;"><button class="btn secondary f1" onclick="discardMealPlanDraft()">Отменить</button><button class="btn gold f1" onclick="confirmMealPlan()">Подтвердить и сохранить</button></div>` : ""}
               </div>
@@ -2644,6 +2750,7 @@
               <div class="row"><b>История рационов</b><span class="pill accent">${SAVED_PLAN_HISTORY.length}</span></div>
               ${SAVED_PLAN_HISTORY.map(p => `<div class="row" style="margin-top:9px;gap:8px;"><div><b>${p.type === "weekly" ? "Меню на неделю" : "Рацион на день"}</b><div class="sub">${new Date(num(p.created_at) * 1000).toLocaleDateString("ru-RU")}</div></div><button class="btn sm secondary" onclick="restoreMealPlan(${jsArg(p.id)})">Восстановить</button></div>`).join("")}
             </div>` : ""}
+          ${renderPantryCard()}
           <div class="card" id="tariffsSection">
             <div class="row" style="gap:8px;align-items:center;">
               <h3 class="h3" style="margin:0;">👑 SnapEat Pro и пакеты запросов</h3>
@@ -2825,7 +2932,7 @@
         S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`);
         render();
         if (TAB === "today") loadWeek();
-        if (TAB === "plan") loadMealPlans();
+        if (TAB === "plan") { loadMealPlans(); loadPantry(); }
       } catch (e) {
         LAST_ERROR = e;
         if (!S) renderFallback(e);
@@ -3408,10 +3515,10 @@
         const pendingDraft = res.draft || null;
         if (pendingDraft) {
           CURRENT_DRAFT_ID = pendingDraft.id;
-          if (pendingDraft.type === "weekly") { WEEK_MENU_DATA = pendingDraft.data; MEALPLAN_DATA = null; }
+          if (pendingDraft.type === "weekly") { WEEK_MENU_DATA = pendingDraft.data; PREP_PLAN_DATA = pendingDraft.data.prep || null; MEALPLAN_DATA = null; }
           else { MEALPLAN_DATA = pendingDraft.data; WEEK_MENU_DATA = null; }
         } else if (!CURRENT_DRAFT_ID && ACTIVE_PLAN) {
-          if (ACTIVE_PLAN.type === "weekly") { WEEK_MENU_DATA = ACTIVE_PLAN.data; MEALPLAN_DATA = null; }
+          if (ACTIVE_PLAN.type === "weekly") { WEEK_MENU_DATA = ACTIVE_PLAN.data; PREP_PLAN_DATA = ACTIVE_PLAN.data.prep || null; MEALPLAN_DATA = null; }
           else { MEALPLAN_DATA = ACTIVE_PLAN.data; WEEK_MENU_DATA = null; }
         }
         if (TAB === "plan") render();
