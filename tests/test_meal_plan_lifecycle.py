@@ -37,6 +37,19 @@ class MealPlanLifecycleTests(unittest.TestCase):
         self.assertIn("Не делай брокколи, киноа, авокадо", self.backend)
         self.assertIn("Не используй брокколи, киноа, авокадо", self.backend)
 
+    def test_local_daily_fallback_uses_common_foods_and_respects_exclusions(self):
+        start = self.backend.index("def _local_mealplan_fallback(")
+        end = self.backend.index("async def ask_mealplan_ai(", start)
+        fallback = self.backend[start:end]
+        self.assertNotIn("Брокколи", fallback)
+        self.assertNotIn("Киноа", fallback)
+        self.assertIn("_meal_plan_exclusion_terms(excluded)", fallback)
+
+    def test_replacement_payload_is_validated_and_allergy_checked(self):
+        self.assertIn("items: list[Item] = Field(min_length=1, max_length=6)", self.backend)
+        self.assertIn("В выбранной замене есть продукт из списка исключений", self.backend)
+        self.assertIn("def _replace_meal_plan_draft", self.backend)
+
     def test_pending_draft_is_restored_after_mini_app_reload(self):
         self.assertIn('res.draft || null', self.frontend)
         self.assertIn('CURRENT_DRAFT_ID = pendingDraft.id', self.frontend)
