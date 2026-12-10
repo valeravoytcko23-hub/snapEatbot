@@ -83,7 +83,9 @@ class MealPlanLifecycleTests(unittest.TestCase):
 
     def test_weekly_cached_generation_still_consumes_quota(self):
         weekly = self.backend[self.backend.index("async def ai_weekly_plan("):]
-        cached = weekly[weekly.index("if cached is not None:"):weekly.index("mp_source = await asyncio.to_thread(consume_mealplan_quota", weekly.index("if cached is not None:") + 1)]
+        cached_start = weekly.index("if cached is not None:")
+        cached_end = weekly.index('cached_result.update({"plan_id": plan_id', cached_start)
+        cached = weekly[cached_start:cached_end]
         self.assertIn("consume_mealplan_quota", cached)
         self.assertIn("refund_mealplan_quota", cached)
 
