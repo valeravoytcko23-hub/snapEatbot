@@ -3517,9 +3517,15 @@
           CURRENT_DRAFT_ID = pendingDraft.id;
           if (pendingDraft.type === "weekly") { WEEK_MENU_DATA = pendingDraft.data; PREP_PLAN_DATA = pendingDraft.data.prep || null; MEALPLAN_DATA = null; }
           else { MEALPLAN_DATA = pendingDraft.data; WEEK_MENU_DATA = null; }
-        } else if (!CURRENT_DRAFT_ID && ACTIVE_PLAN) {
+        } else if (ACTIVE_PLAN) {
+          CURRENT_DRAFT_ID = "";
           if (ACTIVE_PLAN.type === "weekly") { WEEK_MENU_DATA = ACTIVE_PLAN.data; PREP_PLAN_DATA = ACTIVE_PLAN.data.prep || null; MEALPLAN_DATA = null; }
-          else { MEALPLAN_DATA = ACTIVE_PLAN.data; WEEK_MENU_DATA = null; }
+          else { MEALPLAN_DATA = ACTIVE_PLAN.data; WEEK_MENU_DATA = null; PREP_PLAN_DATA = null; }
+        } else {
+          CURRENT_DRAFT_ID = "";
+          WEEK_MENU_DATA = null;
+          MEALPLAN_DATA = null;
+          PREP_PLAN_DATA = null;
         }
         if (TAB === "plan") render();
       } catch (e) { console.warn("Meal plan history unavailable", e); }
@@ -3558,6 +3564,7 @@
       CURRENT_DRAFT_ID = "";
       MEALPLAN_DATA = null;
       WEEK_MENU_DATA = null;
+      PREP_PLAN_DATA = null;
       await loadMealPlans();
       render();
     }
@@ -3598,7 +3605,7 @@
       if (!meal || !CURRENT_DRAFT_ID) return toast("Вариант устарел. Запросите замену ещё раз.");
       try {
         const res = await api("/api/meal-plans/" + CURRENT_DRAFT_ID + "/replace", {
-          method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, meal })
+          method: "POST", body: JSON.stringify({ day_index: dayIndex, meal_index: mealIndex, option_index: optionIndex })
         });
         if (WEEK_MENU_DATA) WEEK_MENU_DATA = res.data; else MEALPLAN_DATA = res.data;
         closeSheet();
@@ -3616,6 +3623,7 @@
         toast("Составляю меню на неделю одним запросом...");
         if (CURRENT_DRAFT_ID) await discardMealPlanDraft();
         MEALPLAN_DATA = null;
+        PREP_PLAN_DATA = null;
         WEEK_MENU_DATA = await api("/api/ai/weekly-plan", {
           method: "POST", body: JSON.stringify({ prefs })
         });
@@ -3635,6 +3643,7 @@
         toast("Составляю рацион...");
         if (CURRENT_DRAFT_ID) await discardMealPlanDraft();
         WEEK_MENU_DATA = null;
+        PREP_PLAN_DATA = null;
         MEALPLAN_DATA = await api("/api/ai/mealplan", {
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, prefs })
