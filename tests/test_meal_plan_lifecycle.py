@@ -74,6 +74,17 @@ class MealPlanLifecycleTests(unittest.TestCase):
         self.assertIn("option_index: optionIndex", self.frontend)
         self.assertNotIn("meal_index: mealIndex, meal", self.frontend)
 
+    def test_weekly_meals_can_be_repeated_without_replacing_other_slots(self):
+        self.assertIn('@app.post("/api/meal-plans/{plan_id}/repeat")', self.backend)
+        self.assertIn("def _repeat_meal_plan_draft", self.backend)
+        self.assertIn('if m.get("meal") == source.get("meal")', self.backend)
+        self.assertIn("repeatPlanMeal(", self.frontend)
+        self.assertIn("applyRepeatPlanMeal(", self.frontend)
+
+    def test_meal_or_ingredient_changes_invalidate_batch_prep(self):
+        self.assertGreaterEqual(self.backend.count('data.pop("prep", None)'), 3)
+        self.assertIn("PREP_PLAN_DATA = null;", self.frontend)
+
     def test_batch_cooking_is_ai_backed_and_persisted(self):
         self.assertIn('@app.post("/api/meal-plans/{plan_id}/prep")', self.backend)
         self.assertIn("def _save_meal_plan_prep", self.backend)
