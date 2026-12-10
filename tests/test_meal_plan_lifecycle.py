@@ -46,7 +46,7 @@ class MealPlanLifecycleTests(unittest.TestCase):
         self.assertIn("_meal_plan_exclusion_terms(excluded)", fallback)
 
     def test_replacement_payload_is_validated_and_allergy_checked(self):
-        self.assertIn("items: list[Item] = Field(min_length=1, max_length=6)", self.backend)
+        self.assertIn("option_index: int = Field(ge=0, le=2)", self.backend)
         self.assertIn("В выбранной замене есть продукт из списка исключений", self.backend)
         self.assertIn("def _replace_meal_plan_draft", self.backend)
 
