@@ -5107,10 +5107,10 @@ def _create_meal_plan_draft(uid: int, plan_type: str, data: dict, preferences: s
 
 def _meal_plan_exclusion_terms(raw: str) -> list[str]:
     terms = []
-    for part in re.split(r"[,;\\n]+", str(raw or "").lower()):
-        clean = re.sub(r"^(?:у меня\\s+)?(?:аллергия(?:\\s+на)?|непереносимость(?:\\s+на)?|не ем|не употребляю|исключить|без)\\s*", "", part.strip())
-        for item in re.split(r"\\s+и\\s+", clean):
-            item = re.sub(r"\\s+", " ", item).strip(" .:")
+    for part in re.split(r"[,;\n]+", str(raw or "").lower()):
+        clean = re.sub(r"^(?:у меня\s+)?(?:аллергия(?:\s+на)?|непереносимость(?:\s+на)?|не ем|не употребляю|исключить|без)\s*", "", part.strip())
+        for item in re.split(r"\s+и\s+", clean):
+            item = re.sub(r"\s+", " ", item).strip(" .:")
             if len(item) >= 3:
                 terms.append(item)
     return list(dict.fromkeys(terms))
@@ -5235,7 +5235,7 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
     data = json.loads(row["plan_json"])
     user = await asyncio.to_thread(get_user, int(tu["id"]))
     allergy_text = str(user.get("allergies") or "")
-    allergy_terms = [x.strip().lower() for x in re.split(r"[,;\n]+", allergy_text) if x.strip()]
+    allergy_terms = _meal_plan_exclusion_terms(allergy_text)
     days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
     if r.day_index >= len(days) or r.meal_index >= len(days[r.day_index].get("meals") or []):
         raise HTTPException(404, "Приём пищи не найден")
