@@ -5124,6 +5124,7 @@ def _create_meal_plan_draft(uid: int, plan_type: str, data: dict, preferences: s
             if not cur.fetchone():
                 raise HTTPException(404, "Пользователь не найден")
             # Keep one editable draft per user; the active plan is never touched here.
+            cur.execute(_pg_sql("DELETE FROM meal_plan_options WHERE uid=? AND plan_id IN (SELECT id FROM meal_plans WHERE uid=? AND status='draft')"), (uid, uid))
             cur.execute(_pg_sql("DELETE FROM meal_plans WHERE uid=? AND status='draft'"), (uid,))
             cur.execute(_pg_sql("INSERT INTO meal_plans(id,uid,plan_type,status,plan_json,preferences,created_at,confirmed_at) VALUES(?,?,?,'draft',?,?,?,0)"), values)
     _run_in_conn(_op)
@@ -5297,11 +5298,6 @@ async def discard_meal_plan(plan_id: str, init_data: str = "", x_init_data: str 
 class MealPlanAlternativesReq(BaseModel):
     day_index: int = Field(0, ge=0, le=6)
     meal_index: int = Field(0, ge=0, le=3)
-
-
-class MealPlanReplacementMeal(BaseModel):
-    title: str = Field(min_length=1, max_length=60)
-    items: list[Item] = Field(min_length=1, max_length=6)
 
 
 class MealPlanReplacementReq(BaseModel):
