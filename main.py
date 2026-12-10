@@ -5117,7 +5117,7 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
 def _create_meal_plan_draft(uid: int, plan_type: str, data: dict, preferences: str = "") -> str:
     plan_id = uuid.uuid4().hex
     values = (plan_id, int(uid), plan_type, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
-              str(preferences or "")[:300], int(time.time()))
+              str(preferences or "")[:700], int(time.time()))
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
@@ -5461,11 +5461,11 @@ def _save_meal_plan_prep(uid: int, plan_id: str, prep: dict) -> dict:
 
 
 def _pantry_shortfall(grocery: list[dict], pantry: list[dict]) -> list[dict]:
-    stock = {re.sub(r"\\s+", " ", str(x.get("name") or "").strip().lower()): float(x.get("grams") or 0) for x in pantry}
+    stock = {re.sub(r"\s+", " ", str(x.get("name") or "").strip().lower()): float(x.get("grams") or 0) for x in pantry}
     out = []
     for item in grocery or []:
         name = str(item.get("name") or "Продукт")
-        need = max(0.0, float(item.get("grams") or 0) - stock.get(re.sub(r"\\s+", " ", name.strip().lower()), 0))
+        need = max(0.0, float(item.get("grams") or 0) - stock.get(re.sub(r"\s+", " ", name.strip().lower()), 0))
         if need > 0:
             out.append({"name": name, "grams": round(need, 1)})
     return out
@@ -5481,7 +5481,7 @@ async def get_pantry(init_data: str = "", x_init_data: str = Header(default=""))
 @app.post("/api/pantry")
 async def upsert_pantry_item(r: PantryItemReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
-    name = re.sub(r"\\s+", " ", r.name.strip())
+    name = re.sub(r"\s+", " ", r.name.strip())
     key = name.casefold()
     if not name or not key:
         raise HTTPException(400, "Укажите название продукта")
@@ -5591,7 +5591,7 @@ async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data
 
 
 def _mealplan_preferences_with_pantry(prefs: str, pantry_rows: list[dict]) -> str:
-    base = re.sub(r"\\s+", " ", str(prefs or "").strip())[:300]
+    base = re.sub(r"\s+", " ", str(prefs or "").strip())[:300]
     stock = [f"{str(x.get('name') or '')[:50]} ({round(float(x.get('grams') or 0))} г)" for x in (pantry_rows or [])[:20] if float(x.get("grams") or 0) > 0]
     suffix = "Продукты уже дома: " + ", ".join(stock) if stock else ""
     return " ".join(x for x in (base, suffix) if x)[:700]
