@@ -2580,18 +2580,26 @@
             </div>
             <p class="sub">Персональное меню из доступных продуктов строго под остаток калорий и макросов (в стиле Yazio и Lifesum).</p>
             <label>Пожелания (продукты дома, сладкое, ограничения)</label>
-            <textarea id="mpPrefs" rows="2" placeholder="Например: побольше белка, без жареного, есть творог, курица и гречка"></textarea>
+            <div class="chips" style="margin:8px 0;">
+              <button class="chip" onclick="toggleMealPlanChoice('Разнообразно')">Разнообразно</button>
+              <button class="chip" onclick="toggleMealPlanChoice('Привычная домашняя еда')">Домашняя еда</button>
+              <button class="chip" onclick="toggleMealPlanChoice('Быстро приготовить')">Быстро</button>
+              <button class="chip" onclick="toggleMealPlanChoice('Без повторов')">Без повторов</button>
+              <button class="chip" onclick="toggleMealPlanChoice('Бюджетно')">Бюджетно</button>
+            </div>
+            <textarea id="mpPrefs" rows="2" placeholder="Что есть дома, что любишь или не хочешь видеть в меню..."></textarea>
+            <p class="sub" style="margin-top:6px;">Россия · обычные продукты · режим Choice. Аллергии и строгие ограничения учитываются отдельно в профиле.</p>
             <button class="btn" id="btnGenPlan" style="margin-top:12px;" onclick="genMealplan()">✨ Сгенерировать рацион на сегодня</button>
             <button class="btn secondary" id="btnGenWeeklyPlan" style="margin-top:8px;" onclick="genWeeklyPlan()">🗓️ Составить меню на 7 дней</button>
             ${WEEK_MENU_DATA ? `
               <div style="margin-top:14px;">
-                <div class="row"><b>Меню на неделю</b><span class="pill accent">1 генерация ИИ</span></div>
+                <div class="row"><b>Меню на неделю</b><span class="pill ${CURRENT_DRAFT_ID ? "gold" : "accent"}">${CURRENT_DRAFT_ID ? "Черновик · не сохранён" : "Сохранённый рацион"}</span></div>
                 ${(WEEK_MENU_DATA.days || []).map((d, di) => `
                   <div class="tariff" style="margin-top:8px;">
                     <div class="row"><b>${esc(d.day)}</b><span class="sub">${Math.round(num(d.totals?.kcal))} ккал</span></div>
-                    ${(d.meals || []).map(m => `
+                    ${(d.meals || []).map((m, mi) => `
                       <div style="margin-top:8px;">
-                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div>
+                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(0,${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div></div>
                         ${(m.items || []).map(i => `<div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div>`).join("")}
                       </div>
                     `).join("")}
@@ -2603,11 +2611,12 @@
                   ${(WEEK_MENU_DATA.grocery || []).map(g => `<div class="row-tight sub" style="justify-content:space-between;margin-top:5px;"><span>${esc(g.name)}</span><b>${Math.round(num(g.grams))} г</b></div>`).join("")}
                 </details>
                 ${WEEK_MENU_DATA.tip ? `<p class="sub">💡 ${esc(WEEK_MENU_DATA.tip)}</p>` : ""}
+                ${CURRENT_DRAFT_ID ? `<div class="row" style="margin-top:12px;"><button class="btn secondary f1" onclick="discardMealPlanDraft()">Отменить</button><button class="btn gold f1" onclick="confirmMealPlan()">Подтвердить и сохранить</button></div>` : ""}
               </div>
             ` : ""}
             ${MEALPLAN_DATA ? `
               <div style="margin-top:14px;">
-                ${(MEALPLAN_DATA.meals || []).map(m => `
+                ${(MEALPLAN_DATA.meals || []).map((m, mi) => `
                   <div class="tariff">
                     <div class="row">
                       <b>${esc(m.title || mealLabel(m.meal))}</b>
@@ -2624,10 +2633,16 @@
                 </div>
                 ${MEALPLAN_DATA.needs_review ? `<p class="sub" style="margin-top:8px;color:var(--gold);">⚠️ Автопроверка нашла отклонение от целевых КБЖУ. Проверьте итоговые значения и порции перед добавлением.</p>` : ""}
                 ${MEALPLAN_DATA.tip ? `<p class="sub" style="margin-top:8px;color:var(--text);">💡 ${esc(MEALPLAN_DATA.tip)}</p>` : ""}
+                ${CURRENT_DRAFT_ID ? `<div class="row" style="margin-top:12px;"><button class="btn secondary f1" onclick="discardMealPlanDraft()">Отменить</button><button class="btn gold f1" onclick="confirmMealPlan()">Подтвердить и сохранить</button></div>` : ""}
               </div>
             ` : ""}
           </div>
 
+          ${SAVED_PLAN_HISTORY.length ? `
+            <div class="card">
+              <div class="row"><b>История рационов</b><span class="pill accent">${SAVED_PLAN_HISTORY.length}</span></div>
+              ${SAVED_PLAN_HISTORY.map(p => `<div class="row" style="margin-top:9px;gap:8px;"><div><b>${p.type === "weekly" ? "Меню на неделю" : "Рацион на день"}</b><div class="sub">${new Date(num(p.created_at) * 1000).toLocaleDateString("ru-RU")}</div></div><button class="btn sm secondary" onclick="restoreMealPlan(${jsArg(p.id)})">Восстановить</button></div>`).join("")}
+            </div>` : ""}
           <div class="card" id="tariffsSection">
             <div class="row" style="gap:8px;align-items:center;">
               <h3 class="h3" style="margin:0;">👑 SnapEat Pro и пакеты запросов</h3>
