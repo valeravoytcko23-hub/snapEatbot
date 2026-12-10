@@ -5209,6 +5209,9 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
         raise HTTPException(404, "Черновик рациона не найден")
     row = rows[0]
     data = json.loads(row["plan_json"])
+    user = await asyncio.to_thread(get_user, int(tu["id"]))
+    allergy_text = str(user.get("allergies") or "")
+    allergy_terms = [x.strip().lower() for x in re.split(r"[,;\n]+", allergy_text) if x.strip()]
     days = [{"day": "Сегодня", "meals": data.get("meals") or []}] if row["plan_type"] == "daily" else (data.get("days") or [])
     if r.day_index >= len(days) or r.meal_index >= len(days[r.day_index].get("meals") or []):
         raise HTTPException(404, "Приём пищи не найден")
@@ -5218,7 +5221,7 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
         "Предложи ровно 3 реалистичные альтернативы для одного приёма пищи в рационе SnapEat. "
         "Россия: обычные доступные продукты из Пятёрочки, Магнита и супермаркетов у дома. "
         "Не предлагай брокколи, киноа, авокадо, креветки и редкие продукты без прямой просьбы. "
-        "Учитывай аллергии и пожелания. Сохрани примерно исходную калорийность и баланс БЖУ. "
+        "Учитывай аллергии и пожелания. Строгие исключения пользователя: " + (allergy_text or "не указаны") + ". Сохрани примерно исходную калорийность и баланс БЖУ. "
         "Каждый вариант: понятное название, 2–4 ингредиента с граммовками и КБЖУ на указанную порцию. "
         "Текущий приём: " + json.dumps(current, ensure_ascii=False) + ". Пожелания: " + str(row.get("preferences") or "")
     )
@@ -5231,7 +5234,7 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
             item = _normalize_ai_item(raw_item)
             if item:
                 items.append(item)
-        if items:
+        if items and not any(term in item["name"].lower() for item in items for term in allergy_terms):
             options.append({"meal": current.get("meal", "snack"), "title": str(option.get("title") or "Новый вариант")[:60], "items": items})
     if not options:
         raise HTTPException(502, "ИИ не смог подобрать замену. Попробуйте ещё раз.")
