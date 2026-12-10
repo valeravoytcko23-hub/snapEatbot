@@ -2538,7 +2538,7 @@ def _local_mealplan_fallback(target: dict, excluded: str = "") -> dict:
         "totals": totals,
         "target": target,
         "deviation_pct": deviations,
-        "needs_review": any(abs(value) > 20 for value in deviations.values()),
+        "needs_review": any(abs(value) > 15 for value in deviations.values()),
         "auto_adjusted": False,
         "fallback": True,
     }
@@ -2825,7 +2825,7 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
                     "totals": totals,
                     "kcal_deviation_pct": deviations["kcal"],
                     "deviation_pct": deviations,
-                    "needs_review": any(abs(v) > 25 for v in deviations.values()),
+                    "needs_review": any(abs(v) > 15 for v in deviations.values()),
                 })
         if len(days) != 7:
             raise ValueError(f"Incomplete weekly meal plan: {len(days)} complete days")
@@ -5207,7 +5207,7 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
         out["totals"] = {k: round(sum(float(i.get(k) or 0) for m in meals for i in (m.get("items") or [])), 1) for k in ("kcal", "p", "f", "c")}
         target = out.get("target") or {}
         out["deviation_pct"] = {k: round((out["totals"][k] - float(target.get(k) or 0)) / max(float(target.get(k) or 1), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
-        out["needs_review"] = any(abs(v) > 20 for v in out["deviation_pct"].values())
+        out["needs_review"] = any(abs(v) > 15 for v in out["deviation_pct"].values())
         grocery = {}
         for meal in meals:
             for item in meal.get("items") or []:
@@ -5223,7 +5223,7 @@ def _recalculate_meal_plan(data: dict, plan_type: str) -> dict:
             if target:
                 day["deviation_pct"] = {k: round((day["totals"][k] - float(target.get(k) or 0)) / max(float(target.get(k) or 1), 1) * 100, 1) for k in ("kcal", "p", "f", "c")}
                 day["kcal_deviation_pct"] = day["deviation_pct"]["kcal"]
-                day["needs_review"] = any(abs(v) > 25 for v in day["deviation_pct"].values())
+                day["needs_review"] = any(abs(v) > 15 for v in day["deviation_pct"].values())
             for meal in meals:
                 for item in meal.get("items") or []:
                     name = str(item.get("name") or "Продукт")
