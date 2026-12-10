@@ -2477,20 +2477,21 @@ async def ask_ai(text: str, image: str, label_mode: bool = False):
     return [dict(x) for x in res]
 
 
-def _local_mealplan_fallback(target: dict) -> dict:
-    """Fast offline meal plan from the bundled food table when every AI provider fails."""
+def _local_mealplan_fallback(target: dict, excluded: str = "") -> dict:
+    """Fast offline meal plan using familiar Russian-market foods and user exclusions."""
     wanted = (
-        ("Овсяная каша", "Греческий йогурт", "Банан"),
-        ("Куриная грудка", "Рис варёный", "Огурцы", "Помидоры", "Растительное масло"),
-        ("Белая рыба (минтай/треска)", "Картофель отварной", "Брокколи", "Растительное масло"),
+        ("Яйца варёные", "Хлеб / батон", "Помидоры"),
+        ("Куриная грудка", "Гречка варёная", "Огурцы", "Помидоры", "Растительное масло"),
+        ("Котлеты мясные", "Картофель отварной", "Капуста"),
     )
-    titles = ("Овсянка с йогуртом и бананом", "Курица с рисом и овощами", "Рыба с картофелем и брокколи")
+    titles = ("Яйца с хлебом и помидорами", "Курица с гречкой и овощами", "Домашние котлеты с картофелем и капустой")
     meal_keys = ("breakfast", "lunch", "dinner")
     by_name = {str(row.get("name")): row for row in _LOCAL_FOOD_DB}
+    blocked = _meal_plan_exclusion_terms(excluded)
     meal_targets = (0.30, 0.40, 0.30)
     meals = []
     for names, title, meal_key, share in zip(wanted, titles, meal_keys, meal_targets):
-        rows = [by_name[name] for name in names if name in by_name]
+        rows = [by_name[name] for name in names if name in by_name and not any(term in name.lower() for term in blocked)]
         base_kcal = sum(float(row.get("kcal_100") or 0) * float(row.get("default_g") or 100) / 100 for row in rows)
         desired_kcal = max(100.0, float(target.get("kcal") or 1800) * share)
         scale = min(1.8, max(0.65, desired_kcal / max(base_kcal, 1.0)))
@@ -2540,7 +2541,9 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
     # The one-time free meal plan is generated from the bundled nutrition table.
     # This preserves the feature for Free users without spending paid model tokens.
     if not use_ai:
-        fallback = _local_mealplan_fallback(norm_rem)
+        fallback = _local_mealplan_fallback(norm_rem, str(ctx.get("allergies") or ""))
+        if len(fallback.get("meals") or []) < 2:
+            raise HTTPException(400, "Для безопасного рациона с такими исключениями не хватает подходящих продуктов. Уточните список или попробуйте ИИ-генерацию.")
         _cache_set(cache_key, fallback)
         return json.loads(json.dumps(fallback))
 
@@ -2656,8 +2659,8 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
             await adb_log("WARNING", "mealplan_fallback", _err(e))
             if ctx.get("allergies"):
                 raise HTTPException(502, "Не удалось безопасно составить рацион с учётом аллергий. Попробуйте ещё раз или уточните исключения.") from e
-            fallback = _local_mealplan_fallback(norm_rem)
-            if fallback.get("meals"):
+            fallback = _local_mealplan_fallback(norm_rem, str(ctx.get("allergies") or ""))
+            if len(fallback.get("meals") or []) >= 2:
                 _cache_set(cache_key, fallback)
                 return fallback
             raise HTTPException(502, "Не удалось сгенерировать рацион, попробуйте ещё раз")
