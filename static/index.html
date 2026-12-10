@@ -3423,10 +3423,13 @@
     }
 
     function toggleMealPlanChoice(value) {
+      const typed = document.getElementById("mpPrefs")?.value || "";
       MEALPLAN_STYLE_PREFS = MEALPLAN_STYLE_PREFS.includes(value)
         ? MEALPLAN_STYLE_PREFS.filter(x => x !== value)
         : [...MEALPLAN_STYLE_PREFS, value];
       render();
+      const field = document.getElementById("mpPrefs");
+      if (field) field.value = typed;
     }
 
     async function confirmMealPlan() {
@@ -3447,6 +3450,7 @@
       CURRENT_DRAFT_ID = "";
       MEALPLAN_DATA = null;
       WEEK_MENU_DATA = null;
+      await loadMealPlans();
       render();
     }
 
