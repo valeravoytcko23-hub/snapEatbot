@@ -5373,6 +5373,63 @@ async def replace_meal_in_plan(plan_id: str, r: MealPlanReplacementReq, init_dat
 
 
 
+
+class MealPlanRepeatReq(BaseModel):
+    source_day_index: int = Field(ge=0, le=6)
+    meal_index: int = Field(ge=0, le=3)
+    target_day_index: int = Field(ge=0, le=6)
+
+
+def _repeat_meal_plan_draft(uid: int, plan_id: str, source_day_index: int, meal_index: int, target_day_index: int) -> dict:
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT plan_type,status,plan_json FROM meal_plans WHERE id=? AND uid=? FOR UPDATE"), (plan_id, uid))
+            row = cur.fetchone()
+            if not row or row["status"] != "draft" or row["plan_type"] != "weekly":
+                raise HTTPException(409, "Повторять можно только блюдо в черновике недельного меню")
+            data = json.loads(row["plan_json"])
+            data.pop("prep", None)
+            days = data.get("days") or []
+            if source_day_index >= len(days) or target_day_index >= len(days):
+                raise HTTPException(404, "День меню не найден")
+            source_meals = days[source_day_index].get("meals") or []
+            if meal_index >= len(source_meals):
+                raise HTTPException(404, "Блюдо не найдено")
+            source = json.loads(json.dumps(source_meals[meal_index], ensure_ascii=False))
+            target_meals = days[target_day_index].setdefault("meals", [])
+            slot = next((i for i, m in enumerate(target_meals) if m.get("meal") == source.get("meal")), None)
+            if slot is None:
+                target_meals.append(source)
+            else:
+                target_meals[slot] = source
+            data = _recalculate_meal_plan(data, "weekly")
+            cur.execute(_pg_sql("UPDATE meal_plans SET plan_json=? WHERE id=? AND uid=? AND status='draft'"),
+                (json.dumps(data, ensure_ascii=False, separators=(",", ":")), plan_id, uid))
+            return data
+    return _run_in_conn(_op)
+
+
+@app.post("/api/meal-plans/{plan_id}/repeat")
+async def repeat_meal_in_week(plan_id: str, r: MealPlanRepeatReq, init_data: str = "", x_init_data: str = Header(default="")):
+    tu = auth(x_init_data or init_data)
+    if not re.fullmatch(r"[a-f0-9]{32}", plan_id or ""):
+        raise HTTPException(400, "Некорректный идентификатор рациона")
+    rows = await arun("SELECT plan_json,status,plan_type FROM meal_plans WHERE id=? AND uid=?", (plan_id, tu["id"]))
+    if not rows or rows[0]["status"] != "draft" or rows[0]["plan_type"] != "weekly":
+        raise HTTPException(409, "Сначала создайте черновик недельного меню")
+    data = json.loads(rows[0]["plan_json"])
+    days = data.get("days") or []
+    if r.source_day_index >= len(days) or r.target_day_index >= len(days) or r.meal_index >= len(days[r.source_day_index].get("meals") or []):
+        raise HTTPException(404, "Блюдо или день не найден")
+    user = await asyncio.to_thread(get_user, int(tu["id"]))
+    blocked = _meal_plan_exclusion_terms(str(user.get("allergies") or ""))
+    source = days[r.source_day_index]["meals"][r.meal_index]
+    if any(term in str(item.get("name") or "").lower() for item in source.get("items") or [] for term in blocked):
+        raise HTTPException(400, "В исходном блюде есть продукт из списка исключений. Сначала замените его.")
+    updated = await asyncio.to_thread(_repeat_meal_plan_draft, int(tu["id"]), plan_id, r.source_day_index, r.meal_index, r.target_day_index)
+    return {"ok": True, "data": updated}
+
+
 class PantryItemReq(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     grams: float = Field(gt=0, le=100000)
