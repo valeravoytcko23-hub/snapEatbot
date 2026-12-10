@@ -455,6 +455,18 @@
     .chip:active { transform: scale(0.95); }
     .chip.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 800; }
 
+    .mealplan-pref-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:13px}.mealplan-pref-head .sub{font-size:10px}
+    .mealplan-pref-group{margin-top:10px}.mealplan-pref-label{display:block;color:var(--muted);font-size:11px;font-weight:750;margin-bottom:6px}
+    .mealplan-pref-group .chips{margin-top:0;gap:6px}.mealplan-pref-group .chip{padding:8px 11px;font-size:11px;min-height:36px;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+    .mealplan-pref-group .chip.on{background:var(--accent);color:var(--accent-ink);border-color:transparent;box-shadow:0 0 0 1px rgba(61,220,151,.2)}
+    .mealplan-day{padding:0;overflow:hidden}.mealplan-day>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px;cursor:pointer;list-style:none;font-weight:800}.mealplan-day>summary::-webkit-details-marker,.mealplan-meal>summary::-webkit-details-marker{display:none}
+    .mealplan-day>summary:after{content:"⌄";color:var(--muted);font-size:17px}.mealplan-day[open]>summary:after{content:"⌃"}
+    .mealplan-day-body{padding:0 10px 10px}.mealplan-meal{margin-top:7px;border:1px solid var(--border);border-radius:14px;background:rgba(0,0,0,.09);overflow:hidden}
+    .mealplan-meal>summary{padding:10px;display:flex;justify-content:space-between;gap:8px;align-items:center;cursor:pointer;list-style:none;font-size:12px;font-weight:750}.mealplan-meal>summary:after{content:"+";color:var(--muted)}.mealplan-meal[open]>summary:after{content:"−"}
+    .mealplan-meal-body{padding:0 10px 10px}.mealplan-actions{display:flex;flex-wrap:wrap;gap:6px;margin:3px 0 8px}.mealplan-actions .btn{min-height:34px;padding:7px 10px;font-size:11px}
+    .mealplan-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 0;border-top:1px solid rgba(255,255,255,.045)}.mealplan-item .meal-meta{min-width:0;flex:1;font-size:11px}
+    .mealplan-cost{margin-top:10px;padding:12px;border-radius:15px;border:1px solid rgba(255,184,77,.2);background:rgba(255,184,77,.06)}.mealplan-cost b{color:#ffd27c}
+
     .tariff {
       background: var(--card2);
       border: 1px solid var(--border);
@@ -2083,6 +2095,35 @@
       } catch (e) { console.warn("Pantry unavailable", e); }
     }
 
+    function renderMealPlanCost(grocery) {
+      const prices = [
+        [/куриц|филе|бедро|голен/, 330, 520], [/яиц/, 150, 240], [/творог/, 280, 480],
+        [/греч|гречнев/, 85, 150], [/рис/, 85, 150], [/макарон|паст/, 65, 130],
+        [/картоф/, 30, 75], [/капуст/, 30, 75], [/морков/, 35, 85], [/лук/, 35, 85],
+        [/огур/, 90, 190], [/томат|помидор/, 100, 230], [/яблок/, 75, 160],
+        [/банан/, 85, 160], [/молок/, 75, 130], [/кефир/, 75, 140],
+        [/сметан/, 150, 280], [/фарш|говядин|свинин/, 330, 620], [/рыб/, 280, 650],
+        [/хлеб|батон/, 55, 130], [/масло раст|подсолнеч/, 110, 210], [/сыр/, 420, 850],
+        [/овсян/, 65, 130], [/перец/, 100, 220], [/свекл/, 35, 80], [/кабач/, 80, 180]
+      ];
+      const stock = new Map(PANTRY_ITEMS.map(x => [String(x.name || "").trim().toLocaleLowerCase("ru-RU"), num(x.grams)]));
+      let low = 0, high = 0, priced = 0;
+      (Array.isArray(grocery) ? grocery : []).forEach(g => {
+        const name = String(g.name || "").toLocaleLowerCase("ru-RU");
+        const have = stock.get(name) || 0;
+        const grams = Math.max(0, num(g.grams) - have);
+        if (!grams) return;
+        const range = prices.find(x => x[0].test(name));
+        const lo = range ? range[1] : 140, hi = range ? range[2] : 320;
+        low += grams * lo / 1000; high += grams * hi / 1000; priced += grams;
+      });
+      if (!priced) return '<b>💰 Покупки на неделю: 0 ₽</b><div class="sub">По списку всё уже есть дома.</div>';
+      const rub = x => Math.round(x / 10) * 10;
+      return '<b>💰 Примерная стоимость покупок: ' + rub(low).toLocaleString("ru-RU") + '–' + rub(high).toLocaleString("ru-RU") + ' ₽</b>' +
+        '<div class="sub">Ориентир на 7 дней: примерно ' + rub(low/7).toLocaleString("ru-RU") + '–' + rub(high/7).toLocaleString("ru-RU") + ' ₽ в день. Учтены остатки из «Что есть дома».</div>' +
+        '<div class="sub">Оценка по средним ценовым диапазонам, не чек магазина: реальные цены зависят от региона, бренда и акций.</div>';
+    }
+
     function renderShoppingList(grocery) {
       const stock = new Map(PANTRY_ITEMS.map(x => [String(x.name || "").trim().toLocaleLowerCase("ru-RU"), num(x.grams)]));
       if (!Array.isArray(grocery) || !grocery.length) return '<p class="sub">Список покупок пока пуст.</p>';
@@ -2708,34 +2749,59 @@
               <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "Безлимит PRO" : `Доступно: ${num(ai.free_mealplan_remaining) + num(ai.mealplan_credits)}`}</span>
             </div>
             <p class="sub">Персональное меню из доступных продуктов строго под остаток калорий и макросов (в стиле Yazio и Lifesum).</p>
-            <label>Пожелания (продукты дома, сладкое, ограничения)</label>
-            <div class="chips" style="margin:8px 0;">
-              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Разнообразно") ? "active" : ""}" onclick="toggleMealPlanChoice('Разнообразно')">Разнообразно</button>
-              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Привычная домашняя еда") ? "active" : ""}" onclick="toggleMealPlanChoice('Привычная домашняя еда')">Домашняя еда</button>
-              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Быстро приготовить") ? "active" : ""}" onclick="toggleMealPlanChoice('Быстро приготовить')">Быстро</button>
-              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Без повторов") ? "active" : ""}" onclick="toggleMealPlanChoice('Без повторов')">Без повторов</button>
-              <button class="chip ${MEALPLAN_STYLE_PREFS.includes("Бюджетно") ? "active" : ""}" onclick="toggleMealPlanChoice('Бюджетно')">Бюджетно</button>
+            <div class="mealplan-pref-head"><b>Каким сделать меню?</b><span class="sub">Можно выбрать несколько</span></div>
+            <div class="mealplan-pref-group">
+              <span class="mealplan-pref-label">Бюджет и продукты</span>
+              <div class="chips">
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Бюджетно") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Бюджетно")}" onclick="toggleMealPlanChoice('Бюджетно')">💰 Бюджетно</button>
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Только обычные продукты") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Только обычные продукты")}" onclick="toggleMealPlanChoice('Только обычные продукты')">🛒 Обычные продукты</button>
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Без необычных и экзотических продуктов") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Без необычных и экзотических продуктов")}" onclick="toggleMealPlanChoice('Без необычных и экзотических продуктов')">🚫 Без экзотики</button>
+              </div>
             </div>
-            <textarea id="mpPrefs" rows="2" placeholder="Что есть дома, что любишь или не хочешь видеть в меню..."></textarea>
-            <p class="sub" style="margin-top:6px;">Россия · обычные продукты · режим Choice. Аллергии и строгие ограничения учитываются отдельно в профиле.</p>
+            <div class="mealplan-pref-group">
+              <span class="mealplan-pref-label">Стиль готовки</span>
+              <div class="chips">
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Привычная домашняя еда") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Привычная домашняя еда")}" onclick="toggleMealPlanChoice('Привычная домашняя еда')">🏠 Домашняя еда</button>
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Быстро приготовить") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Быстро приготовить")}" onclick="toggleMealPlanChoice('Быстро приготовить')">⚡ Быстро</button>
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Готовить заготовками на 2–3 дня") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Готовить заготовками на 2–3 дня")}" onclick="toggleMealPlanChoice('Готовить заготовками на 2–3 дня')">🍱 Заготовки на 2–3 дня</button>
+              </div>
+            </div>
+            <div class="mealplan-pref-group">
+              <span class="mealplan-pref-label">Разнообразие</span>
+              <div class="chips">
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Разнообразно") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Разнообразно")}" onclick="toggleMealPlanChoice('Разнообразно')">🌈 Разнообразно</button>
+                <button type="button" class="chip ${MEALPLAN_STYLE_PREFS.includes("Без повторов") ? "on" : ""}" aria-pressed="${MEALPLAN_STYLE_PREFS.includes("Без повторов")}" onclick="toggleMealPlanChoice('Без повторов')">🔁 Без повторов</button>
+              </div>
+            </div>
+            <textarea id="mpPrefs" rows="2" placeholder="Например: люблю курицу и гречку, не ем лук, дома есть рис..."></textarea>
+            <p class="sub" style="margin-top:7px;">Аллергии и строгие ограничения из профиля учитываются отдельно. Выбранные пожелания можно сочетать.</p>
             <button class="btn" id="btnGenPlan" style="margin-top:12px;" onclick="genMealplan()">✨ Сгенерировать рацион на сегодня</button>
             <button class="btn secondary" id="btnGenWeeklyPlan" style="margin-top:8px;" onclick="genWeeklyPlan()">🗓️ Составить меню на 7 дней</button>
             ${WEEK_MENU_DATA ? `
               <div style="margin-top:14px;">
                 <div class="row"><b>Меню на неделю</b><span class="pill ${CURRENT_DRAFT_ID ? "gold" : "accent"}">${CURRENT_DRAFT_ID ? "Черновик · не сохранён" : "Сохранённый рацион"}</span></div>
                 ${(WEEK_MENU_DATA.days || []).map((d, di) => `
-                  <div class="tariff" style="margin-top:8px;">
-                    <div class="row"><b>${esc(d.day)}</b><span class="sub">${Math.round(num(d.totals?.kcal))} ккал</span></div>
+                  <details class="tariff mealplan-day" ${di === 0 ? "open" : ""}>
+                    <summary><span>${esc(d.day)}</span><span class="sub">${Math.round(num(d.totals?.kcal))} ккал · Б ${num(d.totals?.p)} · Ж ${num(d.totals?.f)} · У ${num(d.totals?.c)}</span></summary>
+                    <div class="mealplan-day-body">
                     ${(d.meals || []).map((m, mi) => `
-                      <div style="margin-top:8px;">
-                        <div class="row"><b>${esc(m.title || mealLabel(m.meal))}</b><div class="row-tight"><button class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button><button class="btn sm secondary" onclick="repeatPlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Повторить</button><button class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button></div></div>
-                        ${(m.items || []).map((i, ii) => `<div class="row-tight" style="justify-content:space-between;margin-top:4px;"><div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div><button class="btn sm secondary" onclick="replacePlanIngredient(${di},${mi},${ii})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>↔</button></div>`).join("")}
-                      </div>
+                      <details class="mealplan-meal" ${di === 0 && mi === 0 ? "open" : ""}>
+                        <summary><span>${esc(m.title || mealLabel(m.meal))}</span><span class="sub">${Math.round((m.items || []).reduce((a,x)=>a+num(x.kcal),0))} ккал · ${(m.items || []).length} продукта</span></summary>
+                        <div class="mealplan-meal-body">
+                          <div class="mealplan-actions">
+                            <button type="button" class="btn sm secondary" onclick="replacePlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Заменить</button>
+                            <button type="button" class="btn sm secondary" onclick="repeatPlanMeal(${di},${mi})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>Повторить</button>
+                            <button type="button" class="btn sm" onclick="triggerPlanMeal('${registerPlanMeal(m.meal || 'snack', m.items || [])}')">+ В дневник</button>
+                          </div>
+                          ${(m.items || []).map((i, ii) => `<div class="mealplan-item"><div class="meal-meta">• ${esc(i.name)} — ${Math.round(num(i.grams))} г · ${Math.round(num(i.kcal))} ккал</div><button type="button" class="btn sm secondary" onclick="replacePlanIngredient(${di},${mi},${ii})" ${CURRENT_DRAFT_ID ? "" : "disabled"}>↔</button></div>`).join("")}
+                        </div>
+                      </details>
                     `).join("")}
-                    <div class="sub">Б ${num(d.totals?.p)} г · Ж ${num(d.totals?.f)} г · У ${num(d.totals?.c)} г</div>
-                    ${d.needs_review ? `<div class="sub" style="color:var(--gold);">⚠️ Калорийность этого дня отклоняется от цели на ${num(d.kcal_deviation_pct)}%. Проверьте порции.</div>` : ""}
-                  </div>
+                    ${d.needs_review ? `<div class="sub" style="color:var(--gold);margin-top:8px;">⚠️ Калорийность дня отклоняется от цели на ${num(d.kcal_deviation_pct)}%. Проверьте порции.</div>` : ""}
+                    </div>
+                  </details>
                 `).join("")}
+                <div class="mealplan-cost">${renderMealPlanCost(WEEK_MENU_DATA.grocery || [])}</div>
                 <details style="margin-top:10px;"><summary style="cursor:pointer;font-weight:700;">🛒 Список покупок на неделю</summary>
                   ${renderShoppingList(WEEK_MENU_DATA.grocery || [])}
                 </details>
