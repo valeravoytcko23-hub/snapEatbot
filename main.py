@@ -2603,7 +2603,7 @@ async def ask_mealplan_ai(rem: dict, prefs: str = "", user_ctx: dict | None = No
                 PROMPT_MEALPLAN, [{"text": prompt}], schema, temp=0.2, timeout_sec=50.0, max_tokens=4096
             )
             data = _extract_json_obj(raw)
-            blocked_foods = [x.strip().lower() for x in re.split(r"[,;\n]+", str(ctx.get("allergies") or "")) if x.strip()]
+            blocked_foods = _meal_plan_exclusion_terms(str(ctx.get("allergies") or ""))
             meals = []
             for ml in (data.get("meals") or [])[:4]:
                 if not isinstance(ml, dict):
@@ -2765,7 +2765,7 @@ async def ask_ai_weekly_plan(targets: dict, prefs: str, profile: dict, cache_key
         return fallback
     try:
         data = _extract_json_obj(raw)
-        blocked_foods = [x.strip().lower() for x in re.split(r"[,;\n]+", str(profile.get("allergies") or "")) if x.strip()]
+        blocked_foods = _meal_plan_exclusion_terms(str(profile.get("allergies") or ""))
         days = []
         grocery = {}
         for day in (data.get("days") or [])[:7]:
