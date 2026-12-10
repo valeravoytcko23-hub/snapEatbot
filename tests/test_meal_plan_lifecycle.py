@@ -136,13 +136,17 @@ class MealPlanLifecycleTests(unittest.TestCase):
             {"name": "rice", "grams": 100.0, "kcal": 130.0, "p": 2.7, "f": 0.3, "c": 28.0},
             {"name": "chicken", "grams": 100.0, "kcal": 165.0, "p": 31.0, "f": 3.6, "c": 0.0},
         ]}]
-        changed = namespace["_balance_meal_plan"](meals, {"kcal": 340, "p": 34, "f": 4, "c": 30})
+        target = {"kcal": 400, "p": 50, "f": 6, "c": 42}
+        def error():
+            totals = {key: sum(item[key] for meal in meals for item in meal["items"]) for key in target}
+            return sum(((totals[key] - target[key]) / target[key]) ** 2 for key in target)
+        before = error()
+        changed = namespace["_balance_meal_plan"](meals, target)
         self.assertTrue(changed)
+        self.assertLess(error(), before)
         for item in meals[0]["items"]:
             self.assertGreaterEqual(item["grams"], 65.0)
             self.assertLessEqual(item["grams"], 150.0)
-        self.assertLess(abs(sum(i["p"] for i in meals[0]["items"]) - 34), abs(33.7 - 34) + 5)
-
     def test_weekly_local_fallback_returns_the_same_personal_target_contract(self):
         self.assertIn('"week_target": week_target', self.backend)
         self.assertIn('"week_totals": week_totals', self.backend)
