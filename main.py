@@ -3254,11 +3254,10 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str) -> dic
                 return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
             remaining = int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0)
             source = "period"
+            extra = int(user.get("extra_ai_credits") or 0)
             if remaining < credits:
-                extra = int(user.get("extra_ai_credits") or 0)
                 if extra < credits:
                     return {"ok": False, "reason": "credits_exhausted", "tier": tier, "period_key": period_key}
-                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (credits, int(uid)))
                 source = "extra"
             unit_budget = Decimal(str(period.get("spend_limit_usd") or spend_limit)) / Decimal(max(1, grant))
             reserve_cost = (unit_budget * Decimal(credits)).quantize(Decimal("0.000001"))
@@ -3276,6 +3275,8 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str) -> dic
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
             if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
+            if source == "extra":
+                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (credits, int(uid)))
             if source == "period":
                 cur.execute(_pg_sql(
                     "UPDATE ai_periods SET credits_used=credits_used+?,spend_reserved_usd=spend_reserved_usd+?,"
