@@ -672,6 +672,27 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_payments_ts ON payments(ts DESC)")
     run(
         """
+        CREATE TABLE IF NOT EXISTS payment_orders(
+            id BIGSERIAL PRIMARY KEY,
+            uid BIGINT NOT NULL,
+            request_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            payment_method TEXT NOT NULL,
+            amount_rub DOUBLE PRECISION NOT NULL,
+            payment_id TEXT UNIQUE,
+            confirmation_url TEXT,
+            status TEXT NOT NULL DEFAULT 'creating',
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            UNIQUE(uid, request_id)
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_payment_orders_uid_status ON payment_orders(uid,status,created_at DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_payment_orders_payment_id ON payment_orders(payment_id)")
+
+    run(
+        """
         CREATE TABLE IF NOT EXISTS ai_requests(
             uid BIGINT NOT NULL,
             request_id TEXT NOT NULL,
@@ -6127,6 +6148,67 @@ def _build_yookassa_receipt(item: dict, amount_rub: float) -> dict:
     }
 
 
+def _get_or_create_yookassa_order(
+    uid: int, request_id: str, item_id: str, payment_method: str, amount_rub: float
+) -> tuple[str, dict | None]:
+    """Persist checkout intent before contacting YooKassa; retries reuse the same order."""
+    now_ts = int(time.time())
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO payment_orders(uid,request_id,item_id,payment_method,amount_rub,status,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,'creating',?,?) ON CONFLICT(uid,request_id) DO NOTHING"
+                ),
+                (int(uid), request_id, item_id, payment_method, float(amount_rub), now_ts, now_ts),
+            )
+            created = cur.rowcount > 0
+            cur.execute(
+                _pg_sql(
+                    "SELECT id,uid,request_id,item_id,payment_method,amount_rub,payment_id,confirmation_url,status "
+                    "FROM payment_orders WHERE uid=? AND request_id=? FOR UPDATE"
+                ),
+                (int(uid), request_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return "missing", None
+            order = dict(row)
+            if order["item_id"] != item_id or order["payment_method"] != payment_method:
+                return "conflict", order
+            if created:
+                cur.execute(
+                    _pg_sql("SELECT COUNT(*) AS n FROM payment_orders WHERE uid=? AND created_at>=?"),
+                    (int(uid), now_ts - 60),
+                )
+                recent = int(cur.fetchone()["n"] or 0)
+                if recent > 4:
+                    cur.execute(_pg_sql("DELETE FROM payment_orders WHERE id=?"), (order["id"],))
+                    return "rate_limited", None
+            return ("created" if created else "existing"), order
+
+    return _run_in_conn(_op)
+
+
+def _save_yookassa_order_result(
+    uid: int, request_id: str, payment_id: str, confirmation_url: str, status: str
+) -> None:
+    now_ts = int(time.time())
+    run_rc(
+        "UPDATE payment_orders SET payment_id=?,confirmation_url=?,status=?,updated_at=? "
+        "WHERE uid=? AND request_id=?",
+        (payment_id, confirmation_url, (status or "pending")[:32], now_ts, int(uid), request_id),
+    )
+
+
+def _update_yookassa_order_status(payment_id: str, status: str) -> None:
+    run_rc(
+        "UPDATE payment_orders SET status=?,updated_at=? WHERE payment_id=?",
+        ((status or "unknown")[:32], int(time.time()), payment_id),
+    )
+
+
 async def _fetch_yookassa_payment(payment_id: str) -> dict:
     if not _yookassa_configured():
         raise HTTPException(503, "ЮKassa не настроена: проверьте SHOP_ID, SECRET_KEY и RETURN_URL")
@@ -6174,6 +6256,7 @@ async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_ui
         credit_payment, uid, item_id, charge_id, 0, expected_amount, "yookassa", "succeeded", metadata
     )
     if newly_credited:
+        await asyncio.to_thread(_update_yookassa_order_status, payment_id, "succeeded")
         try:
             await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", amount_rub=expected_amount, notify_user=True)
         except Exception as exc:
@@ -6204,8 +6287,26 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     if not item or not item.get("price_rub") or float(item["price_rub"]) <= 0:
         raise HTTPException(400, "Товар или цена для ЮKassa не настроены")
     amount_rub = float(item["price_rub"])
-    # A stable key for this client checkout attempt makes YooKassa retries idempotent.
-    request_digest = hashlib.sha256(f"snapeat:{user['id']}:{r.item_id}:{r.payment_method}:{r.request_id}".encode()).hexdigest()[:32]
+    order_state, order = await asyncio.to_thread(
+        _get_or_create_yookassa_order, int(user["id"]), r.request_id, r.item_id, r.payment_method, amount_rub
+    )
+    if order_state == "rate_limited":
+        raise HTTPException(429, "Слишком много попыток оплаты. Подождите минуту и попробуйте снова.")
+    if order_state == "conflict":
+        raise HTTPException(409, "Этот идентификатор оплаты уже использован для другого товара.")
+    if order_state == "missing" or not order:
+        raise HTTPException(500, "Не удалось сохранить заказ на оплату")
+    if order.get("payment_id") and order.get("confirmation_url") and order.get("status") not in ("canceled", "failed"):
+        return {
+            "payment_id": order["payment_id"], "status": order["status"],
+            "confirmation_url": order["confirmation_url"], "item_id": r.item_id,
+            "amount_rub": amount_rub, "payment_method": r.payment_method,
+        }
+
+    # Stable YooKassa idempotence key + persistent local order make retries recoverable.
+    request_digest = hashlib.sha256(
+        f"snapeat:{user['id']}:{r.item_id}:{r.payment_method}:{r.request_id}".encode()
+    ).hexdigest()[:32]
     body = {
         "amount": {"value": f"{amount_rub:.2f}", "currency": "RUB"},
         "capture": True,
@@ -6213,7 +6314,10 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         "payment_method_data": {"type": r.payment_method},
         "receipt": _build_yookassa_receipt(item, amount_rub),
         "description": f"SnapEat: {item['title']} ({amount_rub:.2f} RUB)",
-        "metadata": {"user_id": str(user["id"]), "item_id": r.item_id, "payment_method": r.payment_method},
+        "metadata": {
+            "user_id": str(user["id"]), "item_id": r.item_id,
+            "payment_method": r.payment_method, "request_id": r.request_id,
+        },
     }
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
@@ -6225,11 +6329,11 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     except Exception as exc:
         log.error("YooKassa create request failed: %s", _err(exc))
         await adb_log("ERROR", "yookassa_create_network_error", _err(exc), int(user["id"]))
-        raise HTTPException(502, "Не удалось связаться с ЮKassa. Попробуйте ещё раз")
+        raise HTTPException(502, "Не удалось связаться с ЮKassa. Повторите попытку — заказ сохранён")
     if response.status_code not in (200, 201):
         log.error("YooKassa create returned HTTP %s: %s", response.status_code, _err(response.text[:300]))
         await adb_log("ERROR", "yookassa_create_error", f"HTTP {response.status_code}: {response.text[:180]}", int(user["id"]))
-        raise HTTPException(502, "ЮKassa не смогла создать платёж. Проверьте настройки чека и попробуйте позже")
+        raise HTTPException(502, "ЮKassa не смогла создать платёж. Повторите попытку через несколько секунд")
     try:
         data = response.json()
     except Exception:
@@ -6238,6 +6342,10 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     confirmation_url = (data.get("confirmation") or {}).get("confirmation_url")
     if not payment_id or not confirmation_url:
         raise HTTPException(502, "ЮKassa не вернула ссылку для оплаты")
+    await asyncio.to_thread(
+        _save_yookassa_order_result, int(user["id"]), r.request_id,
+        str(payment_id), str(confirmation_url), str(data.get("status") or "pending")
+    )
     return {"payment_id": payment_id, "status": data.get("status", "pending"),
             "confirmation_url": confirmation_url, "item_id": r.item_id,
             "amount_rub": amount_rub, "payment_method": r.payment_method}
