@@ -1559,6 +1559,9 @@
       try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { detail: text || ("HTTP " + res.status) }; }
 
       if (!res.ok) {
+        if (res.status === 402 && typeof openTariffsSheet === "function") {
+          try { openTariffsSheet(); } catch (_) {}
+        }
         const msg = (data && (data.detail || data.error || data.message)) || ("Ошибка сервера: HTTP " + res.status);
         const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
         err.status = res.status;
@@ -3464,8 +3467,8 @@
       } catch (e) {
         haptic("error");
         if (Number(e && e.status) === 402) {
-          setStatus("Лимит ИИ-запросов закончился. Выберите пакет или SnapEat Pro.");
-          toast("Лимит запросов исчерпан");
+          setStatus("Лимит AI-кредитов закончился. Выберите пакет или SnapEat Pro.");
+          toast("Лимит AI-кредитов исчерпан");
           if (typeof openTariffsSheet === "function") openTariffsSheet();
         } else if (Number(e && e.status) === 409) {
           setStatus("Этот запрос уже обрабатывается. Подождите и обновите результат.");
