@@ -5655,22 +5655,25 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             tuned = None
             if billing.get("ok"):
                 try:
-                    tuned = await _await_billed_ai(billing_request_id, "profile_tuning", billing["tier"], ask_ai_norms_adjustment(
-                        {
-                            "sex": p.sex,
-                    "age": p.age,
-                    "height": p.height,
-                    "weight": p.weight,
-                    "target_weight": p.target_weight,
-                    "act": p.act,
-                    "goal": p.goal,
-                    "pace": p.pace,
-                    "workouts_per_week": p.workouts_per_week,
-                    "workout_type": p.workout_type,
-                    "food_pref": p.food_pref,
-                        },
-                        n,
-                    ))
+                    tuned = await _await_billed_ai(
+                        billing_request_id, "profile_tuning", billing["tier"],
+                        ask_ai_norms_adjustment(
+                            {
+                                "sex": p.sex,
+                                "age": p.age,
+                                "height": p.height,
+                                "weight": p.weight,
+                                "target_weight": p.target_weight,
+                                "act": p.act,
+                                "goal": p.goal,
+                                "pace": p.pace,
+                                "workouts_per_week": p.workouts_per_week,
+                                "workout_type": p.workout_type,
+                                "food_pref": p.food_pref,
+                            },
+                            n,
+                        ),
+                    )
                 except BaseException:
                     await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
                     ai_note = "Не удалось выполнить AI-корректировку; сохранены базовые расчётные нормы."
