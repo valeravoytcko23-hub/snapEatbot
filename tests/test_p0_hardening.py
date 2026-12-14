@@ -68,6 +68,21 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("INSERT INTO ai_credit_ledger", reserve)
         self.assertIn("ON CONFLICT(event_id) DO NOTHING", reserve)
 
+    def test_failed_ai_idempotency_key_cannot_repeat_provider_call(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _claim_ai_request_with_quota(")
+        end = source.index("def _finish_ai_request(", start)
+        claim = source[start:end]
+        self.assertIn('if request_row["status"] == "failed":', claim)
+        self.assertIn('return "failed", None, "", ""', claim)
+        self.assertIn("status='failed',lease_until=0", claim)
+        start = source.index("def _fail_ai_request_and_refund(")
+        end = source.index('@app.post("/api/ai")', start)
+        fail = source[start:end]
+        self.assertIn("terminal: bool = False", fail)
+        self.assertIn("if terminal:", fail)
+        self.assertIn("status='failed',response_json=NULL,lease_until=0", fail)
+
     def test_ai_failure_refunds_quota_once_in_same_transaction(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("def _fail_ai_request_and_refund(")
