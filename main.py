@@ -6375,7 +6375,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         raise HTTPException(409, "Этот идентификатор оплаты уже использован для другого товара.")
     if order_state == "missing" or not order:
         raise HTTPException(500, "Не удалось сохранить заказ на оплату")
-    if order.get("payment_id") and order.get("confirmation_url") and order.get("status") not in ("canceled", "failed"):
+    if order.get("status") in ("canceled", "failed"):
+        raise HTTPException(409, "Предыдущая попытка оплаты отменена. Нажмите оплатить ещё раз.")
+    if order.get("payment_id") and order.get("confirmation_url"):
         return {
             "payment_id": order["payment_id"], "status": order["status"],
             "confirmation_url": order["confirmation_url"], "item_id": r.item_id,
