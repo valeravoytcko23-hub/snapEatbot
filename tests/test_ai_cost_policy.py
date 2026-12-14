@@ -8,7 +8,7 @@ class WeightedCreditPolicyTests(unittest.TestCase):
   self.assertEqual(FREE_MONTHLY_CREDITS,5); self.assertEqual(PRO_PERIOD_CREDITS,100); self.assertEqual(PRO_DAILY_CREDITS,10)
  def test_costs(self):
   self.assertEqual(operation_credits("food_text"),1); self.assertEqual(operation_credits("food_voice"),2); self.assertEqual(operation_credits("food_photo"),2)
-  self.assertEqual(operation_credits("weekly_mealplan"),15); self.assertEqual(operation_credits("daily_mealplan"),5)
+  self.assertEqual(operation_credits("weekly_mealplan"),10); self.assertEqual(operation_credits("daily_mealplan"),5)
  def test_unknown_operation_fails_closed(self):
   with self.assertRaises(ValueError): operation_credits("unknown")
  def test_periods(self):
