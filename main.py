@@ -6910,7 +6910,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "weekly_mealplan")
         if not billing.get("ok"):
             await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
-            raise HTTPException(402, "Для AI-недельного меню нужно 15 кредитов. Оформите PRO или продолжайте вести дневник вручную.")
+            raise HTTPException(402, "Для AI-недельного меню нужно 10 кредитов. Оформите PRO или продолжайте вести дневник вручную.")
     try:
         try:
             result = await _await_billed_ai(billing_request_id, "weekly_mealplan", "pro", ask_ai_weekly_plan(targets, clean_prefs, {
