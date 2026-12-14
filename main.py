@@ -707,6 +707,20 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
     run(
         """
+        CREATE TABLE IF NOT EXISTS telegram_updates(
+            update_id BIGINT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'processing',
+            lease_until BIGINT NOT NULL,
+            attempts INT NOT NULL DEFAULT 1,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_telegram_updates_lease ON telegram_updates(status, lease_until)")
+    run_rc("DELETE FROM telegram_updates WHERE updated_at < ?", (int(time.time()) - 14 * 86400,))
+    run(
+        """
         CREATE TABLE IF NOT EXISTS request_rate_limits(
             uid BIGINT NOT NULL,
             bucket TEXT NOT NULL,
@@ -1140,43 +1154,59 @@ def get_user(uid, name="", ref_by=None, username="", return_ref_rewarded: bool =
     safe_name = _sanitize_name(name, "")
     clean_un = _normalize_username(username)
     now_ts = int(time.time())
-    ref_rewarded_to = None
-    existing = run("SELECT * FROM users WHERE id=?", (uid,))
-    if not existing:
-        valid_ref = None
-        if ref_by and ref_by != uid and run("SELECT id FROM users WHERE id=?", (ref_by,)):
-            valid_ref = ref_by
-        inserted = run_rc(
-            "INSERT INTO users(id, username, name, extra_ai_credits, ref_by, created_at, last_seen) "
-            "VALUES(?,?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING",
-            (uid, clean_un, safe_name, 5 if valid_ref else 0, valid_ref, now_ts, now_ts),
-        )
-        if inserted > 0:
-            db_log("INFO", "user_registered", f"@{clean_un or '-'} {safe_name}".strip(), uid=uid)
-            if valid_ref:
-                run(
-                    "UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+5, "
-                    "ref_count=COALESCE(ref_count,0)+1 WHERE id=?",
-                    (valid_ref,),
+
+    def _op(conn):
+        ref_rewarded_to = None
+        created = False
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT * FROM users WHERE id=? FOR UPDATE"), (int(uid),))
+            existing = cur.fetchone()
+            if not existing:
+                valid_ref = None
+                if ref_by and int(ref_by) != int(uid):
+                    cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (int(ref_by),))
+                    if cur.fetchone():
+                        valid_ref = int(ref_by)
+                cur.execute(
+                    _pg_sql(
+                        "INSERT INTO users(id,username,name,extra_ai_credits,ref_by,created_at,last_seen) "
+                        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
+                    ),
+                    (int(uid), clean_un, safe_name, 5 if valid_ref else 0, valid_ref, now_ts, now_ts),
                 )
-                ref_rewarded_to = valid_ref
-    else:
-        u0 = existing[0]
-        updates = []
-        params = []
-        if safe_name and not (u0.get("name") or "").strip():
-            updates.append("name=?")
-            params.append(safe_name)
-        if clean_un and clean_un != (u0.get("username") or ""):
-            updates.append("username=?")
-            params.append(clean_un)
-        if now_ts - int(u0.get("last_seen") or 0) > 900:
-            updates.append("last_seen=?")
-            params.append(now_ts)
-        if updates:
-            params.append(uid)
-            run(f"UPDATE users SET {', '.join(updates)} WHERE id=?", tuple(params))
-    u_res = run("SELECT * FROM users WHERE id=?", (uid,))[0]
+                created = cur.rowcount > 0
+                if created and valid_ref:
+                    cur.execute(
+                        _pg_sql(
+                            "UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+5, "
+                            "ref_count=COALESCE(ref_count,0)+1 WHERE id=?"
+                        ),
+                        (valid_ref,),
+                    )
+                    ref_rewarded_to = valid_ref
+            else:
+                updates, params = [], []
+                if safe_name and not (existing.get("name") or "").strip():
+                    updates.append("name=?")
+                    params.append(safe_name)
+                if clean_un and clean_un != (existing.get("username") or ""):
+                    updates.append("username=?")
+                    params.append(clean_un)
+                if now_ts - int(existing.get("last_seen") or 0) > 900:
+                    updates.append("last_seen=?")
+                    params.append(now_ts)
+                if updates:
+                    params.append(int(uid))
+                    cur.execute(_pg_sql(f"UPDATE users SET {', '.join(updates)} WHERE id=?"), tuple(params))
+            cur.execute(_pg_sql("SELECT * FROM users WHERE id=?"), (int(uid),))
+            row = cur.fetchone()
+            if not row:
+                raise RuntimeError("User row missing after registration transaction")
+            return dict(row), ref_rewarded_to, created
+
+    u_res, ref_rewarded_to, created = _run_in_conn(_op)
+    if created:
+        db_log("INFO", "user_registered", f"@{clean_un or '-'} {safe_name}".strip(), uid=uid)
     if return_ref_rewarded:
         return u_res, ref_rewarded_to
     return u_res
@@ -1194,7 +1224,7 @@ def auth(init: str) -> dict:
             raise ValueError
         auth_date = int(data["auth_date"])
         now_ts = int(time.time())
-        max_auth_age = max(60, int(os.getenv("TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400")))
+        max_auth_age = max(60, int(os.getenv("TELEGRAM_INIT_DATA_MAX_AGE_SEC", "7200")))
         if now_ts - auth_date > max_auth_age or auth_date > now_ts + 60:
             raise ValueError
         user_data = json.loads(data["user"])
@@ -3193,14 +3223,14 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
                     _pg_sql("UPDATE users SET ai_day=?, ai_n=?, pro_month=?, pro_month_used=? WHERE id=?"),
                     (today_str, a_n + 1, cur_month, p_used + 1, uid),
                 )
-                return "pro", cur_month
+                return "pro", f"{cur_month}|{today_str}"
 
             if (not is_pro) and t_used < effective_free_limit:
                 cur.execute(
                     _pg_sql("UPDATE users SET trial_month=?, trial_used=?, ai_day=?, ai_n=? WHERE id=?"),
                     (cur_month, t_used + 1, today_str, a_n + 1, uid),
                 )
-                return "trial", cur_month
+                return "trial", f"{cur_month}|{today_str}"
 
             if extra > 0:
                 cur.execute(
@@ -3221,21 +3251,23 @@ def consume_ai_quota(uid: int) -> tuple[str, str]:
 def refund_free_ai_quota(uid: int, source: str, period_month: str):
     if not source:
         return
-    today_str = _today_moscow_str()
+    period_parts = (period_month or "").split("|", 1)
+    month_key = period_parts[0] if period_parts else ""
+    consumed_day = period_parts[1] if len(period_parts) > 1 else _today_moscow_str()
 
     def _op(conn):
         with conn.cursor() as cur:
             if source in ("pro", "trial"):
                 cur.execute(
                     _pg_sql("UPDATE users SET ai_n=GREATEST(COALESCE(ai_n,0)-1,0) WHERE id=? AND ai_day=?"),
-                    (uid, today_str),
+                    (uid, consumed_day),
                 )
-                if period_month:
+                if month_key:
                     col = "pro_month_used" if source == "pro" else "trial_used"
                     month_col = "pro_month" if source == "pro" else "trial_month"
                     cur.execute(
                         _pg_sql(f"UPDATE users SET {col}=GREATEST(COALESCE({col},0)-1,0) WHERE id=? AND {month_col}=?"),
-                        (uid, period_month),
+                        (uid, month_key),
                     )
             elif source == "extra":
                 cur.execute(
@@ -4679,6 +4711,56 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера. Попробуйте ещё раз."})
 
 
+def _claim_telegram_update(update_id: int, lease_seconds: int = 180) -> str:
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO telegram_updates(update_id,status,lease_until,attempts,created_at,updated_at) "
+                    "VALUES(?,'processing',?,1,?,?) ON CONFLICT(update_id) DO NOTHING"
+                ),
+                (int(update_id), now_ts + lease_seconds, now_ts, now_ts),
+            )
+            if cur.rowcount:
+                return "claimed"
+            cur.execute(
+                _pg_sql("SELECT status,lease_until FROM telegram_updates WHERE update_id=? FOR UPDATE"),
+                (int(update_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return "claimed"
+            if row["status"] == "done":
+                return "done"
+            if int(row.get("lease_until") or 0) > now_ts:
+                return "processing"
+            cur.execute(
+                _pg_sql(
+                    "UPDATE telegram_updates SET status='processing',lease_until=?,"
+                    "attempts=attempts+1,updated_at=? WHERE update_id=?"
+                ),
+                (now_ts + lease_seconds, now_ts, int(update_id)),
+            )
+            return "claimed"
+    return _run_in_conn(_op)
+
+
+def _finish_telegram_update(update_id: int, success: bool) -> None:
+    now_ts = int(time.time())
+    if success:
+        run_rc(
+            "UPDATE telegram_updates SET status='done',lease_until=0,updated_at=? WHERE update_id=?",
+            (now_ts, int(update_id)),
+        )
+    else:
+        # Expire the lease so Telegram's retry can safely reclaim this update.
+        run_rc(
+            "UPDATE telegram_updates SET status='processing',lease_until=?,updated_at=? WHERE update_id=?",
+            (now_ts - 1, now_ts, int(update_id)),
+        )
+
+
 @app.post("/webhook/{secret}")
 async def webhook(secret: str, req: Request):
     if not WH_SECRET or not hmac.compare_digest(secret or "", WH_SECRET):
@@ -4691,7 +4773,16 @@ async def webhook(secret: str, req: Request):
     except Exception as e:
         log.warning("Invalid Telegram webhook payload: %s", _err(e))
         return {"ok": False, "ignored": True}
-    await dp.feed_update(bot, upd)
+    update_id = int(upd.update_id)
+    claim = await asyncio.to_thread(_claim_telegram_update, update_id)
+    if claim in ("done", "processing"):
+        return {"ok": True, "duplicate": True}
+    try:
+        await dp.feed_update(bot, upd)
+    except Exception:
+        await asyncio.to_thread(_finish_telegram_update, update_id, False)
+        raise
+    await asyncio.to_thread(_finish_telegram_update, update_id, True)
     return {"ok": True}
 
 
@@ -5199,12 +5290,22 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
     tu = auth(x_init_data or init_data)
     await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     day = norm_day(r.day)
-    for i, it in enumerate(r.items):
-        await arun(
-            "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (tu["id"], day, it.name, it.grams, it.kcal, it.p, it.f, it.c, r.src, int(time.time() * 1000) + i, r.meal),
-        )
-    await arun("UPDATE users SET last_seen=? WHERE id=?", (int(time.time()), tu["id"]))
+    uid = int(tu["id"])
+    now_ms = int(time.time() * 1000)
+    def _insert_batch(conn):
+        with conn.cursor() as cur:
+            cur.executemany(
+                _pg_sql(
+                    "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+                ),
+                [
+                    (uid, day, it.name, it.grams, it.kcal, it.p, it.f, it.c, r.src, now_ms + i, r.meal)
+                    for i, it in enumerate(r.items)
+                ],
+            )
+            cur.execute(_pg_sql("UPDATE users SET last_seen=? WHERE id=?"), (int(time.time()), uid))
+    await asyncio.to_thread(_run_in_conn, _insert_batch)
     _invalidate_gamification_cache(int(tu["id"]))
     return {"ok": True}
 
@@ -6445,8 +6546,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         raise HTTPException(409, "Этот идентификатор оплаты уже использован для другого товара.")
     if order_state == "missing" or not order:
         raise HTTPException(500, "Не удалось сохранить заказ на оплату")
-    if order.get("status") in ("canceled", "failed"):
-        raise HTTPException(409, "Предыдущая попытка оплаты отменена. Нажмите оплатить ещё раз.")
+    terminal_states = {"canceled", "failed", "succeeded", "refunded", "refund_review", "partial_refund_review"}
+    if str(order.get("status") or "").lower() in terminal_states:
+        raise HTTPException(409, "Предыдущая попытка оплаты завершена. Создайте новый платёж и повторите попытку.")
     if order.get("payment_id") and order.get("confirmation_url"):
         return {
             "payment_id": order["payment_id"], "status": order["status"],
@@ -6508,9 +6610,18 @@ async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_
     clean_id = (payment_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", clean_id):
         raise HTTPException(400, "Некорректный ID платежа")
+    uid = int(user["id"])
+    if not check_flood(uid, "yookassa_status"):
+        raise HTTPException(429, "Слишком много проверок платежа. Подождите немного.")
+    local_order = await arun(
+        "SELECT uid,status FROM payment_orders WHERE payment_id=? AND uid=? LIMIT 1",
+        (clean_id, uid),
+    )
+    if not local_order:
+        raise HTTPException(404, "Платёж не найден")
     verified = await _fetch_yookassa_payment(clean_id)
     metadata = verified.get("metadata") or {}
-    if str(metadata.get("user_id") or "") != str(user["id"]):
+    if str(metadata.get("user_id") or "") != str(uid):
         raise HTTPException(403, "Этот платёж принадлежит другому пользователю")
     await asyncio.to_thread(_update_yookassa_order_status, clean_id, str(verified.get("status") or "unknown"))
     valid, newly_credited = await _credit_verified_yookassa(clean_id, verified, int(user["id"]))
