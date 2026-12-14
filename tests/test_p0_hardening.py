@@ -49,6 +49,22 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("snapeat_yk_request:", source)
         self.assertIn("localStorage.setItem(requestStorageKey, requestId)", source)
 
+    def test_rate_limits_are_shared_through_postgres(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS request_rate_limits", source)
+        self.assertIn("ON CONFLICT(uid,bucket) DO UPDATE SET", source)
+        self.assertIn("RETURNING hits", source)
+
+    def test_telegram_init_data_has_a_shorter_configurable_lifetime(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400"', source)
+
+    def test_fallback_relay_client_signs_requests(self):
+        source = (ROOT / "snapeat_relay_bridge.py").read_text(encoding="utf-8")
+        for header in ("X-Relay-Timestamp", "X-Relay-Nonce", "X-Relay-Signature"):
+            self.assertIn(header, source)
+        self.assertIn("hmac.new(secret.encode", source)
+
     def test_relay_signed_requests_are_the_default(self):
         relay_source = (ROOT.parent / "ai_relay_proxy_render" / "app.py")
         if not relay_source.exists():
