@@ -11,7 +11,7 @@ PRO_DAILY_CREDITS = 10
 FREE_MONTHLY_SPEND_USD = Decimal("0.05")
 PRO_PERIOD_SPEND_USD = Decimal("0.75")
 GLOBAL_MONTHLY_SPEND_USD = Decimal("83.33")
-OPERATION_CREDITS = {"food_text":1,"food_photo":2,"food_label":2,"coach":1,"daily_mealplan":5,"weekly_mealplan":15,"meal_alternative":1,"ingredient_alternative":1,"prep_plan":2,"profile_tuning":1,"analytics_insight":1}
+OPERATION_CREDITS = {"food_text":1,"food_voice":2,"food_photo":2,"food_label":2,"coach":1,"daily_mealplan":5,"weekly_mealplan":15,"meal_alternative":1,"ingredient_alternative":1,"prep_plan":2,"profile_tuning":1,"analytics_insight":1}
 
 def operation_credits(feature: str) -> int:
     key=str(feature or "").strip().lower()
@@ -39,6 +39,7 @@ def estimate_cost_usd(prompt_tokens:int,completion_tokens:int,input_rate,output_
 def mealplan_uses_ai(source:str|None)->bool:
     return str(source or "").strip().lower() in {"pro","ticket"}
 
-def food_feature(text:str="",image:str="",label_mode:bool=False)->str:
+def food_feature(text:str="",image:str="",label_mode:bool=False,voice:bool=False)->str:
+    if voice: return "food_voice"
     if image: return "food_label" if label_mode else "food_photo"
     return "food_text"
