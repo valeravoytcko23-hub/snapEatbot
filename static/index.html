@@ -1988,6 +1988,9 @@
       const monthlyPrice = Math.max(0, Math.round(num(proItem.price_rub, 299)));
       const dailyPrice = (monthlyPrice / 30).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
       const priceLine = monthlyPrice.toLocaleString("ru-RU") + " ₽";
+      const trialButton = ai.pro_trial_eligible
+        ? '<button class="btn accent" onclick="startProTrial()">🎁 Попробовать Pro бесплатно · 3 дня</button>'
+        : "";
       const proFeatures = [
         ["AI-анализ еды", `${freeAiLimit} / месяц`, `до ${proDailyLimit} в день · ${proMonthlyLimit} / мес.`],
         ["Персональные рационы", `${freeMealPlans} бесплатно`, "Без ограничений"],
@@ -3829,6 +3832,18 @@
         }
       } catch (e) {
         toast(e.message);
+      }
+    }
+
+    async function startProTrial() {
+      try {
+        await api("/api/pro/trial/start", { method: "POST", body: "{}" });
+        closeSheet();
+        haptic("success");
+        toast("SnapEat Pro открыт на 3 дня. Приятного использования!");
+        await load();
+      } catch (e) {
+        toast(e.message || "Не удалось активировать пробный период");
       }
     }
 
