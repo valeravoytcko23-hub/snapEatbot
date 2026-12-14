@@ -6011,36 +6011,10 @@ def _claim_ai_request_with_quota(
                 cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
                 return "no_quota", None, "", ""
 
-            free_override = int(user_row.get("free_ai_limit_override") if user_row.get("free_ai_limit_override") is not None else -1)
-            pro_override = int(user_row.get("pro_ai_limit_override") if user_row.get("pro_ai_limit_override") is not None else -1)
-            free_cap = max(0, free_override if free_override >= 0 else daily_limit)
-            pro_cap = max(0, pro_override if pro_override >= 0 else pro_limit)
-            is_pro = int(user_row.get("pro_until") or 0) > now_ts
-            trial_used = int(user_row.get("trial_used") or 0) if str(user_row.get("trial_month") or "") == cur_month else 0
-            ai_used = int(user_row.get("ai_n") or 0) if str(user_row.get("ai_day") or "") == today_str else 0
-            pro_month_used = int(user_row.get("pro_month_used") or 0) if str(user_row.get("pro_month") or "") == cur_month else 0
-            extra = int(user_row.get("extra_ai_credits") or 0)
-            source = ""
-            period = f"{cur_month}|{today_str}"
-            if is_pro and ai_used < pro_cap and pro_month_used < monthly_cap:
-                source = "pro"
-                cur.execute(
-                    _pg_sql("UPDATE users SET ai_day=?,ai_n=?,pro_month=?,pro_month_used=? WHERE id=?"),
-                    (today_str, ai_used + 1, cur_month, pro_month_used + 1, uid),
-                )
-            elif not is_pro and trial_used < free_cap:
-                source = "trial"
-                cur.execute(
-                    _pg_sql("UPDATE users SET trial_month=?,trial_used=?,ai_day=?,ai_n=? WHERE id=?"),
-                    (cur_month, trial_used + 1, today_str, ai_used + 1, uid),
-                )
-            elif extra > 0:
-                source = "extra"
-                period = cur_month
-                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=? WHERE id=?"), (extra - 1, uid))
-            else:
-                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
-                return "no_quota", None, "", ""
+            # Request idempotency/lease is retained, but the weighted credit
+            # ledger is now the only source of entitlement and spend limits.
+            source = "weighted"
+            period = ""
             cur.execute(
                 _pg_sql(
                     "UPDATE ai_requests SET quota_source=?,quota_period=?,updated_at=?,lease_until=? "
