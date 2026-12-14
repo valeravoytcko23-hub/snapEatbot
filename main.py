@@ -7187,8 +7187,15 @@ async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_ui
     item = CATALOG.get(item_id)
     if uid <= 0 or (expected_uid is not None and uid != int(expected_uid)) or not item:
         return False, False
-    expected_amount = float(item["price_rub"])
-    if not _money_matches(verified.get("amount"), expected_amount):
+    local_order = await arun(
+        "SELECT uid,item_id,amount_rub FROM payment_orders WHERE payment_id=? LIMIT 1", (payment_id,)
+    )
+    if not local_order or int(local_order[0].get("uid") or 0) != uid or local_order[0].get("item_id") != item_id:
+        return False, False
+    # Validate against the immutable amount saved when checkout began. This keeps
+    # older pending orders valid when the public catalogue price changes.
+    expected_amount = float(local_order[0].get("amount_rub") or 0)
+    if expected_amount <= 0 or not _money_matches(verified.get("amount"), expected_amount):
         log.error("YooKassa amount/currency mismatch for payment %s", payment_id)
         await adb_log("ERROR", "yookassa_amount_mismatch", f"payment={payment_id}; item={item_id}", uid)
         return False, False
@@ -7249,6 +7256,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     terminal_states = {"canceled", "failed", "succeeded", "refunded", "refund_review", "partial_refund_review"}
     if str(order.get("status") or "").lower() in terminal_states:
         raise HTTPException(409, "Предыдущая попытка оплаты завершена. Создайте новый платёж и повторите попытку.")
+    # Use the amount persisted in the order, not today's catalogue price. A
+    # retry of a pre-price-change order must continue at its original amount.
+    amount_rub = float(order.get("amount_rub") or amount_rub)
     if order.get("payment_id") and order.get("confirmation_url"):
         return {
             "payment_id": order["payment_id"], "status": order["status"],
@@ -7352,31 +7362,38 @@ async def yookassa_webhook(request: Request):
             return {"ok": True, "ignored": True}
         original = await _fetch_yookassa_payment(payment_id)
         metadata = original.get("metadata") or {}
-        item = CATALOG.get(str(metadata.get("item_id") or ""))
+        item_id = str(metadata.get("item_id") or "")
+        item = CATALOG.get(item_id)
         try:
             refund_uid = int(metadata.get("user_id"))
         except (TypeError, ValueError):
             return {"ok": True, "ignored": True}
-        if (original.get("id") != payment_id or original.get("status") != "succeeded" or original.get("paid") is not True
-                or not item or refund_uid <= 0
-                or not _money_matches(original.get("amount"), float(item["price_rub"]))):
+        local_order = await arun(
+            "SELECT uid,item_id,amount_rub FROM payment_orders WHERE payment_id=? LIMIT 1", (payment_id,)
+        )
+        if not local_order or int(local_order[0].get("uid") or 0) != refund_uid or local_order[0].get("item_id") != item_id:
             return {"ok": True, "ignored": True}
-        if not _money_matches(refund.get("amount"), float(item["price_rub"])):
+        original_amount = float(local_order[0].get("amount_rub") or 0)
+        if (original.get("id") != payment_id or original.get("status") != "succeeded" or original.get("paid") is not True
+                or not item or refund_uid <= 0 or original_amount <= 0
+                or not _money_matches(original.get("amount"), original_amount)):
+            return {"ok": True, "ignored": True}
+        if not _money_matches(refund.get("amount"), original_amount):
             refund_amount = refund.get("amount") or {}
             try:
                 if str(refund_amount.get("currency") or "").upper() != "RUB":
                     return {"ok": True, "ignored": True}
                 refund_value = float(Decimal(str(refund_amount.get("value"))).quantize(Decimal("0.01")))
-                if refund_value <= 0 or refund_value > float(item["price_rub"]):
+                if refund_value <= 0 or refund_value > original_amount:
                     return {"ok": True, "ignored": True}
             except (InvalidOperation, TypeError, ValueError):
                 return {"ok": True, "ignored": True}
         else:
-            refund_value = float(item["price_rub"])
+            refund_value = original_amount
         refunded_total = await asyncio.to_thread(
             _record_yookassa_refund, refund_id, payment_id, refund_value
         )
-        if refunded_total + 0.001 < float(item["price_rub"]):
+        if refunded_total + 0.001 < original_amount:
             await adb_log(
                 "WARNING", "yookassa_partial_refund_review",
                 f"refund={refund_id}; payment={payment_id}; total={refunded_total:.2f}",
@@ -7394,7 +7411,7 @@ async def yookassa_webhook(request: Request):
             await asyncio.to_thread(get_user, refund_uid)
             await asyncio.to_thread(
                 credit_payment, refund_uid, str(metadata.get("item_id")), f"yk:{payment_id}",
-                0, float(item["price_rub"]), "yookassa", "succeeded", metadata
+                0, original_amount, "yookassa", "succeeded", metadata
             )
         finalized = await asyncio.to_thread(finalize_yookassa_refund, payment_id)
         return {"ok": True, "refunded": finalized, "payment_id": payment_id}
