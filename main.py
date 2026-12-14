@@ -4305,6 +4305,10 @@ async def on_paid(m: Message):
         except Exception:
             pass
         return
+    await asyncio.to_thread(
+        _record_server_conversion, uid, "payment_succeeded", item, "stars",
+        f"stars:{sp.telegram_payment_charge_id}"
+    )
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
     if it["kind"] == "pack":
@@ -6890,6 +6894,9 @@ async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_ui
         credit_payment, uid, item_id, charge_id, 0, expected_amount, "yookassa", "succeeded", metadata
     )
     if newly_credited:
+        await asyncio.to_thread(
+            _record_server_conversion, uid, "payment_succeeded", item_id, "yookassa", f"yookassa:{payment_id}"
+        )
         await asyncio.to_thread(_update_yookassa_order_status, payment_id, "succeeded")
         try:
             await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", amount_rub=expected_amount, notify_user=True)
@@ -8049,6 +8056,15 @@ class ConversionEventReq(BaseModel):
     item_id: str = Field("", max_length=40)
     source: str = Field("", max_length=40)
     session_id: str = Field("", max_length=64)
+
+
+def _record_server_conversion(uid: int, event_name: str, item_id: str, source: str, stable_key: str) -> None:
+    event_id = "srv_" + hashlib.sha256(str(stable_key).encode("utf-8")).hexdigest()[:40]
+    run_rc(
+        "INSERT INTO conversion_events(event_id,uid,event_name,item_id,source,session_id,created_at) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+        (event_id, int(uid), event_name, item_id, source, "", int(time.time())),
+    )
 
 
 @app.post("/api/analytics/events")
