@@ -25,9 +25,33 @@ class P0HardeningContractTests(unittest.TestCase):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("CREATE TABLE IF NOT EXISTS ai_requests", source)
         self.assertIn("PRIMARY KEY(uid, request_id)", source)
-        self.assertIn("def _claim_ai_request(", source)
+        self.assertIn("def _claim_ai_request_with_quota(", source)
+        self.assertIn("quota_source TEXT NOT NULL DEFAULT", source)
+        self.assertIn("lease_until BIGINT NOT NULL DEFAULT 0", source)
+        self.assertIn("def _fail_ai_request_and_refund(", source)
+        self.assertIn("reuses the same quota reservation", source)
         self.assertIn("def _finish_ai_request(", source)
         self.assertIn('request_id: str = Field("", max_length=64)', source)
+
+    def test_ai_quota_claim_and_idempotency_are_one_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _claim_ai_request_with_quota(")
+        end = source.index("def _finish_ai_request(", start)
+        helper = source[start:end]
+        self.assertIn("INSERT INTO ai_requests", helper)
+        self.assertIn("FOR UPDATE", helper)
+        self.assertIn("UPDATE users SET ai_day", helper)
+        self.assertIn("quota_source=?,quota_period=?", helper)
+        self.assertIn("lease_until=?", helper)
+
+    def test_ai_failure_refunds_quota_once_in_same_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _fail_ai_request_and_refund(")
+        end = source.index('@app.post("/api/ai")', start)
+        helper = source[start:end]
+        self.assertIn("FOR UPDATE", helper)
+        self.assertIn("DELETE FROM ai_requests", helper)
+        self.assertIn("extra_ai_credits=COALESCE(extra_ai_credits,0)+1", helper)
 
     def test_yookassa_checkout_is_persisted_before_provider_call(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
@@ -59,7 +83,90 @@ class P0HardeningContractTests(unittest.TestCase):
 
     def test_telegram_init_data_has_a_shorter_configurable_lifetime(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn('TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400"', source)
+        self.assertIn('TELEGRAM_INIT_DATA_MAX_AGE_SEC", "7200"', source)
+
+    def test_webhook_updates_have_persistent_deduplication_and_leases(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS telegram_updates", source)
+        self.assertIn("def _enqueue_telegram_update(", source)
+        self.assertIn("def _claim_next_telegram_update(", source)
+        self.assertIn("async def telegram_update_worker_loop(", source)
+        self.assertIn("payload_json TEXT NOT NULL DEFAULT '{}'", source)
+        self.assertIn("await dp.feed_update(bot, upd)", source)
+        self.assertIn('"queued"', source)
+
+    def test_diary_batch_insert_is_one_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("@app.post(\"/api/entry\")")
+        end = source.index("class CopyMealReq", start)
+        handler = source[start:end]
+        self.assertIn("cur.executemany(", handler)
+        self.assertIn("await asyncio.to_thread(_run_in_conn, _insert_batch)", handler)
+
+    def test_refunds_are_aggregated_by_provider_refund_id(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS payment_refunds", source)
+        self.assertIn("def _record_yookassa_refund(", source)
+        self.assertIn("SUM(amount_rub)", source)
+
+    def test_diary_saves_use_persistent_idempotency_keys(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS entry_batches", source)
+        self.assertIn("ON CONFLICT(uid,request_id) DO NOTHING", source)
+        self.assertIn("request_id: str = Field(\"\", max_length=64)", source)
+        self.assertIn("snapeat_entry_request:", frontend)
+
+    def test_pro_trial_is_activation_gated_and_one_time(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS", source)
+        self.assertIn("pro_trial_used INT DEFAULT 0", source)
+        self.assertIn('@app.post("/api/pro/trial/start")', source)
+        self.assertIn("saved_meals < 2", source)
+        self.assertIn("paid_before", source)
+        self.assertIn("pro_trial_eligible", source)
+        self.assertIn("startProTrial()", frontend)
+
+    def test_payment_success_conversion_is_written_by_verified_backend(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("def _record_server_conversion(", source)
+        self.assertIn('"payment_succeeded", item_id, "yookassa"', source)
+        self.assertIn('"payment_succeeded", item, "stars"', source)
+        self.assertNotIn('trackConversion("payment_succeeded"', frontend)
+
+    def test_conversion_funnel_events_are_recorded(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS conversion_events", source)
+        self.assertIn('@app.post("/api/analytics/events")', source)
+        self.assertIn('@app.get("/api/admin/conversion-funnel")', source)
+        self.assertIn('trackConversion("paywall_impression"', frontend)
+        self.assertIn('trackConversion("checkout_started"', frontend)
+
+    def test_yookassa_receipt_uses_purchaser_email(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("def _build_yookassa_receipt(item: dict, amount_rub: float, customer_email: str)", source)
+        self.assertIn('"customer": {"email": email}', source)
+        self.assertIn("customer_email: str = Field(min_length=5, max_length=254)", source)
+        self.assertIn("submitYooKassaEmail", frontend)
+        self.assertNotIn('window.prompt("Укажите email для фискального чека ЮKassa:")', frontend)
+
+    def test_campaign_attribution_and_referral_message_are_truthful(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS user_attribution", source)
+        self.assertIn("campaign_payload = start_payload.lower()", source)
+        self.assertIn("if rewarded_ref_id else", source)
+        self.assertIn('@app.get("/api/admin/acquisition")', source)
+
+    def test_free_meal_repeat_is_limited_and_transactional(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("free_meal_copy_day TEXT DEFAULT ''", source)
+        self.assertIn("if not is_pro and str(user_row.get(\"free_meal_copy_day\") or \"\") == today_key:", source)
+        self.assertIn("cur.executemany(", source)
+        self.assertIn("Бесплатный повтор уже использован сегодня", source)
 
     def test_fallback_relay_client_signs_requests(self):
         source = (ROOT / "snapeat_relay_bridge.py").read_text(encoding="utf-8")

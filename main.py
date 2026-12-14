@@ -230,8 +230,8 @@ CATALOG = {
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
-            f"Подписка на 30 дней: до {PRO_LIMIT} ИИ-запросов в день "
-            f"(лимит до {PRO_MONTHLY_REQUEST_CAP} в месяц), безлимитный ИИ-рацион, "
+            f"Подписка на 30 дней: до {PRO_MONTHLY_REQUEST_CAP} ИИ-запросов в месяц "
+            f"(не более {PRO_LIMIT} в день), безлимитный ИИ-рацион, "
             "график веса, быстрый повтор приёмов пищи и аналитика."
         ),
     },
@@ -248,7 +248,7 @@ CATALOG = {
 CATALOG_LIST = [{"id": k, **v} for k, v in CATALOG.items()]
 
 def _yookassa_configured() -> bool:
-    return bool(YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY and YOOKASSA_RETURN_URL and YOOKASSA_RECEIPT_EMAIL and "@" in YOOKASSA_RECEIPT_EMAIL)
+    return bool(YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY and YOOKASSA_RETURN_URL)
 
 def _money_matches(actual: dict, expected_rub: float) -> bool:
     try:
@@ -604,6 +604,9 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge_ts BIGINT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_subscribed INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_prompt_shown INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_meal_copy_day TEXT DEFAULT ''")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_used INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_started_at BIGINT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
@@ -626,6 +629,44 @@ def init_db():
     )"""
     )
     run("CREATE INDEX IF NOT EXISTS ix_entries ON entries(uid, day)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS entry_batches(
+            uid BIGINT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            PRIMARY KEY(uid, request_id)
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_entry_batches_created_at ON entry_batches(created_at)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS conversion_events(
+            event_id TEXT PRIMARY KEY,
+            uid BIGINT NOT NULL,
+            event_name TEXT NOT NULL,
+            item_id TEXT DEFAULT '',
+            source TEXT DEFAULT '',
+            session_id TEXT DEFAULT '',
+            created_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_conversion_events_created ON conversion_events(created_at DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_conversion_events_name_created ON conversion_events(event_name,created_at DESC)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS user_attribution(
+            uid BIGINT PRIMARY KEY,
+            first_touch TEXT NOT NULL DEFAULT '',
+            last_touch TEXT NOT NULL DEFAULT '',
+            first_seen_at BIGINT NOT NULL,
+            last_seen_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_user_attribution_first_touch ON user_attribution(first_touch)")
 
     run(
         """CREATE TABLE IF NOT EXISTS water(
@@ -690,6 +731,19 @@ def init_db():
     )
     run("CREATE INDEX IF NOT EXISTS ix_payment_orders_uid_status ON payment_orders(uid,status,created_at DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_payment_orders_payment_id ON payment_orders(payment_id)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS payment_refunds(
+            refund_id TEXT PRIMARY KEY,
+            payment_id TEXT NOT NULL,
+            amount_rub NUMERIC(12,2) NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'RUB',
+            status TEXT NOT NULL DEFAULT 'succeeded',
+            created_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_payment_refunds_payment_id ON payment_refunds(payment_id)")
 
     run(
         """
@@ -698,13 +752,37 @@ def init_db():
             request_id TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'processing',
             response_json TEXT,
+            quota_source TEXT NOT NULL DEFAULT '',
+            quota_period TEXT NOT NULL DEFAULT '',
+            lease_until BIGINT NOT NULL DEFAULT 0,
+            attempts INT NOT NULL DEFAULT 0,
             created_at BIGINT NOT NULL,
             updated_at BIGINT NOT NULL,
             PRIMARY KEY(uid, request_id)
         )
         """
     )
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS quota_source TEXT NOT NULL DEFAULT ''")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS quota_period TEXT NOT NULL DEFAULT ''")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS lease_until BIGINT NOT NULL DEFAULT 0")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS telegram_updates(
+            update_id BIGINT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'processing',
+            lease_until BIGINT NOT NULL,
+            attempts INT NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("ALTER TABLE telegram_updates ADD COLUMN IF NOT EXISTS payload_json TEXT NOT NULL DEFAULT '{}'") 
+    run("CREATE INDEX IF NOT EXISTS ix_telegram_updates_lease ON telegram_updates(status, lease_until)")
+    run_rc("DELETE FROM telegram_updates WHERE updated_at < ?", (int(time.time()) - 14 * 86400,))
     run(
         """
         CREATE TABLE IF NOT EXISTS request_rate_limits(
@@ -1140,43 +1218,59 @@ def get_user(uid, name="", ref_by=None, username="", return_ref_rewarded: bool =
     safe_name = _sanitize_name(name, "")
     clean_un = _normalize_username(username)
     now_ts = int(time.time())
-    ref_rewarded_to = None
-    existing = run("SELECT * FROM users WHERE id=?", (uid,))
-    if not existing:
-        valid_ref = None
-        if ref_by and ref_by != uid and run("SELECT id FROM users WHERE id=?", (ref_by,)):
-            valid_ref = ref_by
-        inserted = run_rc(
-            "INSERT INTO users(id, username, name, extra_ai_credits, ref_by, created_at, last_seen) "
-            "VALUES(?,?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING",
-            (uid, clean_un, safe_name, 5 if valid_ref else 0, valid_ref, now_ts, now_ts),
-        )
-        if inserted > 0:
-            db_log("INFO", "user_registered", f"@{clean_un or '-'} {safe_name}".strip(), uid=uid)
-            if valid_ref:
-                run(
-                    "UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+5, "
-                    "ref_count=COALESCE(ref_count,0)+1 WHERE id=?",
-                    (valid_ref,),
+
+    def _op(conn):
+        ref_rewarded_to = None
+        created = False
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT * FROM users WHERE id=? FOR UPDATE"), (int(uid),))
+            existing = cur.fetchone()
+            if not existing:
+                valid_ref = None
+                if ref_by and int(ref_by) != int(uid):
+                    cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (int(ref_by),))
+                    if cur.fetchone():
+                        valid_ref = int(ref_by)
+                cur.execute(
+                    _pg_sql(
+                        "INSERT INTO users(id,username,name,extra_ai_credits,ref_by,created_at,last_seen) "
+                        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
+                    ),
+                    (int(uid), clean_un, safe_name, 5 if valid_ref else 0, valid_ref, now_ts, now_ts),
                 )
-                ref_rewarded_to = valid_ref
-    else:
-        u0 = existing[0]
-        updates = []
-        params = []
-        if safe_name and not (u0.get("name") or "").strip():
-            updates.append("name=?")
-            params.append(safe_name)
-        if clean_un and clean_un != (u0.get("username") or ""):
-            updates.append("username=?")
-            params.append(clean_un)
-        if now_ts - int(u0.get("last_seen") or 0) > 900:
-            updates.append("last_seen=?")
-            params.append(now_ts)
-        if updates:
-            params.append(uid)
-            run(f"UPDATE users SET {', '.join(updates)} WHERE id=?", tuple(params))
-    u_res = run("SELECT * FROM users WHERE id=?", (uid,))[0]
+                created = cur.rowcount > 0
+                if created and valid_ref:
+                    cur.execute(
+                        _pg_sql(
+                            "UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+5, "
+                            "ref_count=COALESCE(ref_count,0)+1 WHERE id=?"
+                        ),
+                        (valid_ref,),
+                    )
+                    ref_rewarded_to = valid_ref
+            else:
+                updates, params = [], []
+                if safe_name and not (existing.get("name") or "").strip():
+                    updates.append("name=?")
+                    params.append(safe_name)
+                if clean_un and clean_un != (existing.get("username") or ""):
+                    updates.append("username=?")
+                    params.append(clean_un)
+                if now_ts - int(existing.get("last_seen") or 0) > 900:
+                    updates.append("last_seen=?")
+                    params.append(now_ts)
+                if updates:
+                    params.append(int(uid))
+                    cur.execute(_pg_sql(f"UPDATE users SET {', '.join(updates)} WHERE id=?"), tuple(params))
+            cur.execute(_pg_sql("SELECT * FROM users WHERE id=?"), (int(uid),))
+            row = cur.fetchone()
+            if not row:
+                raise RuntimeError("User row missing after registration transaction")
+            return dict(row), ref_rewarded_to, created
+
+    u_res, ref_rewarded_to, created = _run_in_conn(_op)
+    if created:
+        db_log("INFO", "user_registered", f"@{clean_un or '-'} {safe_name}".strip(), uid=uid)
     if return_ref_rewarded:
         return u_res, ref_rewarded_to
     return u_res
@@ -1194,7 +1288,7 @@ def auth(init: str) -> dict:
             raise ValueError
         auth_date = int(data["auth_date"])
         now_ts = int(time.time())
-        max_auth_age = max(60, int(os.getenv("TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400")))
+        max_auth_age = max(60, int(os.getenv("TELEGRAM_INIT_DATA_MAX_AGE_SEC", "7200")))
         if now_ts - auth_date > max_auth_age or auth_date > now_ts + 60:
             raise ValueError
         user_data = json.loads(data["user"])
@@ -3193,14 +3287,14 @@ def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> t
                     _pg_sql("UPDATE users SET ai_day=?, ai_n=?, pro_month=?, pro_month_used=? WHERE id=?"),
                     (today_str, a_n + 1, cur_month, p_used + 1, uid),
                 )
-                return "pro", cur_month
+                return "pro", f"{cur_month}|{today_str}"
 
             if (not is_pro) and t_used < effective_free_limit:
                 cur.execute(
                     _pg_sql("UPDATE users SET trial_month=?, trial_used=?, ai_day=?, ai_n=? WHERE id=?"),
                     (cur_month, t_used + 1, today_str, a_n + 1, uid),
                 )
-                return "trial", cur_month
+                return "trial", f"{cur_month}|{today_str}"
 
             if extra > 0:
                 cur.execute(
@@ -3221,21 +3315,23 @@ def consume_ai_quota(uid: int) -> tuple[str, str]:
 def refund_free_ai_quota(uid: int, source: str, period_month: str):
     if not source:
         return
-    today_str = _today_moscow_str()
+    period_parts = (period_month or "").split("|", 1)
+    month_key = period_parts[0] if period_parts else ""
+    consumed_day = period_parts[1] if len(period_parts) > 1 else _today_moscow_str()
 
     def _op(conn):
         with conn.cursor() as cur:
             if source in ("pro", "trial"):
                 cur.execute(
                     _pg_sql("UPDATE users SET ai_n=GREATEST(COALESCE(ai_n,0)-1,0) WHERE id=? AND ai_day=?"),
-                    (uid, today_str),
+                    (uid, consumed_day),
                 )
-                if period_month:
+                if month_key:
                     col = "pro_month_used" if source == "pro" else "trial_used"
                     month_col = "pro_month" if source == "pro" else "trial_month"
                     cur.execute(
                         _pg_sql(f"UPDATE users SET {col}=GREATEST(COALESCE({col},0)-1,0) WHERE id=? AND {month_col}=?"),
-                        (uid, period_month),
+                        (uid, month_key),
                     )
             elif source == "extra":
                 cur.execute(
@@ -3466,6 +3562,10 @@ async def cleanup_stale_db_records() -> dict:
         "pending_chat_food": await arun_rc(
             "DELETE FROM pending_chat_food WHERE expires_at < ?",
             (now_ts,),
+        ),
+        "entry_batches": await arun_rc(
+            "DELETE FROM entry_batches WHERE created_at < ?",
+            (now_ts - 30 * 86400,),
         ),
         "bot_logs": await arun_rc(
             "DELETE FROM bot_logs WHERE id IN ("
@@ -3812,6 +3912,30 @@ def credit_payment(
     return ok
 
 
+def _record_yookassa_refund(refund_id: str, payment_id: str, amount_rub: float) -> float:
+    """Idempotently record a provider-verified refund and return cumulative successful refunds."""
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO payment_refunds(refund_id,payment_id,amount_rub,currency,status,created_at) "
+                    "VALUES(?,?,?,'RUB','succeeded',?) ON CONFLICT(refund_id) DO NOTHING"
+                ),
+                (refund_id, payment_id, Decimal(str(amount_rub)).quantize(Decimal("0.01")), now_ts),
+            )
+            cur.execute(
+                _pg_sql(
+                    "SELECT COALESCE(SUM(amount_rub),0) AS total FROM payment_refunds "
+                    "WHERE payment_id=? AND status='succeeded' AND currency='RUB'"
+                ),
+                (payment_id,),
+            )
+            row = cur.fetchone() or {}
+            return float(row.get("total") or 0)
+    return _run_in_conn(_op)
+
+
 def finalize_yookassa_refund(payment_id: str) -> bool:
     """Reverse remaining entitlement once a full YooKassa refund is verified."""
     charge_id = f"yk:{payment_id}"
@@ -3988,15 +4112,27 @@ async def _check_user_in_channel(uid: int) -> bool:
 @dp.message(CommandStart())
 async def on_start(m: Message):
     ref_id = None
+    campaign_payload = ""
     parts = (m.text or "").split(maxsplit=1)
-    if len(parts) > 1 and parts[1].startswith("ref_"):
+    start_payload = parts[1].strip()[:64] if len(parts) > 1 else ""
+    if start_payload.startswith("ref_"):
         try:
-            ref_id = int(parts[1][4:])
+            ref_id = int(start_payload[4:])
         except ValueError:
             pass
+    elif re.fullmatch(r"[A-Za-z0-9_-]{2,64}", start_payload):
+        campaign_payload = start_payload.lower()
     _, rewarded_ref_id = await asyncio.to_thread(
         get_user, m.from_user.id, m.from_user.full_name, ref_id, m.from_user.username or "", True
     )
+    if campaign_payload:
+        now_ts = int(time.time())
+        await arun(
+            "INSERT INTO user_attribution(uid,first_touch,last_touch,first_seen_at,last_seen_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET "
+            "last_touch=EXCLUDED.last_touch,last_seen_at=EXCLUDED.last_seen_at",
+            (int(m.from_user.id), campaign_payload, campaign_payload, now_ts, now_ts),
+        )
     if rewarded_ref_id:
         ref_u_rows = await arun("SELECT extra_ai_credits FROM users WHERE id=?", (rewarded_ref_id,))
         ref_bal = int((ref_u_rows[0] or {}).get("extra_ai_credits") or 5) if ref_u_rows else 5
@@ -4022,7 +4158,7 @@ async def on_start(m: Message):
     is_sub = await _check_user_in_channel(m.from_user.id)
     if is_sub:
         await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (m.from_user.id,))
-    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if ref_id else ""
+    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if rewarded_ref_id else ""
     chan_line = "" if is_sub else f'\n📢 Новости и обновления (по желанию): <a href="{CHANNEL_URL}">{CHANNEL_HANDLE}</a>'
     await m.answer(
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
@@ -4169,6 +4305,10 @@ async def on_paid(m: Message):
         except Exception:
             pass
         return
+    await asyncio.to_thread(
+        _record_server_conversion, uid, "payment_succeeded", item, "stars",
+        f"stars:{sp.telegram_payment_charge_id}"
+    )
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
     if it["kind"] == "pack":
@@ -4653,13 +4793,17 @@ async def lifespan(app):
     task = asyncio.create_task(reminder_loop())
     cleanup_task = asyncio.create_task(db_cleanup_loop())
     broadcast_task = asyncio.create_task(broadcast_scheduler())
+    telegram_worker_task = asyncio.create_task(telegram_update_worker_loop())
     try:
         yield
     finally:
         cleanup_task.cancel()
         task.cancel()
         broadcast_task.cancel()
-        await asyncio.gather(cleanup_task, task, broadcast_task, return_exceptions=True)
+        telegram_worker_task.cancel()
+        await asyncio.gather(
+            cleanup_task, task, broadcast_task, telegram_worker_task, return_exceptions=True
+        )
         _close_pool()
         if _relay_http_client is not None:
             await _relay_http_client.aclose()
@@ -4679,6 +4823,109 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера. Попробуйте ещё раз."})
 
 
+def _enqueue_telegram_update(update_id: int, payload_json: str) -> str:
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO telegram_updates(update_id,status,lease_until,attempts,payload_json,created_at,updated_at) "
+                    "VALUES(?,'queued',0,0,?,?,?) ON CONFLICT(update_id) DO NOTHING"
+                ),
+                (int(update_id), payload_json, now_ts, now_ts),
+            )
+            if cur.rowcount:
+                return "queued"
+            cur.execute(
+                _pg_sql("SELECT status FROM telegram_updates WHERE update_id=? FOR UPDATE"),
+                (int(update_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return "queued"
+            if row["status"] == "failed":
+                cur.execute(
+                    _pg_sql(
+                        "UPDATE telegram_updates SET status='queued',lease_until=0,payload_json=?,updated_at=? "
+                        "WHERE update_id=?"
+                    ),
+                    (payload_json, now_ts, int(update_id)),
+                )
+                return "queued"
+            return "duplicate"
+    return _run_in_conn(_op)
+
+
+def _claim_next_telegram_update(lease_seconds: int = 600) -> dict | None:
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "SELECT update_id,payload_json,attempts FROM telegram_updates "
+                    "WHERE status IN ('queued','processing') AND lease_until<=? "
+                    "ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED"
+                ),
+                (now_ts,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            cur.execute(
+                _pg_sql(
+                    "UPDATE telegram_updates SET status='processing',lease_until=?,"
+                    "attempts=attempts+1,updated_at=? WHERE update_id=?"
+                ),
+                (now_ts + lease_seconds, now_ts, int(row["update_id"])),
+            )
+            return {
+                "update_id": int(row["update_id"]),
+                "payload_json": row["payload_json"],
+                "attempts": int(row.get("attempts") or 0) + 1,
+            }
+    return _run_in_conn(_op)
+
+
+def _finish_telegram_update(update_id: int, success: bool) -> None:
+    now_ts = int(time.time())
+    if success:
+        run_rc(
+            "UPDATE telegram_updates SET status='done',lease_until=0,updated_at=? WHERE update_id=?",
+            (now_ts, int(update_id)),
+        )
+    else:
+        run_rc(
+            "UPDATE telegram_updates SET status=CASE WHEN attempts>=8 THEN 'failed' ELSE 'queued' END,"
+            "lease_until=CASE WHEN attempts>=8 THEN 0 ELSE ? END,updated_at=? WHERE update_id=?",
+            (now_ts + 30, now_ts, int(update_id)),
+        )
+
+
+async def telegram_update_worker_loop():
+    while True:
+        try:
+            job = await asyncio.to_thread(_claim_next_telegram_update)
+            if not job:
+                await asyncio.sleep(0.5)
+                continue
+            update_id = int(job["update_id"])
+            try:
+                payload = json.loads(job["payload_json"] or "{}")
+                upd = Update.model_validate(payload, context={"bot": bot})
+                await dp.feed_update(bot, upd)
+                await asyncio.to_thread(_finish_telegram_update, update_id, True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("Telegram update %s failed (attempt %s): %s", update_id, job["attempts"], _err(exc))
+                await asyncio.to_thread(_finish_telegram_update, update_id, False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error("Telegram update worker failed: %s", _err(exc))
+            await asyncio.sleep(1.0)
+
+
 @app.post("/webhook/{secret}")
 async def webhook(secret: str, req: Request):
     if not WH_SECRET or not hmac.compare_digest(secret or "", WH_SECRET):
@@ -4688,11 +4935,13 @@ async def webhook(secret: str, req: Request):
     try:
         payload = await req.json()
         upd = Update.model_validate(payload, context={"bot": bot})
+        update_id = int(upd.update_id)
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         log.warning("Invalid Telegram webhook payload: %s", _err(e))
         return {"ok": False, "ignored": True}
-    await dp.feed_update(bot, upd)
-    return {"ok": True}
+    queue_state = await asyncio.to_thread(_enqueue_telegram_update, update_id, payload_json)
+    return {"ok": True, "queued": queue_state == "queued", "duplicate": queue_state in ("done", "duplicate")}
 
 
 @app.get("/api/analytics")
@@ -4757,6 +5006,20 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     day = norm_day(day)
     ai = ai_status(u)
     entries, total = await asyncio.to_thread(day_totals, u["id"], day)
+    trial_eligible = False
+    if not ai["is_pro"] and int(u.get("pro_trial_used") or 0) == 0:
+        saved_meals = await arun("SELECT COUNT(*) AS n FROM entries WHERE uid=?", (u["id"],))
+        paid_pro = await arun(
+            "SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'",
+            (u["id"],),
+        )
+        trial_eligible = (
+            u.get("kcal") is not None
+            and int((saved_meals[0] or {}).get("n") or 0) >= 2
+            and int((paid_pro[0] or {}).get("n") or 0) == 0
+        )
+    ai["pro_trial_eligible"] = trial_eligible
+    ai["pro_trial_used"] = bool(int(u.get("pro_trial_used") or 0))
     has = u["kcal"] is not None
     norm = {k: u[k] for k in ("kcal", "p", "f", "c")} if has else None
     rem = {k: norm[k] - total[k] for k in total} if has else None
@@ -5192,6 +5455,7 @@ class AddReq(BaseModel):
     items: list[Item] = Field(min_length=1, max_length=25)
     src: Literal["manual", "text", "photo", "suggest", "fav", "copy", "mealplan"] = "manual"
     meal: Literal["breakfast", "lunch", "dinner", "snack"] = "snack"
+    request_id: str = Field("", max_length=64)
 
 
 @app.post("/api/entry")
@@ -5199,14 +5463,39 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
     tu = auth(x_init_data or init_data)
     await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     day = norm_day(r.day)
-    for i, it in enumerate(r.items):
-        await arun(
-            "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (tu["id"], day, it.name, it.grams, it.kcal, it.p, it.f, it.c, r.src, int(time.time() * 1000) + i, r.meal),
-        )
-    await arun("UPDATE users SET last_seen=? WHERE id=?", (int(time.time()), tu["id"]))
-    _invalidate_gamification_cache(int(tu["id"]))
-    return {"ok": True}
+    uid = int(tu["id"])
+    request_id = (r.request_id or "").strip()
+    if request_id and len(request_id) < 16:
+        raise HTTPException(400, "Некорректный идентификатор сохранения еды")
+    if not request_id:
+        request_id = uuid.uuid4().hex
+    now_ms = int(time.time() * 1000)
+    def _insert_batch(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO entry_batches(uid,request_id,created_at) VALUES(?,?,?) "
+                    "ON CONFLICT(uid,request_id) DO NOTHING"
+                ),
+                (uid, request_id, int(time.time())),
+            )
+            if cur.rowcount == 0:
+                return False
+            cur.executemany(
+                _pg_sql(
+                    "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+                ),
+                [
+                    (uid, day, it.name, it.grams, it.kcal, it.p, it.f, it.c, r.src, now_ms + i, r.meal)
+                    for i, it in enumerate(r.items)
+                ],
+            )
+            cur.execute(_pg_sql("UPDATE users SET last_seen=? WHERE id=?"), (int(time.time()), uid))
+            return True
+    inserted = await asyncio.to_thread(_run_in_conn, _insert_batch)
+    _invalidate_gamification_cache(uid)
+    return {"ok": True, "duplicate": not inserted}
 
 
 class CopyMealReq(BaseModel):
@@ -5219,21 +5508,54 @@ class CopyMealReq(BaseModel):
 async def copy_meal(r: CopyMealReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
-    if not ai_status(u)["is_pro"]:
-        raise HTTPException(403, "Быстрый повтор приёмов пищи доступен в SnapEat Pro")
+    is_pro = bool(ai_status(u)["is_pro"])
     fd, td = norm_day(r.from_day), norm_day(r.to_day)
-    rows = await arun(
-        "SELECT * FROM entries WHERE uid=? AND day=? AND meal=? ORDER BY ts", (tu["id"], fd, r.meal)
-    )
-    if not rows:
+    uid = int(tu["id"])
+    today_key = _today_moscow_str()
+    now_ms = int(time.time() * 1000)
+    def _copy_meal_transaction(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql("SELECT free_meal_copy_day FROM users WHERE id=? FOR UPDATE"),
+                (uid,),
+            )
+            user_row = cur.fetchone()
+            if not user_row:
+                return "missing_user", 0
+            if not is_pro and str(user_row.get("free_meal_copy_day") or "") == today_key:
+                return "daily_limit", 0
+            cur.execute(
+                _pg_sql("SELECT name,grams,kcal,p,f,c FROM entries WHERE uid=? AND day=? AND meal=? ORDER BY ts"),
+                (uid, fd, r.meal),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return "no_items", 0
+            cur.executemany(
+                _pg_sql(
+                    "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+                ),
+                [
+                    (uid, td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", now_ms + i, r.meal)
+                    for i, e in enumerate(rows)
+                ],
+            )
+            if not is_pro:
+                cur.execute(
+                    _pg_sql("UPDATE users SET free_meal_copy_day=? WHERE id=?"),
+                    (today_key, uid),
+                )
+            return "ok", len(rows)
+    status, count = await asyncio.to_thread(_run_in_conn, _copy_meal_transaction)
+    if status == "daily_limit":
+        raise HTTPException(403, "Бесплатный повтор уже использован сегодня. В SnapEat Pro повторяйте приёмы пищи без ограничений.")
+    if status == "no_items":
         raise HTTPException(404, "В выбранном приёме пищи ничего нет")
-    for i, e in enumerate(rows):
-        await arun(
-            "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (tu["id"], td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", int(time.time() * 1000) + i, r.meal),
-        )
-    _invalidate_gamification_cache(int(tu["id"]))
-    return {"ok": True, "count": len(rows)}
+    if status != "ok":
+        raise HTTPException(404, "Не удалось найти пользователя")
+    _invalidate_gamification_cache(uid)
+    return {"ok": True, "count": count, "free_daily": not is_pro}
 
 
 class EditReq(BaseModel):
@@ -5330,46 +5652,106 @@ class AIReq(BaseModel):
     request_id: str = Field("", max_length=64)
 
 
-def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
-    """Claim an idempotency key or return a previously completed response."""
+def _claim_ai_request_with_quota(
+    uid: int, request_id: str, daily_limit: int, pro_limit: int, monthly_cap: int,
+    lease_seconds: int = 600,
+) -> tuple[str, dict | None, str, str]:
+    """Atomically claim an AI idempotency key and reserve quota exactly once."""
     now_ts = int(time.time())
+    cur_month = _current_month_str()
+    today_str = _today_moscow_str()
 
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at) "
-                    "VALUES(?,?,'processing',?,?) ON CONFLICT(uid,request_id) DO NOTHING"
+                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at,lease_until,attempts) "
+                    "VALUES(?,?,'processing',?,?,?,1) ON CONFLICT(uid,request_id) DO NOTHING"
                 ),
-                (int(uid), request_id, now_ts, now_ts),
+                (int(uid), request_id, now_ts, now_ts, now_ts + lease_seconds),
             )
-            if cur.rowcount:
-                return "claimed", None
+            created = cur.rowcount == 1
+            if not created:
+                cur.execute(
+                    _pg_sql(
+                        "SELECT status,response_json,quota_source,quota_period,lease_until "
+                        "FROM ai_requests WHERE uid=? AND request_id=? FOR UPDATE"
+                    ),
+                    (int(uid), request_id),
+                )
+                request_row = cur.fetchone()
+                if not request_row:
+                    return "retry", None, "", ""
+                if request_row["status"] == "completed" and request_row.get("response_json"):
+                    try:
+                        return "completed", json.loads(request_row["response_json"]), "", ""
+                    except Exception:
+                        pass
+                if int(request_row.get("lease_until") or 0) > now_ts:
+                    return "processing", None, "", ""
+                cur.execute(
+                    _pg_sql(
+                        "UPDATE ai_requests SET status='processing',lease_until=?,"
+                        "attempts=attempts+1,updated_at=? WHERE uid=? AND request_id=?"
+                    ),
+                    (now_ts + lease_seconds, now_ts, int(uid), request_id),
+                )
+                existing_source = str(request_row.get("quota_source") or "")
+                existing_period = str(request_row.get("quota_period") or "")
+                if existing_source:
+                    return "claimed", None, existing_source, existing_period
+
             cur.execute(
                 _pg_sql(
-                    "SELECT status,response_json,updated_at FROM ai_requests "
-                    "WHERE uid=? AND request_id=? FOR UPDATE"
+                    "SELECT pro_until,trial_month,trial_used,ai_day,ai_n,pro_month,pro_month_used,"
+                    "extra_ai_credits,is_blocked,free_ai_limit_override,pro_ai_limit_override "
+                    "FROM users WHERE id=? FOR UPDATE"
                 ),
-                (int(uid), request_id),
+                (int(uid),),
             )
-            row = cur.fetchone()
-            if not row:
-                return "claimed", None
-            if row["status"] == "completed" and row["response_json"]:
-                try:
-                    return "completed", json.loads(row["response_json"])
-                except Exception:
-                    pass
-            if row["status"] == "processing" and now_ts - int(row["updated_at"] or 0) < 180:
-                return "processing", None
+            user_row = cur.fetchone()
+            if not user_row or int(user_row.get("is_blocked") or 0) == 1:
+                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
+                return "no_quota", None, "", ""
+
+            free_override = int(user_row.get("free_ai_limit_override") if user_row.get("free_ai_limit_override") is not None else -1)
+            pro_override = int(user_row.get("pro_ai_limit_override") if user_row.get("pro_ai_limit_override") is not None else -1)
+            free_cap = max(0, free_override if free_override >= 0 else daily_limit)
+            pro_cap = max(0, pro_override if pro_override >= 0 else pro_limit)
+            is_pro = int(user_row.get("pro_until") or 0) > now_ts
+            trial_used = int(user_row.get("trial_used") or 0) if str(user_row.get("trial_month") or "") == cur_month else 0
+            ai_used = int(user_row.get("ai_n") or 0) if str(user_row.get("ai_day") or "") == today_str else 0
+            pro_month_used = int(user_row.get("pro_month_used") or 0) if str(user_row.get("pro_month") or "") == cur_month else 0
+            extra = int(user_row.get("extra_ai_credits") or 0)
+            source = ""
+            period = f"{cur_month}|{today_str}"
+            if is_pro and ai_used < pro_cap and pro_month_used < monthly_cap:
+                source = "pro"
+                cur.execute(
+                    _pg_sql("UPDATE users SET ai_day=?,ai_n=?,pro_month=?,pro_month_used=? WHERE id=?"),
+                    (today_str, ai_used + 1, cur_month, pro_month_used + 1, uid),
+                )
+            elif not is_pro and trial_used < free_cap:
+                source = "trial"
+                cur.execute(
+                    _pg_sql("UPDATE users SET trial_month=?,trial_used=?,ai_day=?,ai_n=? WHERE id=?"),
+                    (cur_month, trial_used + 1, today_str, ai_used + 1, uid),
+                )
+            elif extra > 0:
+                source = "extra"
+                period = cur_month
+                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=? WHERE id=?"), (extra - 1, uid))
+            else:
+                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
+                return "no_quota", None, "", ""
             cur.execute(
                 _pg_sql(
-                    "UPDATE ai_requests SET status='processing',response_json=NULL,updated_at=? "
+                    "UPDATE ai_requests SET quota_source=?,quota_period=?,updated_at=?,lease_until=? "
                     "WHERE uid=? AND request_id=?"
                 ),
-                (now_ts, int(uid), request_id),
+                (source, period, now_ts, now_ts + lease_seconds, uid, request_id),
             )
-            return "claimed", None
+            return "claimed", None, source, period
 
     return _run_in_conn(_op)
 
@@ -5377,18 +5759,53 @@ def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
 def _finish_ai_request(uid: int, request_id: str, response: dict) -> None:
     now_ts = int(time.time())
     payload = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
-    run_rc(
-        "UPDATE ai_requests SET status='completed',response_json=?,updated_at=? "
-        "WHERE uid=? AND request_id=?",
+    updated = run_rc(
+        "UPDATE ai_requests SET status='completed',response_json=?,lease_until=0,updated_at=? "
+        "WHERE uid=? AND request_id=? AND status='processing'",
         (payload, now_ts, int(uid), request_id),
     )
+    if updated != 1:
+        raise RuntimeError("AI request completion could not be committed")
 
 
-def _release_ai_request(uid: int, request_id: str) -> None:
-    run_rc(
-        "DELETE FROM ai_requests WHERE uid=? AND request_id=? AND status='processing'",
-        (int(uid), request_id),
-    )
+def _fail_ai_request_and_refund(uid: int, request_id: str) -> None:
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "SELECT quota_source,quota_period FROM ai_requests "
+                    "WHERE uid=? AND request_id=? AND status='processing' FOR UPDATE"
+                ),
+                (int(uid), request_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return
+            source = str(row.get("quota_source") or "")
+            parts = str(row.get("quota_period") or "").split("|", 1)
+            month_key = parts[0] if parts else ""
+            consumed_day = parts[1] if len(parts) > 1 else ""
+            if source in ("pro", "trial"):
+                if consumed_day:
+                    cur.execute(
+                        _pg_sql("UPDATE users SET ai_n=GREATEST(COALESCE(ai_n,0)-1,0) WHERE id=? AND ai_day=?"),
+                        (uid, consumed_day),
+                    )
+                if month_key:
+                    col = "pro_month_used" if source == "pro" else "trial_used"
+                    month_col = "pro_month" if source == "pro" else "trial_month"
+                    cur.execute(
+                        _pg_sql(f"UPDATE users SET {col}=GREATEST(COALESCE({col},0)-1,0) WHERE id=? AND {month_col}=?"),
+                        (uid, month_key),
+                    )
+            elif source == "extra":
+                cur.execute(
+                    _pg_sql("UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+1 WHERE id=?"),
+                    (uid,),
+                )
+            cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
+    _run_in_conn(_op)
 
 
 @app.post("/api/ai")
@@ -5408,31 +5825,43 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     # Compatibility with already-open Mini App sessions running an older frontend.
     if not request_id:
         request_id = uuid.uuid4().hex
-    claim, cached_response = await asyncio.to_thread(_claim_ai_request, u["id"], request_id)
+    claim, cached_response, source, period_month = await asyncio.to_thread(
+        _claim_ai_request_with_quota,
+        u["id"],
+        request_id,
+        _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+        _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+    )
     if claim == "completed" and cached_response is not None:
         return cached_response
     if claim == "processing":
         raise HTTPException(409, "Этот запрос уже обрабатывается. Подождите несколько секунд.")
-
-    source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
-    if not source:
-        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
+    if claim == "no_quota":
         raise HTTPException(
             402,
             f"Пробный лимит ({FREE_MONTHLY_LIMIT} запросов в месяц) закончился. Оформите пакет или подписку либо напишите {SUPPORT_HANDLE}.",
         )
+    if claim != "claimed" or not source:
+        raise HTTPException(503, "Не удалось безопасно зарезервировать ИИ-запрос. Повторите попытку.")
     try:
         items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
     except BaseException:
-        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
+        await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
         raise
-    if not items:
-        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-    updated_u = await asyncio.to_thread(get_user, u["id"])
-    response = {"items": items, "source": source, "ai": ai_status(updated_u)}
-    await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
-    return response
+    try:
+        if not items:
+            await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
+            updated_u = await asyncio.to_thread(get_user, u["id"])
+            return {"items": items, "source": source, "ai": ai_status(updated_u)}
+        updated_u = await asyncio.to_thread(get_user, u["id"])
+        response = {"items": items, "source": source, "ai": ai_status(updated_u)}
+        await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
+        return response
+    except BaseException:
+        # Keep the reservation and processing lease if completion cannot be persisted.
+        # A retry after lease expiry reuses the same quota reservation instead of charging twice.
+        raise
 
 
 class CoachReq(BaseModel):
@@ -6255,17 +6684,77 @@ async def create_invoice(r: InvoiceReq, init_data: str = "", x_init_data: str = 
     return {"invoice_url": link, "item_id": r.item_id, "stars": stars_amount}
 
 
+@app.post("/api/pro/trial/start")
+async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default="")):
+    user = auth(x_init_data or init_data)
+    uid = int(user["id"])
+    await asyncio.to_thread(get_user, uid, user.get("first_name", ""), None, user.get("username", ""))
+    now_ts = int(time.time())
+    trial_until = now_ts + 3 * 86400
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql("SELECT pro_until,pro_trial_used,kcal FROM users WHERE id=? FOR UPDATE"),
+                (uid,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return "missing"
+            if int(row.get("pro_until") or 0) > now_ts:
+                return "already_pro"
+            if int(row.get("pro_trial_used") or 0) == 1:
+                return "already_used"
+            if row.get("kcal") is None:
+                return "profile_required"
+            cur.execute(_pg_sql("SELECT COUNT(*) AS n FROM entries WHERE uid=?"), (uid,))
+            saved_meals = int((cur.fetchone() or {}).get("n") or 0)
+            if saved_meals < 2:
+                return "meals_required"
+            cur.execute(
+                _pg_sql("SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'"),
+                (uid,),
+            )
+            if int((cur.fetchone() or {}).get("n") or 0) > 0:
+                return "paid_before"
+            cur.execute(
+                _pg_sql(
+                    "UPDATE users SET pro_until=?,pro_trial_used=1,pro_trial_started_at=?,"
+                    "pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"
+                ),
+                (trial_until, now_ts, uid),
+            )
+            return "ok"
+
+    status = await asyncio.to_thread(_run_in_conn, _op)
+    errors = {
+        "missing": (404, "Пользователь не найден"),
+        "already_pro": (409, "SnapEat Pro уже активен"),
+        "already_used": (409, "Пробный период уже использован"),
+        "profile_required": (400, "Сначала заполните профиль"),
+        "meals_required": (400, "Сохраните минимум два приёма пищи, чтобы открыть пробный период"),
+        "paid_before": (409, "Пробный период доступен только до первой покупки Pro"),
+    }
+    if status in errors:
+        code, message = errors[status]
+        raise HTTPException(code, message)
+    await adb_log("INFO", "pro_trial_started", "duration_days=3", uid)
+    return {"ok": True, "pro_until": trial_until, "trial_days": 3}
+
+
 class YooKassaCreateReq(BaseModel):
     item_id: TariffId
     payment_method: Literal["bank_card", "sbp"] = "bank_card"
     request_id: str = Field(min_length=16, max_length=64)
+    customer_email: str = Field(min_length=5, max_length=254)
 
 
-def _build_yookassa_receipt(item: dict, amount_rub: float) -> dict:
-    if not YOOKASSA_RECEIPT_EMAIL or "@" not in YOOKASSA_RECEIPT_EMAIL:
-        raise HTTPException(503, "Для онлайн-кассы задайте YOOKASSA_RECEIPT_EMAIL в настройках Render")
+def _build_yookassa_receipt(item: dict, amount_rub: float, customer_email: str) -> dict:
+    email = (customer_email or "").strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
+        raise HTTPException(400, "Укажите корректный email покупателя для фискального чека")
     return {
-        "customer": {"email": YOOKASSA_RECEIPT_EMAIL},
+        "customer": {"email": email},
         "items": [{
             "description": str(item["title"])[:128],
             "quantity": "1.00",
@@ -6405,6 +6894,9 @@ async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_ui
         credit_payment, uid, item_id, charge_id, 0, expected_amount, "yookassa", "succeeded", metadata
     )
     if newly_credited:
+        await asyncio.to_thread(
+            _record_server_conversion, uid, "payment_succeeded", item_id, "yookassa", f"yookassa:{payment_id}"
+        )
         await asyncio.to_thread(_update_yookassa_order_status, payment_id, "succeeded")
         try:
             await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", amount_rub=expected_amount, notify_user=True)
@@ -6432,6 +6924,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     await asyncio.to_thread(get_user, user["id"], user.get("first_name", ""), None, user.get("username", ""))
     if not _yookassa_configured():
         raise HTTPException(503, "Оплата картой временно недоступна: проверьте настройки ЮKassa в Render")
+    customer_email = (r.customer_email or "").strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", customer_email) or len(customer_email) > 254:
+        raise HTTPException(400, "Укажите корректный email для фискального чека")
     item = CATALOG.get(r.item_id)
     if not item or not item.get("price_rub") or float(item["price_rub"]) <= 0:
         raise HTTPException(400, "Товар или цена для ЮKassa не настроены")
@@ -6445,8 +6940,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         raise HTTPException(409, "Этот идентификатор оплаты уже использован для другого товара.")
     if order_state == "missing" or not order:
         raise HTTPException(500, "Не удалось сохранить заказ на оплату")
-    if order.get("status") in ("canceled", "failed"):
-        raise HTTPException(409, "Предыдущая попытка оплаты отменена. Нажмите оплатить ещё раз.")
+    terminal_states = {"canceled", "failed", "succeeded", "refunded", "refund_review", "partial_refund_review"}
+    if str(order.get("status") or "").lower() in terminal_states:
+        raise HTTPException(409, "Предыдущая попытка оплаты завершена. Создайте новый платёж и повторите попытку.")
     if order.get("payment_id") and order.get("confirmation_url"):
         return {
             "payment_id": order["payment_id"], "status": order["status"],
@@ -6463,7 +6959,7 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         "capture": True,
         "confirmation": {"type": "redirect", "return_url": YOOKASSA_RETURN_URL},
         "payment_method_data": {"type": r.payment_method},
-        "receipt": _build_yookassa_receipt(item, amount_rub),
+        "receipt": _build_yookassa_receipt(item, amount_rub, customer_email),
         "description": f"SnapEat: {item['title']} ({amount_rub:.2f} RUB)",
         "metadata": {
             "user_id": str(user["id"]), "item_id": r.item_id,
@@ -6508,9 +7004,18 @@ async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_
     clean_id = (payment_id or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", clean_id):
         raise HTTPException(400, "Некорректный ID платежа")
+    uid = int(user["id"])
+    if not check_flood(uid, "yookassa_status"):
+        raise HTTPException(429, "Слишком много проверок платежа. Подождите немного.")
+    local_order = await arun(
+        "SELECT uid,status FROM payment_orders WHERE payment_id=? AND uid=? LIMIT 1",
+        (clean_id, uid),
+    )
+    if not local_order:
+        raise HTTPException(404, "Платёж не найден")
     verified = await _fetch_yookassa_payment(clean_id)
     metadata = verified.get("metadata") or {}
-    if str(metadata.get("user_id") or "") != str(user["id"]):
+    if str(metadata.get("user_id") or "") != str(uid):
         raise HTTPException(403, "Этот платёж принадлежит другому пользователю")
     await asyncio.to_thread(_update_yookassa_order_status, clean_id, str(verified.get("status") or "unknown"))
     valid, newly_credited = await _credit_verified_yookassa(clean_id, verified, int(user["id"]))
@@ -6551,9 +7056,28 @@ async def yookassa_webhook(request: Request):
                 or not _money_matches(original.get("amount"), float(item["price_rub"]))):
             return {"ok": True, "ignored": True}
         if not _money_matches(refund.get("amount"), float(item["price_rub"])):
-            await adb_log("WARNING", "yookassa_partial_refund_review", f"refund={refund_id}; payment={payment_id}", refund_uid)
+            refund_amount = refund.get("amount") or {}
+            try:
+                if str(refund_amount.get("currency") or "").upper() != "RUB":
+                    return {"ok": True, "ignored": True}
+                refund_value = float(Decimal(str(refund_amount.get("value"))).quantize(Decimal("0.01")))
+                if refund_value <= 0 or refund_value > float(item["price_rub"]):
+                    return {"ok": True, "ignored": True}
+            except (InvalidOperation, TypeError, ValueError):
+                return {"ok": True, "ignored": True}
+        else:
+            refund_value = float(item["price_rub"])
+        refunded_total = await asyncio.to_thread(
+            _record_yookassa_refund, refund_id, payment_id, refund_value
+        )
+        if refunded_total + 0.001 < float(item["price_rub"]):
+            await adb_log(
+                "WARNING", "yookassa_partial_refund_review",
+                f"refund={refund_id}; payment={payment_id}; total={refunded_total:.2f}",
+                refund_uid,
+            )
             await asyncio.to_thread(_update_yookassa_order_status, payment_id, "partial_refund_review")
-            return {"ok": True, "partial_refund_review": True}
+            return {"ok": True, "partial_refund_review": True, "refunded_total": refunded_total}
         # A refund event can race ahead of the payment.succeeded webhook. In that
         # case, persist the verified payment first, then reverse it in the same
         # idempotent ledger flow without sending a misleading purchase notification.
@@ -7521,6 +8045,73 @@ async def admin_export_payments_csv(init_data: str = "", x_init_data: str = Head
         headers={"Content-Disposition": "attachment; filename=snapeat_payments.csv"},
     )
 
+
+
+class ConversionEventReq(BaseModel):
+    event_id: str = Field(min_length=16, max_length=64)
+    event_name: Literal[
+        "paywall_impression", "tariff_click", "checkout_started",
+        "payment_succeeded", "payment_canceled", "trial_started"
+    ]
+    item_id: str = Field("", max_length=40)
+    source: str = Field("", max_length=40)
+    session_id: str = Field("", max_length=64)
+
+
+def _record_server_conversion(uid: int, event_name: str, item_id: str, source: str, stable_key: str) -> None:
+    event_id = "srv_" + hashlib.sha256(str(stable_key).encode("utf-8")).hexdigest()[:40]
+    run_rc(
+        "INSERT INTO conversion_events(event_id,uid,event_name,item_id,source,session_id,created_at) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+        (event_id, int(uid), event_name, item_id, source, "", int(time.time())),
+    )
+
+
+@app.post("/api/analytics/events")
+async def track_conversion_event(r: ConversionEventReq, init_data: str = "", x_init_data: str = Header(default="")):
+    user = auth(x_init_data or init_data)
+    uid = int(user["id"])
+    if not check_flood(uid, "conversion_event"):
+        raise HTTPException(429, "Слишком много событий. Попробуйте позже.")
+    await arun(
+        "INSERT INTO conversion_events(event_id,uid,event_name,item_id,source,session_id,created_at) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+        (
+            r.event_id, uid, r.event_name, r.item_id.strip(),
+            r.source.strip(), r.session_id.strip(), int(time.time()),
+        ),
+    )
+    return {"ok": True}
+
+
+@app.get("/api/admin/acquisition")
+async def admin_acquisition(init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    rows = await arun(
+        "SELECT first_touch, COUNT(*) AS users FROM user_attribution "
+        "GROUP BY first_touch ORDER BY users DESC LIMIT 100"
+    )
+    return {
+        "campaigns": rows,
+        "examples": (
+            {key: f"https://t.me/{BOT_USERNAME}?start={key}" for key in ("tt_protein", "tt_breakfast", "tt_weight_loss", "tt_easy_dinner")}
+            if BOT_USERNAME else {}
+        ),
+    }
+
+
+@app.get("/api/admin/conversion-funnel")
+async def admin_conversion_funnel(days: int = 30, init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    if days not in (7, 30, 90):
+        raise HTTPException(422, "Период должен быть 7, 30 или 90 дней")
+    since = int(time.time()) - days * 86400
+    rows = await arun(
+        "SELECT event_name, item_id, COUNT(*) AS events, COUNT(DISTINCT uid) AS users "
+        "FROM conversion_events WHERE created_at>=? GROUP BY event_name,item_id ORDER BY event_name,item_id",
+        (since,),
+    )
+    return {"days": days, "events": rows}
 
 
 class PromoRedeemReq(BaseModel):

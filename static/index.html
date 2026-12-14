@@ -1511,6 +1511,30 @@
       const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 60000;
       const fetchOpts = Object.assign({}, opts);
       delete fetchOpts.timeoutMs;
+      let entryIdempotencyStorageKey = "";
+      if (String(path || "").split("?")[0] === "/api/entry" && String(opts.method || "GET").toUpperCase() === "POST" && typeof opts.body === "string") {
+        try {
+          const entryPayload = JSON.parse(opts.body);
+          if (!entryPayload.request_id) {
+            const fingerprintSource = JSON.stringify(entryPayload);
+            let fingerprint = 2166136261;
+            for (let i = 0; i < fingerprintSource.length; i++) {
+              fingerprint ^= fingerprintSource.charCodeAt(i);
+              fingerprint = Math.imul(fingerprint, 16777619);
+            }
+            entryIdempotencyStorageKey = "snapeat_entry_request:" + (fingerprint >>> 0).toString(16);
+            let entryRequestId = "";
+            try { entryRequestId = localStorage.getItem(entryIdempotencyStorageKey) || ""; } catch (_) {}
+            if (!entryRequestId) {
+              entryRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+                ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+              try { localStorage.setItem(entryIdempotencyStorageKey, entryRequestId); } catch (_) {}
+            }
+            entryPayload.request_id = entryRequestId;
+            fetchOpts.body = JSON.stringify(entryPayload);
+          }
+        } catch (_) {}
+      }
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const tid = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
       let res;
@@ -1540,7 +1564,31 @@
         err.status = res.status;
         throw err;
       }
+      if (entryIdempotencyStorageKey) {
+        try { localStorage.removeItem(entryIdempotencyStorageKey); } catch (_) {}
+      }
       return data;
+    }
+
+    function trackConversion(eventName, itemId = "", source = "miniapp") {
+      const eventId = (window.crypto && typeof window.crypto.randomUUID === "function")
+        ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+      const sessionId = (() => {
+        try {
+          let id = sessionStorage.getItem("snapeat_conversion_session");
+          if (!id) {
+            id = (window.crypto && typeof window.crypto.randomUUID === "function")
+              ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+            sessionStorage.setItem("snapeat_conversion_session", id);
+          }
+          return id;
+        } catch (_) { return ""; }
+      })();
+      api("/api/analytics/events", {
+        method: "POST",
+        body: JSON.stringify({ event_id: eventId, event_name: eventName, item_id: itemId, source, session_id: sessionId }),
+        timeoutMs: 8000
+      }).catch(() => {});
     }
 
     function renderFallback(err) {
@@ -1947,6 +1995,7 @@
     }
 
     function openTariffsSheet() {
+      trackConversion("paywall_impression", "sub_30d", "tariffs");
       const items = (S && S.catalog) || [];
       const ykReady = Boolean(S && S.yookassa_configured);
       const ai = (S && S.ai) || {};
@@ -1961,13 +2010,16 @@
       const monthlyPrice = Math.max(0, Math.round(num(proItem.price_rub, 299)));
       const dailyPrice = (monthlyPrice / 30).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
       const priceLine = monthlyPrice.toLocaleString("ru-RU") + " ₽";
+      const trialButton = ai.pro_trial_eligible
+        ? '<button class="btn accent" onclick="startProTrial()">🎁 Попробовать Pro бесплатно · 3 дня</button>'
+        : "";
       const proFeatures = [
         ["AI-анализ еды", `${freeAiLimit} / месяц`, `до ${proDailyLimit} в день · ${proMonthlyLimit} / мес.`],
         ["Персональные рационы", `${freeMealPlans} бесплатно`, "Без ограничений"],
         ["Недельное меню", "По лимиту / билету", "Без ограничений"],
         ["Расширенная аналитика", "—", "7, 30 и 90 дней"],
         ["Персональные AI-инсайты", "—", "Анализ за 90 дней"],
-        ["Быстрый повтор еды", "—", "В один тап"]
+        ["Быстрый повтор еды", "1 раз в день", "Без ограничений"]
       ];
       const comparisonRows = proFeatures.map(([name, freeValue, proValue]) => `
         <div class="premium-feature">
@@ -2014,6 +2066,7 @@
           </div>
           <div class="premium-value-note">≈ ${dailyPrice} ₽ в день · без скрытых условий</div>
           <div class="premium-actions">
+            ${trialButton}
             <button class="btn gold" onclick="buyStars(${jsArg(proItem.id)})">⭐ Подключить · ${num(proItem.price_stars)} Stars</button>
             ${ykReady ? `<button class="btn secondary" onclick="buyYooKassa(${jsArg(proItem.id)}, 'bank_card', this)">💳 Картой · ${priceLine}</button><button class="btn secondary" onclick="buyYooKassa(${jsArg(proItem.id)}, 'sbp', this)">⚡ СБП · ${priceLine}</button>` : ""}
           </div>
@@ -2044,7 +2097,7 @@
             ${extraHtml}
           </section>
         ` : ""}
-        <p class="premium-footnote">Подписка действует 30 дней с момента оплаты. Оплата через Telegram Stars или, если доступно, банковской картой / СБП.</p>
+        <p class="premium-footnote">Подписка действует 30 дней с момента оплаты. Автоматического списания и продления нет — продлевается вручную. Оплата через Telegram Stars или, если доступно, банковской картой / СБП.</p>
       `);
     }
 
@@ -3782,6 +3835,8 @@
     }
 
     async function buyStars(itemId) {
+      trackConversion("tariff_click", itemId, "stars");
+      trackConversion("checkout_started", itemId, "stars");
       try {
         const res = await api("/api/billing/create-invoice", {
           method: "POST",
@@ -3805,10 +3860,44 @@
       }
     }
 
+    async function startProTrial() {
+      try {
+        await api("/api/pro/trial/start", { method: "POST", body: "{}" });
+        trackConversion("trial_started", "sub_30d", "trial");
+        closeSheet();
+        haptic("success");
+        toast("SnapEat Pro открыт на 3 дня. Приятного использования!");
+        await load();
+      } catch (e) {
+        toast(e.message || "Не удалось активировать пробный период");
+      }
+    }
+
     const YK_CHECKOUT_LOCKS = new Set();
     const YK_PENDING_CHECKOUTS = new Map();
 
+    function requestYooKassaEmail(itemId, paymentMethod) {
+      openSheet(`
+        <h3 class="title">Email для чека</h3>
+        <p class="sub">Укажите email покупателя. ЮKassa отправит на него фискальный чек.</p>
+        <label for="yookassaReceiptEmail">Email</label>
+        <input id="yookassaReceiptEmail" type="email" inputmode="email" autocomplete="email" placeholder="name@example.com" maxlength="254">
+        <button class="btn" style="margin-top:12px;" onclick="submitYooKassaEmail(${JSON.stringify(itemId)}, ${JSON.stringify(paymentMethod)})">Продолжить оплату</button>
+      `);
+    }
+
+    function submitYooKassaEmail(itemId, paymentMethod) {
+      const email = (document.getElementById("yookassaReceiptEmail")?.value || "").trim().toLowerCase();
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return toast("Введите корректный email для чека");
+      }
+      try { localStorage.setItem("snapeat_receipt_email", email); } catch (_) {}
+      closeSheet();
+      buyYooKassa(itemId, paymentMethod);
+    }
+
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
+      trackConversion("tariff_click", itemId, paymentMethod);
       const lockKey = `${itemId}:${paymentMethod}`;
       const requestStorageKey = `snapeat_yk_request:${itemId}:${paymentMethod}`;
       if (YK_CHECKOUT_LOCKS.has(lockKey)) return;
@@ -3822,6 +3911,12 @@
       YK_CHECKOUT_LOCKS.add(lockKey);
       if (button) button.disabled = true;
       try {
+        let customerEmail = "";
+        try { customerEmail = localStorage.getItem("snapeat_receipt_email") || ""; } catch (_) {}
+        if (!customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail) || customerEmail.length > 254) {
+          requestYooKassaEmail(itemId, paymentMethod);
+          return;
+        }
         let requestId = "";
         try { requestId = localStorage.getItem(requestStorageKey) || ""; } catch (_) {}
         if (!requestId) {
@@ -3829,9 +3924,10 @@
             ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
           try { localStorage.setItem(requestStorageKey, requestId); } catch (_) {}
         }
+        trackConversion("checkout_started", itemId, paymentMethod);
         const res = await api("/api/billing/yookassa/create", {
           method: "POST",
-          body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId })
+          body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId, customer_email: customerEmail })
         });
         if (!res.confirmation_url || !res.payment_id) throw new Error("ЮKassa не вернула ссылку на оплату");
         YK_PENDING_CHECKOUTS.set(lockKey, { payment_id: res.payment_id, confirmation_url: res.confirmation_url });
@@ -3843,7 +3939,7 @@
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
                 if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && st.status === "canceled") { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
+                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
               })
               .catch(() => {});
           }, delay);
