@@ -231,7 +231,7 @@ CATALOG = {
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "price_stars": 150,
         "price": 150,
-        "price_rub": 300,
+        "price_rub": 299,
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
@@ -3228,6 +3228,12 @@ def _current_month_str() -> str:
 def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge_credits: bool = True) -> dict:
     """Atomically reserve weighted credits and conservative spend budget before a model call."""
     credits = operation_credits(feature)
+    # No provider call is allowed until real per-token prices are configured.
+    # Zero/default rates must never be treated as free AI.
+    input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
+    output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
+    if input_rate <= 0 or output_rate <= 0:
+        return {"ok": False, "reason": "provider_pricing_not_configured"}
     now_ts = int(time.time())
     day_key = _today_moscow_str()
     month_key = _current_month_str()
