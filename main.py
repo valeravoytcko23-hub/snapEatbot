@@ -1733,6 +1733,11 @@ async def _ai_billing_context(request_id: str, feature: str, tier: str):
         _current_ai_request_id.reset(tokens[0])
 
 
+async def _await_billed_ai(request_id: str, feature: str, tier: str, awaitable):
+    async with _ai_billing_context(request_id, feature, tier):
+        return await awaitable
+
+
 async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_ms: int, success: bool = True, provider: str = "AI"):
     """Best-effort per-user token and estimated-cost telemetry."""
     usage = usage or {}
@@ -4648,7 +4653,7 @@ async def _handle_chat_food_query(
         await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
         return
     try:
-        items = await ask_ai(text_query, image_data_url, label_mode=False)
+        items = await _await_billed_ai(billing_request_id, food_feature(text_query, image_data_url, False), billing.get("tier", "free"), ask_ai(text_query, image_data_url, label_mode=False))
     except HTTPException as he:
         if billing_request_id:
             await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
@@ -4742,7 +4747,7 @@ async def on_voice_msg(m: Message):
         file_info = await bot.get_file(m.voice.file_id)
         buf = await bot.download_file(file_info.file_path)
         audio_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
-        transcript = await transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg")
+        transcript = await _await_billed_ai(request_id, "food_text", billing["tier"], transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg"))
     except Exception as e:
         # The transcription provider may already have incurred a charge; keep the
         # conservative reservation rather than refunding spend that cannot be verified.
@@ -5258,7 +5263,7 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
     schema = {"type": "OBJECT", "required": ["summary", "observations", "next_steps"], "properties": {"summary": {"type": "STRING"}, "observations": {"type": "ARRAY", "items": {"type": "STRING"}}, "next_steps": {"type": "ARRAY", "items": {"type": "STRING"}}}}
     prompt = ("Проанализируй только эти агрегированные данные дневника питания и веса за 90 дней. На русском, доброжелательно, без стыда, диагнозов и медицинских обещаний. Не делай выводов о днях без записей. Если данных мало — честно скажи. Дай 2-4 наблюдения и 1-3 реалистичных следующих шага. Не рекомендуй голодание или резкое ограничение калорий. Верни JSON. Данные: " + json.dumps(context, ensure_ascii=False))
     try:
-        raw = await _call_gemini_raw("Ты — аналитический AI-коуч SnapEat. Опирайся на факты, отделяй корреляции от причинности.", [{"text": prompt}], schema, temp=0.3, timeout_sec=20.0, max_tokens=500)
+        raw = await _await_billed_ai(billing_request_id, "analytics_insight", billing["tier"], _call_gemini_raw("Ты — аналитический AI-коуч SnapEat. Опирайся на факты, отделяй корреляции от причинности.", [{"text": prompt}], schema, temp=0.3, timeout_sec=20.0, max_tokens=500))
         data = _extract_json_obj(raw)
         result = {"summary": str(data.get("summary") or "Пока недостаточно данных для надёжных выводов.")[:500], "observations": [str(x)[:220] for x in (data.get("observations") or [])[:4]], "next_steps": [str(x)[:220] for x in (data.get("next_steps") or [])[:3]]}
         _cache_set(cache_key, result)
@@ -5650,7 +5655,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             tuned = None
             if billing.get("ok"):
                 try:
-                    tuned = await ask_ai_norms_adjustment(
+                    tuned = await _await_billed_ai(billing_request_id, "profile_tuning", billing["tier"], ask_ai_norms_adjustment(
                         {
                             "sex": p.sex,
                     "age": p.age,
@@ -5665,7 +5670,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
                     "food_pref": p.food_pref,
                         },
                         n,
-                    )
+                    ))
                 except BaseException:
                     await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
                     ai_note = "Не удалось выполнить AI-корректировку; сохранены базовые расчётные нормы."
@@ -6140,7 +6145,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
         raise HTTPException(402, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO.")
     try:
-        items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
+        items = await _await_billed_ai(request_id, feature, billing["tier"], ask_ai(r.text, r.image, label_mode=r.label_mode))
     except BaseException:
         await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
@@ -6207,10 +6212,10 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
         + json.dumps(context, ensure_ascii=False)
     )
     try:
-        raw = await _call_gemini_raw(
+        raw = await _await_billed_ai(billing_request_id, "coach", billing["tier"], _call_gemini_raw(
             "Ты — бережный AI-коуч по пищевым привычкам SnapEat. Давай только безопасные, реалистичные рекомендации.",
             [{"text": prompt}], schema, temp=0.35, timeout_sec=18.0, max_tokens=260,
-        )
+        ))
         data = _extract_json_obj(raw)
         action = str(data.get("action") or "meal").strip().lower()
         if action not in ("meal", "water"):
@@ -6456,7 +6461,7 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
     if not billing.get("ok"):
         raise HTTPException(402, "Для AI-замены блюда нужны дополнительные кредиты или PRO.")
     try:
-        raw = await _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800)
+        raw = await _await_billed_ai(billing_request_id, "meal_alternative", billing["tier"], _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800))
     except BaseException:
         await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
         raise
@@ -6717,7 +6722,7 @@ async def meal_plan_ingredient_alternatives(plan_id: str, r: IngredientAlternati
     if not billing.get("ok"):
         raise HTTPException(402, "Для AI-замены ингредиента нужны дополнительные кредиты или PRO.")
     try:
-        raw = await _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900)
+        raw = await _await_billed_ai(billing_request_id, "ingredient_alternative", billing["tier"], _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900))
     except BaseException:
         await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
         raise
@@ -6775,7 +6780,7 @@ async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data
     if not billing.get("ok"):
         raise HTTPException(402, "Для AI-плана заготовок нужны дополнительные кредиты или PRO.")
     try:
-        raw = await _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600)
+        raw = await _await_billed_ai(billing_request_id, "prep_plan", billing["tier"], _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600))
     except BaseException:
         await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
         raise
@@ -6834,7 +6839,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             rem = {k: u[k] or 0 for k in ("kcal", "p", "f", "c")}
         pantry_rows = await arun("SELECT name,grams FROM user_pantry WHERE uid=? ORDER BY updated_at DESC LIMIT 20", (tu["id"],))
         effective_prefs = _mealplan_preferences_with_pantry(r.prefs, pantry_rows)
-        plan_data = await ask_mealplan_ai(
+        plan_data = await _await_billed_ai(billing_request_id, "daily_mealplan", billing["tier"], ask_mealplan_ai(
             rem,
             effective_prefs,
             user_ctx={
@@ -6845,7 +6850,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
                 "allergies": u.get("allergies") or "",
             },
             use_ai=use_paid_ai,
-        )
+        ))
     except BaseException:
         if billing_request_id:
             await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
@@ -6919,11 +6924,11 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
             raise HTTPException(402, "Для AI-недельного меню нужно 15 кредитов. Оформите PRO или продолжайте вести дневник вручную.")
     try:
         try:
-            result = await ask_ai_weekly_plan(targets, clean_prefs, {
+            result = await _await_billed_ai(billing_request_id, "weekly_mealplan", "pro", ask_ai_weekly_plan(targets, clean_prefs, {
                 "goal": u.get("goal"), "food_pref": u.get("food_pref"),
                 "workouts_per_week": u.get("workouts_per_week"),
                 "allergies": u.get("allergies") or "",
-            }, cache_key)
+            }, cache_key))
         except Exception as exc:
             log.warning("Weekly meal plan AI failed; using local fallback: %s", _err(exc))
             await adb_log("WARNING", "weekly_mealplan_fallback", _err(exc))
