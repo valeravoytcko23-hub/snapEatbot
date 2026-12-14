@@ -4364,7 +4364,7 @@ async def on_start(m: Message):
             await bot.send_message(
                 rewarded_ref_id,
                 f"🎉 По вашей реферальной ссылке перешёл пользователь ({who_lbl})!\n"
-                f"🎁 Вам начислено <b>+5 ИИ-запросов</b>. Текущий баланс: <b>{ref_bal}</b>.",
+                f"🎁 Вам начислено <b>+5 AI-кредитов</b>. Текущий баланс: <b>{ref_bal}</b>.",
                 parse_mode="HTML",
             )
         except Exception as e:
@@ -4381,14 +4381,14 @@ async def on_start(m: Message):
     is_sub = await _check_user_in_channel(m.from_user.id)
     if is_sub:
         await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (m.from_user.id,))
-    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if rewarded_ref_id else ""
+    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных AI-кредитов!" if rewarded_ref_id else ""
     chan_line = "" if is_sub else f'\n📢 Новости и обновления (по желанию): <a href="{CHANNEL_URL}">{CHANNEL_HANDLE}</a>'
     await m.answer(
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
 
 📸 Фотографируй еду или этикетки, пиши текстом, отправляй голос или фото прямо сюда — я посчитаю КБЖУ и предложу добавить в дневник.
 🔒 Для анализа фото, текста и голосовых сообщений данные могут передаваться внешним AI-провайдерам через серверный сервис. Записи дневника сохраняются в базе SnapEat для работы приложения. Не отправляйте чувствительную информацию.
-Бесплатный пробный лимит — <b>{FREE_MONTHLY_LIMIT} ИИ-запросов в месяц</b> и <b>{FREE_MEALPLAN_LIMIT} бесплатный рацион</b>.{chan_line}
+Бесплатный пробный лимит — <b>{FREE_MONTHLY_LIMIT} AI-кредитов в месяц</b> и <b>{FREE_MEALPLAN_LIMIT} бесплатный рацион</b>.{chan_line}
 💬 Вопросы и оплата: {SUPPORT_HANDLE}{bonus_txt}""",
         parse_mode="HTML",
         disable_web_page_preview=True,
@@ -4475,7 +4475,7 @@ async def _notify_payment_admins_and_user(
     if notify_user:
         prefix = "Доступ вручную скорректирован администратором." if provider == "manual" else f"Оплата ({price_str}) прошла!"
         if it["kind"] == "pack":
-            u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). Баланс: {u['extra_ai_credits']}."
+            u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b> (+{it['credits']} AI-кредитов). Баланс: {u['extra_ai_credits']}."
         elif it["kind"] == "mealplan":
             u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b>. Откройте вкладку «Рацион» в приложении."
         else:
@@ -4535,7 +4535,7 @@ async def on_paid(m: Message):
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
     if it["kind"] == "pack":
-        text = f"⭐ Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). На балансе: {u['extra_ai_credits']}."
+        text = f"⭐ Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} AI-кредитов). На балансе: {u['extra_ai_credits']}."
     elif it["kind"] == "mealplan":
         text = f"🥗 Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Открой вкладку «Рацион» в приложении, чтобы сгенерировать меню."
     else:
@@ -4602,7 +4602,7 @@ async def on_addai_cmd(m: Message):
     await m.answer(f"✅ Баланс ИИ обновлён для @{u.get('username') or uid}: {new_c}")
     if amt > 0:
         try:
-            await bot.send_message(uid, f"🎁 Вам начислено +{amt} бонусных ИИ-запросов! Баланс: {new_c}.")
+            await bot.send_message(uid, f"🎁 Вам начислено +{amt} бонусных AI-кредитов! Баланс: {new_c}.")
         except Exception:
             pass
 
@@ -4639,7 +4639,7 @@ async def _handle_chat_food_query(
             else None
         )
         await m.answer(
-            f"Лимит бесплатных ИИ-запросов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте приложение или напишите {SUPPORT_HANDLE}.",
+            f"Лимит бесплатных AI-кредитов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте приложение или напишите {SUPPORT_HANDLE}.",
             reply_markup=kb,
         )
         return
@@ -4735,7 +4735,7 @@ async def on_voice_msg(m: Message):
         return
     legacy_source, legacy_period = await asyncio.to_thread(consume_ai_quota, uid)
     if not legacy_source:
-        await m.answer(f"Лимит бесплатных ИИ-запросов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте SnapEat или напишите {SUPPORT_HANDLE}.")
+        await m.answer(f"Лимит бесплатных AI-кредитов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте SnapEat или напишите {SUPPORT_HANDLE}.")
         return
     request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_text")
@@ -5254,7 +5254,7 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
         return {**cached, "source": "cache"}
     source, period_month = await asyncio.to_thread(consume_ai_quota, tu["id"])
     if not source:
-        raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите PRO или пакет запросов либо напишите {SUPPORT_HANDLE}.")
+        raise HTTPException(402, f"Лимит AI-кредитов исчерпан. Оформите PRO или пакет запросов либо напишите {SUPPORT_HANDLE}.")
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "analytics_insight")
     if not billing.get("ok"):
@@ -6119,7 +6119,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
 
     request_id = (r.request_id or "").strip()
     if request_id and len(request_id) < 16:
-        raise HTTPException(400, "Некорректный идентификатор ИИ-запроса")
+        raise HTTPException(400, "Некорректный идентификатор AI-запроса")
     # Compatibility with already-open Mini App sessions running an older frontend.
     if not request_id:
         request_id = uuid.uuid4().hex
@@ -6141,7 +6141,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
             f"Пробный лимит ({FREE_MONTHLY_LIMIT} запросов в месяц) закончился. Оформите пакет или подписку либо напишите {SUPPORT_HANDLE}.",
         )
     if claim != "claimed" or not source:
-        raise HTTPException(503, "Не удалось безопасно зарезервировать ИИ-запрос. Повторите попытку.")
+        raise HTTPException(503, "Не удалось безопасно зарезервировать AI-запрос. Повторите попытку.")
     feature = food_feature(r.text, r.image, r.label_mode)
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), request_id, feature)
     if not billing.get("ok"):
@@ -6196,7 +6196,7 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
         return {**cached, "source": "cache", "ai": ai_status(updated_u)}
     source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
     if not source:
-        raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите пакет или PRO либо напишите {SUPPORT_HANDLE}.")
+        raise HTTPException(402, f"Лимит AI-кредитов исчерпан. Оформите пакет или PRO либо напишите {SUPPORT_HANDLE}.")
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "coach")
     if not billing.get("ok"):
@@ -7791,7 +7791,7 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
         new_c = max(0, int(u.get("extra_ai_credits") or 0) + r.amount)
         await arun("UPDATE users SET extra_ai_credits=? WHERE id=?", (new_c, uid))
         if r.amount > 0:
-            notify_msg = f"🎁 Вам начислено +{r.amount} бонусных ИИ-запросов! Текущий баланс: {new_c}."
+            notify_msg = f"🎁 Вам начислено +{r.amount} бонусных AI-кредитов! Текущий баланс: {new_c}."
         log_detail = f"add_credits {r.amount:+d} (now {new_c})"
     elif r.action == "set_credits":
         new_c = max(0, r.amount)
@@ -8643,7 +8643,7 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
         dt_str = datetime.fromtimestamp(info["pro_until"], tz=timezone.utc).strftime("%d.%m.%Y")
         msg = f"Промокод {clean_code} активирован! Подписка SnapEat Pro активна до {dt_str} (+{rval} дн.)."
     elif rtype == "ai_credits":
-        msg = f"Промокод {clean_code} активирован! Начислено +{rval} ИИ-запросов."
+        msg = f"Промокод {clean_code} активирован! Начислено +{rval} AI-кредитов."
     else:
         msg = f"Промокод {clean_code} активирован! Начислено +{rval} билетов на ИИ-рацион."
 
