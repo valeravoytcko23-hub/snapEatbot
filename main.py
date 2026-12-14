@@ -4738,7 +4738,17 @@ async def _handle_chat_food_query(
         await m.answer(_weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO."))
         return
     try:
-        items = await _await_billed_ai(billing_request_id, billing.get("feature") or food_feature(text_query, image_data_url, False), billing.get("tier", "free"), ask_ai(text_query, image_data_url, label_mode=False))
+        # Reuse the cached result directly. Never invoke the paid provider on a
+        # cache hit without a fresh weighted reservation.
+        if cache_hit:
+            items = [dict(x) for x in (cached_items or [])]
+        else:
+            items = await _await_billed_ai(
+                billing_request_id,
+                billing.get("feature") or food_feature(text_query, image_data_url, False),
+                billing.get("tier", "free"),
+                ask_ai(text_query, image_data_url, label_mode=False),
+            )
     except HTTPException as he:
         if billing_request_id:
             await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
