@@ -5502,7 +5502,7 @@ def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
                     return "completed", json.loads(row["response_json"])
                 except Exception:
                     pass
-            if row["status"] == "processing" and now_ts - int(row["updated_at"] or 0) < 180:
+            if row["status"] == "processing" and now_ts - int(row["updated_at"] or 0) < 600:
                 return "processing", None
             cur.execute(
                 _pg_sql(
@@ -5569,12 +5569,19 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
         await asyncio.to_thread(_release_ai_request, u["id"], request_id)
         raise
-    if not items:
+    try:
+        if not items:
+            await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+        updated_u = await asyncio.to_thread(get_user, u["id"])
+        response = {"items": items, "source": source, "ai": ai_status(updated_u)}
+        await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
+        return response
+    except BaseException:
+        # If persistence fails after a successful provider response, release the
+        # reservation and quota so the client is not permanently locked out.
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-    updated_u = await asyncio.to_thread(get_user, u["id"])
-    response = {"items": items, "source": source, "ai": ai_status(updated_u)}
-    await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
-    return response
+        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
+        raise
 
 
 class CoachReq(BaseModel):
