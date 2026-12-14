@@ -3225,7 +3225,7 @@ def _current_month_str() -> str:
     return _now_moscow().strftime("%Y-%m")
 
 
-def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str) -> dict:
+def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge_credits: bool = True) -> dict:
     """Atomically reserve weighted credits and conservative spend budget before a model call."""
     credits = operation_credits(feature)
     now_ts = int(time.time())
@@ -3281,9 +3281,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str) -> dic
             if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= FREE_MONTHLY_PHOTO_OPERATIONS:
                 return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
             remaining = int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0)
-            source = "period"
+            source = "period" if charge_credits else "ticket"
             extra = int(user.get("extra_ai_credits") or 0)
-            if remaining < credits:
+            if charge_credits and remaining < credits:
                 if extra < credits:
                     return {"ok": False, "reason": "credits_exhausted", "tier": tier, "period_key": period_key}
                 source = "extra"
@@ -3312,22 +3312,28 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str) -> dic
                     "photo_operations_used=photo_operations_used+?,updated_at=? WHERE uid=? AND period_key=?"
                 ), (credits, str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
                     1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
-            else:
+            elif source == "extra":
                 cur.execute(_pg_sql(
                     "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_credits_used=?,"
                     "daily_key=?,daily_operations_used=?,photo_operations_used=photo_operations_used+?,updated_at=? "
                     "WHERE uid=? AND period_key=?"
                 ), (str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
                     1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
+            else:  # a separately purchased meal-plan ticket covers credits, not provider spend
+                cur.execute(_pg_sql(
+                    "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_key=?,"
+                    "daily_operations_used=?,updated_at=? WHERE uid=? AND period_key=?"
+                ), (str(reserve_cost), day_key, daily_ops + 1, now_ts, int(uid), period_key))
             cur.execute(_pg_sql(
                 "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserve_cost), now_ts, month_key))
-            metadata = {"feature": feature, "tier": tier, "credits": credits, "source": source,
+            metadata = {"feature": feature, "tier": tier, "credits": credits,
+                        "credits_debited": credits if charge_credits else 0, "source": source,
                         "period_key": period_key, "month_key": month_key, "reserved_cost_usd": str(reserve_cost)}
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
-            ), (int(uid), event_id, period_key, "reserve:" + feature, -credits,
+            ), (int(uid), event_id, period_key, "reserve:" + feature, -(credits if charge_credits else 0),
                 json.dumps(metadata, separators=(",", ":")), now_ts))
             cur.execute(_pg_sql(
                 "UPDATE ai_requests SET feature=?,tier=?,credits_reserved=?,reserved_cost_usd=? "
@@ -6828,9 +6834,12 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             json.dumps({"r": norm_rem, "p": cache_prefs.lower(), "c": mealplan_ctx, "ai": bool(use_paid_ai)}, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()[:20]
         mealplan_cache_hit = _cache_get(mealplan_cache_key) is not None
-        if use_paid_ai and mp_source == "pro" and not mealplan_cache_hit:
+        if use_paid_ai and mp_source in ("pro", "ticket") and not mealplan_cache_hit:
             billing_request_id = uuid.uuid4().hex
-            billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan")
+            billing = await asyncio.to_thread(
+                _reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan",
+                mp_source == "pro",
+            )
             if not billing.get("ok"):
                 await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
                 raise HTTPException(402, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO.")
@@ -6905,9 +6914,12 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
         return result
     billing_request_id = ""
-    if mp_source == "pro":
+    if mp_source in ("pro", "ticket"):
         billing_request_id = uuid.uuid4().hex
-        billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "weekly_mealplan")
+        billing = await asyncio.to_thread(
+            _reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "weekly_mealplan",
+            mp_source == "pro",
+        )
         if not billing.get("ok"):
             await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
             raise HTTPException(402, "Для AI-недельного меню нужно 10 кредитов. Оформите PRO или продолжайте вести дневник вручную.")
