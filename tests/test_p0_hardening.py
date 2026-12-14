@@ -59,7 +59,28 @@ class P0HardeningContractTests(unittest.TestCase):
 
     def test_telegram_init_data_has_a_shorter_configurable_lifetime(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
-        self.assertIn('TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400"', source)
+        self.assertIn('TELEGRAM_INIT_DATA_MAX_AGE_SEC", "7200"', source)
+
+    def test_webhook_updates_have_persistent_deduplication_and_leases(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS telegram_updates", source)
+        self.assertIn("def _claim_telegram_update(", source)
+        self.assertIn('if claim == "done":', source)
+        self.assertIn('raise HTTPException(503, "Telegram update is already being processed")', source)
+
+    def test_diary_batch_insert_is_one_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("@app.post(\"/api/entry\")")
+        end = source.index("class CopyMealReq", start)
+        handler = source[start:end]
+        self.assertIn("cur.executemany(", handler)
+        self.assertIn("await asyncio.to_thread(_run_in_conn, _insert_batch)", handler)
+
+    def test_refunds_are_aggregated_by_provider_refund_id(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS payment_refunds", source)
+        self.assertIn("def _record_yookassa_refund(", source)
+        self.assertIn("SUM(amount_rub)", source)
 
     def test_fallback_relay_client_signs_requests(self):
         source = (ROOT / "snapeat_relay_bridge.py").read_text(encoding="utf-8")
