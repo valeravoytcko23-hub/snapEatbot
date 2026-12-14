@@ -3434,11 +3434,11 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
             cur.execute(_pg_sql(
                 "UPDATE ai_periods SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
                 "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE uid=? AND period_key=?"
-            ), (str(cost), str(cost), now_ts, int(uid), period_key))
+            ), (str(reserved_cost), str(cost), now_ts, int(uid), period_key))
             cur.execute(_pg_sql(
                 "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
                 "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE month_key=?"
-            ), (str(cost), str(cost), now_ts, month_key))
+            ), (str(reserved_cost), str(cost), now_ts, month_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,0,?,?) ON CONFLICT(event_id) DO NOTHING"
