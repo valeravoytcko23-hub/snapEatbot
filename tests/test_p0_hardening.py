@@ -40,9 +40,16 @@ class P0HardeningContractTests(unittest.TestCase):
         helper = source[start:end]
         self.assertIn("INSERT INTO ai_requests", helper)
         self.assertIn("FOR UPDATE", helper)
-        self.assertIn("UPDATE users SET ai_day", helper)
+        self.assertNotIn("UPDATE users SET ai_day", helper)
+        self.assertIn('source = "weighted"', helper)
         self.assertIn("quota_source=?,quota_period=?", helper)
         self.assertIn("lease_until=?", helper)
+        reserve_start = source.index("def _reserve_weighted_ai_credits(")
+        reserve_end = source.index("def _settle_weighted_ai_credits(", reserve_start)
+        reserve = source[reserve_start:reserve_end]
+        self.assertIn("SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked FROM users WHERE id=? FOR UPDATE", reserve)
+        self.assertIn("INSERT INTO ai_credit_ledger", reserve)
+        self.assertIn("ON CONFLICT(event_id) DO NOTHING", reserve)
 
     def test_ai_failure_refunds_quota_once_in_same_transaction(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
