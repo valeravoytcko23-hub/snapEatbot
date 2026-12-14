@@ -2044,6 +2044,7 @@
           </div>
           <div class="premium-value-note">≈ ${dailyPrice} ₽ в день · без скрытых условий</div>
           <div class="premium-actions">
+            ${trialButton}
             <button class="btn gold" onclick="buyStars(${jsArg(proItem.id)})">⭐ Подключить · ${num(proItem.price_stars)} Stars</button>
             ${ykReady ? `<button class="btn secondary" onclick="buyYooKassa(${jsArg(proItem.id)}, 'bank_card', this)">💳 Картой · ${priceLine}</button><button class="btn secondary" onclick="buyYooKassa(${jsArg(proItem.id)}, 'sbp', this)">⚡ СБП · ${priceLine}</button>` : ""}
           </div>
