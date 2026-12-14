@@ -25,9 +25,33 @@ class P0HardeningContractTests(unittest.TestCase):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("CREATE TABLE IF NOT EXISTS ai_requests", source)
         self.assertIn("PRIMARY KEY(uid, request_id)", source)
-        self.assertIn("def _claim_ai_request(", source)
+        self.assertIn("def _claim_ai_request_with_quota(", source)
+        self.assertIn("quota_source TEXT NOT NULL DEFAULT", source)
+        self.assertIn("lease_until BIGINT NOT NULL DEFAULT 0", source)
+        self.assertIn("def _fail_ai_request_and_refund(", source)
+        self.assertIn("reuses the same quota reservation", source)
         self.assertIn("def _finish_ai_request(", source)
         self.assertIn('request_id: str = Field("", max_length=64)', source)
+
+    def test_ai_quota_claim_and_idempotency_are_one_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _claim_ai_request_with_quota(")
+        end = source.index("def _finish_ai_request(", start)
+        helper = source[start:end]
+        self.assertIn("INSERT INTO ai_requests", helper)
+        self.assertIn("FOR UPDATE", helper)
+        self.assertIn("UPDATE users SET ai_day", helper)
+        self.assertIn("quota_source=?,quota_period=?", helper)
+        self.assertIn("lease_until=?", helper)
+
+    def test_ai_failure_refunds_quota_once_in_same_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _fail_ai_request_and_refund(")
+        end = source.index('@app.post("/api/ai")', start)
+        helper = source[start:end]
+        self.assertIn("FOR UPDATE", helper)
+        self.assertIn("DELETE FROM ai_requests", helper)
+        self.assertIn("extra_ai_credits=COALESCE(extra_ai_credits,0)+1", helper)
 
     def test_yookassa_checkout_is_persisted_before_provider_call(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
