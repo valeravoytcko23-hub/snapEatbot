@@ -4653,7 +4653,7 @@ async def _handle_chat_food_query(
         await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
         return
     try:
-        items = await _await_billed_ai(billing_request_id, food_feature(text_query, image_data_url, False), billing.get("tier", "free"), ask_ai(text_query, image_data_url, label_mode=False))
+        items = await _await_billed_ai(billing_request_id, billing.get("feature") or food_feature(text_query, image_data_url, False), billing.get("tier", "free"), ask_ai(text_query, image_data_url, label_mode=False))
     except HTTPException as he:
         if billing_request_id:
             await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
@@ -4738,7 +4738,7 @@ async def on_voice_msg(m: Message):
         await m.answer(f"Лимит бесплатных AI-кредитов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте SnapEat или напишите {SUPPORT_HANDLE}.")
         return
     request_id = uuid.uuid4().hex
-    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_text")
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_voice")
     if not billing.get("ok"):
         await asyncio.to_thread(refund_ai_quota, uid, legacy_source, legacy_period)
         await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
