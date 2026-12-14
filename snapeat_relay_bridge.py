@@ -15,6 +15,10 @@ try:
 except ImportError:
     import os
     import httpx
+    import hashlib
+    import hmac
+    import secrets
+    import time
 
     async def ask_ai_via_relay(
         prompt: str,
@@ -28,10 +32,8 @@ except ImportError:
         secret = (os.getenv("RELAY_SECRET") or "").strip()
         if not relay_url:
             raise RuntimeError("AI_RELAY_URL не задан и модуль bot_client недоступен")
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if secret:
-            headers["Authorization"] = f"Bearer {secret}"
-            headers["X-Relay-Secret"] = secret
+        if not secret:
+            raise RuntimeError("RELAY_SECRET обязателен для подписанных запросов к AI Relay")
         payload: dict[str, Any] = {
             "prompt": prompt,
             "system_prompt": system_prompt,
@@ -42,8 +44,22 @@ except ImportError:
         if image_base64:
             payload["image_base64"] = image_base64
             payload["image_mime"] = image_mime
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time()))
+        nonce = secrets.token_hex(16)
+        body_hash = hashlib.sha256(body_bytes).hexdigest()
+        signed = f"{timestamp}\\n{nonce}\\n{body_hash}".encode("utf-8")
+        signature = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {secret}",
+            "X-Relay-Secret": secret,
+            "X-Relay-Timestamp": timestamp,
+            "X-Relay-Nonce": nonce,
+            "X-Relay-Signature": signature,
+        }
         async with httpx.AsyncClient(timeout=35.0) as client:
-            resp = await client.post(relay_url, headers=headers, json=payload)
+            resp = await client.post(relay_url, headers=headers, content=body_bytes)
             resp.raise_for_status()
             data = resp.json()
         for key in ("text", "content", "reply", "answer", "result"):

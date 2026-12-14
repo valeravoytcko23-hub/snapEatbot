@@ -3368,13 +3368,15 @@
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
         AI_PREVIEW_SRC = image ? "photo" : "text";
+        const aiRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+          ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
         let res = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             res = await api("/api/ai", {
               method: "POST",
               timeoutMs: 110000,
-              body: JSON.stringify({ text, image, label_mode: LABEL_MODE })
+              body: JSON.stringify({ text, image, label_mode: LABEL_MODE, request_id: aiRequestId })
             });
             break;
           } catch (err) {
@@ -3408,8 +3410,17 @@
         render();
       } catch (e) {
         haptic("error");
-        setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
-        toast("ИИ временно недоступен. Попробуйте ещё раз.");
+        if (Number(e && e.status) === 402) {
+          setStatus("Лимит ИИ-запросов закончился. Выберите пакет или SnapEat Pro.");
+          toast("Лимит запросов исчерпан");
+          if (typeof openTariffsSheet === "function") openTariffsSheet();
+        } else if (Number(e && e.status) === 409) {
+          setStatus("Этот запрос уже обрабатывается. Подождите и обновите результат.");
+          toast("Запрос уже обрабатывается");
+        } else {
+          setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
+          toast("ИИ временно недоступен. Попробуйте ещё раз.");
+        }
       } finally {
         if (btn) {
           btn.disabled = false;
@@ -3799,6 +3810,7 @@
 
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
       const lockKey = `${itemId}:${paymentMethod}`;
+      const requestStorageKey = `snapeat_yk_request:${itemId}:${paymentMethod}`;
       if (YK_CHECKOUT_LOCKS.has(lockKey)) return;
       const previous = YK_PENDING_CHECKOUTS.get(lockKey);
       if (previous && previous.confirmation_url) {
@@ -3810,8 +3822,13 @@
       YK_CHECKOUT_LOCKS.add(lockKey);
       if (button) button.disabled = true;
       try {
-        const requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
-          ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+        let requestId = "";
+        try { requestId = localStorage.getItem(requestStorageKey) || ""; } catch (_) {}
+        if (!requestId) {
+          requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+            ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+          try { localStorage.setItem(requestStorageKey, requestId); } catch (_) {}
+        }
         const res = await api("/api/billing/yookassa/create", {
           method: "POST",
           body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId })
@@ -3825,13 +3842,16 @@
           setTimeout(() => {
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
-                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && st.status === "canceled") YK_PENDING_CHECKOUTS.delete(lockKey);
+                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
+                else if (st && st.status === "canceled") { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
               })
               .catch(() => {});
           }, delay);
         });
       } catch (e) {
+        if (Number(e && e.status) === 409) {
+          try { localStorage.removeItem(requestStorageKey); } catch (_) {}
+        }
         toast(e.message || "Не удалось создать платёж");
       } finally {
         YK_CHECKOUT_LOCKS.delete(lockKey);

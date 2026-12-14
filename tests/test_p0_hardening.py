@@ -1,0 +1,78 @@
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class P0HardeningContractTests(unittest.TestCase):
+    def test_privacy_notice_discloses_external_ai_processing(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("внешним AI-провайдерам", source)
+        self.assertNotIn("фотографии и записи еды никуда не передаются", source)
+
+    def test_chat_meal_is_consumed_and_saved_in_one_transaction(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def add_pending_chat_food_to_entries(")
+        end = source.index("async def pop_pending_chat_food_db(", start)
+        helper = source[start:end]
+        self.assertIn("DELETE FROM pending_chat_food", helper)
+        self.assertIn("RETURNING uid,day,meal,src,items_json,expires_at", helper)
+        self.assertIn("INSERT INTO entries", helper)
+        self.assertIn("return _run_in_conn(_op)", helper)
+
+    def test_ai_analysis_uses_persistent_idempotency_records(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS ai_requests", source)
+        self.assertIn("PRIMARY KEY(uid, request_id)", source)
+        self.assertIn("def _claim_ai_request(", source)
+        self.assertIn("def _finish_ai_request(", source)
+        self.assertIn('request_id: str = Field("", max_length=64)', source)
+
+    def test_yookassa_checkout_is_persisted_before_provider_call(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS payment_orders", source)
+        self.assertIn("UNIQUE(uid, request_id)", source)
+        self.assertIn("def _get_or_create_yookassa_order(", source)
+        self.assertIn("def _save_yookassa_order_result(", source)
+        self.assertIn("Слишком много попыток оплаты", source)
+
+    def test_full_yookassa_refunds_are_reconciled_once(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('event_type == "refund.succeeded"', source)
+        self.assertIn("def finalize_yookassa_refund(", source)
+        self.assertIn("status='refunded'", source)
+        self.assertIn("status='refund_review'", source)
+        self.assertIn("Never subtract from a newer entitlement grant", source)
+
+    def test_frontend_reuses_ai_and_checkout_idempotency_keys(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("request_id: aiRequestId", source)
+        self.assertIn("snapeat_yk_request:", source)
+        self.assertIn("localStorage.setItem(requestStorageKey, requestId)", source)
+
+    def test_rate_limits_are_shared_through_postgres(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS request_rate_limits", source)
+        self.assertIn("ON CONFLICT(uid,bucket) DO UPDATE SET", source)
+        self.assertIn("RETURNING hits", source)
+
+    def test_telegram_init_data_has_a_shorter_configurable_lifetime(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400"', source)
+
+    def test_fallback_relay_client_signs_requests(self):
+        source = (ROOT / "snapeat_relay_bridge.py").read_text(encoding="utf-8")
+        for header in ("X-Relay-Timestamp", "X-Relay-Nonce", "X-Relay-Signature"):
+            self.assertIn(header, source)
+        self.assertIn("hmac.new(secret.encode", source)
+
+    def test_relay_signed_requests_are_the_default(self):
+        relay_source = (ROOT.parent / "ai_relay_proxy_render" / "app.py")
+        if not relay_source.exists():
+            self.skipTest("Relay repository is checked out separately")
+        self.assertIn('_clean_env("RELAY_REQUIRE_SIGNATURE", "1")', relay_source.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
