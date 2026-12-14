@@ -4860,7 +4860,7 @@ def _claim_next_telegram_update(lease_seconds: int = 600) -> dict | None:
                 _pg_sql(
                     "SELECT update_id,payload_json,attempts FROM telegram_updates "
                     "WHERE status IN ('queued','processing') AND lease_until<=? "
-                    "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1"
+                    "ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED"
                 ),
                 (now_ts,),
             )
