@@ -3849,6 +3849,9 @@
           }, delay);
         });
       } catch (e) {
+        if (Number(e && e.status) === 409) {
+          try { localStorage.removeItem(requestStorageKey); } catch (_) {}
+        }
         toast(e.message || "Не удалось создать платёж");
       } finally {
         YK_CHECKOUT_LOCKS.delete(lockKey);
