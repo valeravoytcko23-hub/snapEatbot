@@ -718,6 +718,9 @@ def init_db():
         """
     )
     run("CREATE INDEX IF NOT EXISTS ix_request_rate_limits_updated ON request_rate_limits(updated_at)")
+    run_rc("DELETE FROM ai_requests WHERE updated_at < ?", (int(time.time()) - 30 * 86400,))
+    run_rc("DELETE FROM request_rate_limits WHERE updated_at < ?", (int(time.time()) - 7 * 86400,))
+
 
 
 
@@ -6517,7 +6520,7 @@ async def yookassa_webhook(request: Request):
             refund_uid = int(metadata.get("user_id"))
         except (TypeError, ValueError):
             return {"ok": True, "ignored": True}
-        if (original.get("id") != payment_id or original.get("paid") is not True
+        if (original.get("id") != payment_id or original.get("status") != "succeeded" or original.get("paid") is not True
                 or not item or refund_uid <= 0
                 or not _money_matches(original.get("amount"), float(item["price_rub"]))):
             return {"ok": True, "ignored": True}
