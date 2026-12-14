@@ -670,6 +670,21 @@ def init_db():
     run("ALTER TABLE payments ADD COLUMN IF NOT EXISTS metadata_json TEXT DEFAULT '{}'")
     run("ALTER TABLE payments ADD COLUMN IF NOT EXISTS refunded_at BIGINT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_payments_ts ON payments(ts DESC)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS ai_requests(
+            uid BIGINT NOT NULL,
+            request_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'processing',
+            response_json TEXT,
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            PRIMARY KEY(uid, request_id)
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
+
 
     run(
         """CREATE TABLE IF NOT EXISTS weights(
@@ -5168,6 +5183,68 @@ class AIReq(BaseModel):
     text: str = Field("", max_length=1000)
     image: str = Field("", max_length=4_500_000)
     label_mode: bool = False
+    request_id: str = Field(min_length=16, max_length=64)
+
+
+def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
+    """Claim an idempotency key or return a previously completed response."""
+    now_ts = int(time.time())
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at) "
+                    "VALUES(?,?,'processing',?,?) ON CONFLICT(uid,request_id) DO NOTHING"
+                ),
+                (int(uid), request_id, now_ts, now_ts),
+            )
+            if cur.rowcount:
+                return "claimed", None
+            cur.execute(
+                _pg_sql(
+                    "SELECT status,response_json,updated_at FROM ai_requests "
+                    "WHERE uid=? AND request_id=? FOR UPDATE"
+                ),
+                (int(uid), request_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return "claimed", None
+            if row["status"] == "completed" and row["response_json"]:
+                try:
+                    return "completed", json.loads(row["response_json"])
+                except Exception:
+                    pass
+            if row["status"] == "processing" and now_ts - int(row["updated_at"] or 0) < 180:
+                return "processing", None
+            cur.execute(
+                _pg_sql(
+                    "UPDATE ai_requests SET status='processing',response_json=NULL,updated_at=? "
+                    "WHERE uid=? AND request_id=?"
+                ),
+                (now_ts, int(uid), request_id),
+            )
+            return "claimed", None
+
+    return _run_in_conn(_op)
+
+
+def _finish_ai_request(uid: int, request_id: str, response: dict) -> None:
+    now_ts = int(time.time())
+    payload = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+    run_rc(
+        "UPDATE ai_requests SET status='completed',response_json=?,updated_at=? "
+        "WHERE uid=? AND request_id=?",
+        (payload, now_ts, int(uid), request_id),
+    )
+
+
+def _release_ai_request(uid: int, request_id: str) -> None:
+    run_rc(
+        "DELETE FROM ai_requests WHERE uid=? AND request_id=? AND status='processing'",
+        (int(uid), request_id),
+    )
 
 
 @app.post("/api/ai")
@@ -5181,8 +5258,15 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     if r.image:
         split_image(r.image)
 
+    claim, cached_response = await asyncio.to_thread(_claim_ai_request, u["id"], r.request_id)
+    if claim == "completed" and cached_response is not None:
+        return cached_response
+    if claim == "processing":
+        raise HTTPException(409, "Этот запрос уже обрабатывается. Подождите несколько секунд.")
+
     source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
     if not source:
+        await asyncio.to_thread(_release_ai_request, u["id"], r.request_id)
         raise HTTPException(
             402,
             f"Пробный лимит ({FREE_MONTHLY_LIMIT} запросов в месяц) закончился. Оформите пакет или подписку либо напишите {SUPPORT_HANDLE}.",
@@ -5191,11 +5275,14 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
     except BaseException:
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+        await asyncio.to_thread(_release_ai_request, u["id"], r.request_id)
         raise
     if not items:
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
     updated_u = await asyncio.to_thread(get_user, u["id"])
-    return {"items": items, "source": source, "ai": ai_status(updated_u)}
+    response = {"items": items, "source": source, "ai": ai_status(updated_u)}
+    await asyncio.to_thread(_finish_ai_request, u["id"], r.request_id, response)
+    return response
 
 
 class CoachReq(BaseModel):
