@@ -231,7 +231,7 @@ CATALOG = {
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "price_stars": 150,
         "price": 150,
-        "price_rub": 299,
+        "price_rub": 300,
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
