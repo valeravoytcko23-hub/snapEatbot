@@ -3820,7 +3820,7 @@ def finalize_yookassa_refund(payment_id: str) -> bool:
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
-                _pg_sql("SELECT uid,item_id,provider,status FROM payments WHERE charge_id=? FOR UPDATE"),
+                _pg_sql("SELECT uid,item_id,provider,status,ts FROM payments WHERE charge_id=? FOR UPDATE"),
                 (charge_id,),
             )
             payment = cur.fetchone()
@@ -3833,6 +3833,26 @@ def finalize_yookassa_refund(payment_id: str) -> bool:
             uid = int(payment["uid"])
             item = CATALOG.get(payment["item_id"])
             if not item:
+                return False
+            # Aggregated credits and pro_until cannot identify which later purchase
+            # a refund should reverse. Never subtract from a newer entitlement grant.
+            cur.execute(
+                _pg_sql("SELECT item_id FROM payments WHERE uid=? AND status='succeeded' AND ts>=? AND charge_id<>?"),
+                (uid, int(payment["ts"] or 0), charge_id),
+            )
+            later_rows = cur.fetchall()
+            if any(
+                (CATALOG.get(row["item_id"]) or {}).get("kind") == item["kind"]
+                for row in later_rows
+            ):
+                cur.execute(
+                    _pg_sql("UPDATE payments SET status='refund_review' WHERE charge_id=? AND status='succeeded'"),
+                    (charge_id,),
+                )
+                cur.execute(
+                    _pg_sql("UPDATE payment_orders SET status='refund_review',updated_at=? WHERE payment_id=?"),
+                    (now_ts, payment_id),
+                )
                 return False
             cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
             if cur.fetchone() is None:
