@@ -2349,6 +2349,15 @@
             </div>
           </div>
           ${TAB === "today" ? buildWeekStripHtml() : ""}
+          ${!isPro && num(ai.credits_remaining, 5) > 0 && num(ai.credits_remaining, 5) <= 2 ? `
+            <div class="sub" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(255,184,77,.08);">
+              Осталось ${num(ai.credits_remaining, 0)} AI-кредита. В SnapEat Pro — 100 кредитов на 30 дней. Дневник, каталог и ручные записи останутся бесплатными.
+              <button class="chip" style="margin-top:8px;" onclick="openTariffsSheet()">Посмотреть Pro</button>
+            </div>` : (!isPro && num(S.streak) >= 3 ? `
+            <div class="sub" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(255,184,77,.06);">
+              ${num(S.streak)} дня подряд в дневнике — отличный ритм. Pro добавляет 100 AI-кредитов на 30 дней, а базовый дневник остаётся бесплатным.
+              <button class="chip" style="margin-top:8px;" onclick="openTariffsSheet()">Узнать о Pro</button>
+            </div>` : "")}
         </div>
       `;
 
