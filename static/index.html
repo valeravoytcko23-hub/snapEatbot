@@ -3810,6 +3810,7 @@
 
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
       const lockKey = `${itemId}:${paymentMethod}`;
+      const requestStorageKey = `snapeat_yk_request:${itemId}:${paymentMethod}`;
       if (YK_CHECKOUT_LOCKS.has(lockKey)) return;
       const previous = YK_PENDING_CHECKOUTS.get(lockKey);
       if (previous && previous.confirmation_url) {
@@ -3821,8 +3822,13 @@
       YK_CHECKOUT_LOCKS.add(lockKey);
       if (button) button.disabled = true;
       try {
-        const requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
-          ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+        let requestId = "";
+        try { requestId = localStorage.getItem(requestStorageKey) || ""; } catch (_) {}
+        if (!requestId) {
+          requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+            ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+          try { localStorage.setItem(requestStorageKey, requestId); } catch (_) {}
+        }
         const res = await api("/api/billing/yookassa/create", {
           method: "POST",
           body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId })
@@ -3836,8 +3842,8 @@
           setTimeout(() => {
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
-                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && st.status === "canceled") YK_PENDING_CHECKOUTS.delete(lockKey);
+                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
+                else if (st && st.status === "canceled") { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
               })
               .catch(() => {});
           }, delay);
