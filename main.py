@@ -6771,7 +6771,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
 
     use_paid_ai = mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True)
     billing_request_id = ""
-    if use_paid_ai:
+    if use_paid_ai and mp_source == "pro":
         billing_request_id = uuid.uuid4().hex
         billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan")
         if not billing.get("ok"):
