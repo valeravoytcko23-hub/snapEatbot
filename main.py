@@ -6826,12 +6826,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
 
     use_paid_ai = mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True)
     billing_request_id = ""
-    if use_paid_ai and mp_source == "pro":
-        billing_request_id = uuid.uuid4().hex
-        billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan")
-        if not billing.get("ok"):
-            await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
-            raise HTTPException(402, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO.")
+    billing = {}
     try:
         _, tot = await asyncio.to_thread(day_totals, u["id"], norm_day(r.day))
         rem = {k: (u[k] or 0) - tot[k] for k in tot}
@@ -6839,18 +6834,35 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             rem = {k: u[k] or 0 for k in ("kcal", "p", "f", "c")}
         pantry_rows = await arun("SELECT name,grams FROM user_pantry WHERE uid=? ORDER BY updated_at DESC LIMIT 20", (tu["id"],))
         effective_prefs = _mealplan_preferences_with_pantry(r.prefs, pantry_rows)
-        plan_data = await _await_billed_ai(billing_request_id, "daily_mealplan", billing["tier"], ask_mealplan_ai(
-            rem,
-            effective_prefs,
-            user_ctx={
-                "goal": u.get("goal"),
-                "workouts_per_week": u.get("workouts_per_week"),
-                "workout_type": u.get("workout_type"),
-                "food_pref": u.get("food_pref"),
-                "allergies": u.get("allergies") or "",
-            },
-            use_ai=use_paid_ai,
-        ))
+        mealplan_ctx = {
+            "goal": u.get("goal"),
+            "workouts_per_week": u.get("workouts_per_week"),
+            "workout_type": u.get("workout_type"),
+            "food_pref": u.get("food_pref"),
+            "allergies": u.get("allergies") or "",
+        }
+        norm_rem = {
+            "kcal": max(round(float(rem.get("kcal") or 0) / 25) * 25, 200),
+            "p": max(round(float(rem.get("p") or 0) / 5) * 5, 10),
+            "f": max(round(float(rem.get("f") or 0) / 5) * 5, 5),
+            "c": max(round(float(rem.get("c") or 0) / 5) * 5, 10),
+        }
+        mealplan_cache_key = "mealplan:" + hashlib.sha256(
+            json.dumps({"r": norm_rem, "p": effective_prefs.strip().lower(), "c": mealplan_ctx, "ai": bool(use_paid_ai)}, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()[:20]
+        mealplan_cache_hit = _cache_get(mealplan_cache_key) is not None
+        if use_paid_ai and mp_source == "pro" and not mealplan_cache_hit:
+            billing_request_id = uuid.uuid4().hex
+            billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan")
+            if not billing.get("ok"):
+                await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+                raise HTTPException(402, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO.")
+        if billing_request_id:
+            plan_data = await _await_billed_ai(billing_request_id, "daily_mealplan", billing["tier"], ask_mealplan_ai(
+                rem, effective_prefs, user_ctx=mealplan_ctx, use_ai=use_paid_ai,
+            ))
+        else:
+            plan_data = await ask_mealplan_ai(rem, effective_prefs, user_ctx=mealplan_ctx, use_ai=use_paid_ai)
     except BaseException:
         if billing_request_id:
             await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
