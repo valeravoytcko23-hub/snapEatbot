@@ -5307,7 +5307,7 @@ class AIReq(BaseModel):
     text: str = Field("", max_length=1000)
     image: str = Field("", max_length=4_500_000)
     label_mode: bool = False
-    request_id: str = Field(min_length=16, max_length=64)
+    request_id: str = Field("", max_length=64)
 
 
 def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
@@ -5382,7 +5382,13 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     if r.image:
         split_image(r.image)
 
-    claim, cached_response = await asyncio.to_thread(_claim_ai_request, u["id"], r.request_id)
+    request_id = (request_id or "").strip()
+    if request_id and len(request_id) < 16:
+        raise HTTPException(400, "Некорректный идентификатор ИИ-запроса")
+    # Compatibility with already-open Mini App sessions running an older frontend.
+    if not request_id:
+        request_id = uuid.uuid4().hex
+    claim, cached_response = await asyncio.to_thread(_claim_ai_request, u["id"], request_id)
     if claim == "completed" and cached_response is not None:
         return cached_response
     if claim == "processing":
@@ -5390,7 +5396,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
 
     source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
     if not source:
-        await asyncio.to_thread(_release_ai_request, u["id"], r.request_id)
+        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
         raise HTTPException(
             402,
             f"Пробный лимит ({FREE_MONTHLY_LIMIT} запросов в месяц) закончился. Оформите пакет или подписку либо напишите {SUPPORT_HANDLE}.",
@@ -5399,13 +5405,13 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
     except BaseException:
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-        await asyncio.to_thread(_release_ai_request, u["id"], r.request_id)
+        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
         raise
     if not items:
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
     updated_u = await asyncio.to_thread(get_user, u["id"])
     response = {"items": items, "source": source, "ai": ai_status(updated_u)}
-    await asyncio.to_thread(_finish_ai_request, u["id"], r.request_id, response)
+    await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
     return response
 
 
