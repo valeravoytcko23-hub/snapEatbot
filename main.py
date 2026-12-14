@@ -8265,23 +8265,45 @@ async def admin_ai_health(init_data: str = "", x_init_data: str = Header(default
 
 @app.post("/api/admin/ai-test")
 async def admin_ai_test(init_data: str = "", x_init_data: str = Header(default="")):
-    require_admin(x_init_data or init_data)
+    admin = require_admin(x_init_data or init_data)
+    admin_uid = int(admin["id"])
+    text_request_id = uuid.uuid4().hex
+    text_billing = await asyncio.to_thread(_reserve_weighted_ai_credits, admin_uid, text_request_id, "food_text")
+    if not text_billing.get("ok"):
+        raise HTTPException(402, "Для тестирования AI нужны доступные кредиты администратора.")
     t0 = time.monotonic()
-    text_items = await ask_ai("1 варёное яйцо 55 г и огурец 100 г", "", label_mode=False)
+    try:
+        text_items = await _await_billed_ai(
+            text_request_id, "food_text", text_billing["tier"],
+            ask_ai("1 варёное яйцо 55 г и огурец 100 г", "", label_mode=False),
+        )
+    finally:
+        await asyncio.to_thread(_settle_weighted_ai_credits, admin_uid, text_request_id)
     elapsed_ms = round((time.monotonic() - t0) * 1000)
 
     tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     v0 = time.monotonic()
     vision_ok = True
     vision_err = ""
-    try:
-        v_items = await ask_ai("Распознай еду или продукты на фото", tiny_png, label_mode=False)
-        if not isinstance(v_items, list):
-            vision_ok = False
-            vision_err = "Некорректный ответ Vision"
-    except Exception as ve:
+    vision_request_id = uuid.uuid4().hex
+    vision_billing = await asyncio.to_thread(_reserve_weighted_ai_credits, admin_uid, vision_request_id, "food_photo")
+    if not vision_billing.get("ok"):
         vision_ok = False
-        vision_err = _err(ve)
+        vision_err = "Недостаточно кредитов администратора для Vision-теста"
+    else:
+        try:
+            v_items = await _await_billed_ai(
+                vision_request_id, "food_photo", vision_billing["tier"],
+                ask_ai("Распознай еду или продукты на фото", tiny_png, label_mode=False),
+            )
+            if not isinstance(v_items, list):
+                vision_ok = False
+                vision_err = "Некорректный ответ Vision"
+        except Exception as ve:
+            vision_ok = False
+            vision_err = _err(ve)
+        finally:
+            await asyncio.to_thread(_settle_weighted_ai_credits, admin_uid, vision_request_id)
     vision_ms = round((time.monotonic() - v0) * 1000)
 
     with _ai_health_lock:
