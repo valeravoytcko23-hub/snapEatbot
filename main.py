@@ -6847,8 +6847,9 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             "f": max(round(float(rem.get("f") or 0) / 5) * 5, 5),
             "c": max(round(float(rem.get("c") or 0) / 5) * 5, 10),
         }
+        cache_prefs = re.sub(r"\s+", " ", effective_prefs.strip())[:300]
         mealplan_cache_key = "mealplan:" + hashlib.sha256(
-            json.dumps({"r": norm_rem, "p": effective_prefs.strip().lower(), "c": mealplan_ctx, "ai": bool(use_paid_ai)}, sort_keys=True, ensure_ascii=False).encode()
+            json.dumps({"r": norm_rem, "p": cache_prefs.lower(), "c": mealplan_ctx, "ai": bool(use_paid_ai)}, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()[:20]
         mealplan_cache_hit = _cache_get(mealplan_cache_key) is not None
         if use_paid_ai and mp_source == "pro" and not mealplan_cache_hit:
