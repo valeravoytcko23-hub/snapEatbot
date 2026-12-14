@@ -4631,7 +4631,9 @@ async def _handle_chat_food_query(
     elif cache_hit:
         source, period_month, billing_request_id, billing = "cache", "", "", {"ok": True}
     else:
-        source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+        # The weighted ledger is the sole entitlement authority; do not also
+        # consume the legacy request counter.
+        source, period_month = "weighted", ""
         billing_request_id = uuid.uuid4().hex
         billing = {}
     if not source:
@@ -4737,10 +4739,7 @@ async def on_voice_msg(m: Message):
     if not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
-    legacy_source, legacy_period = await asyncio.to_thread(consume_ai_quota, uid)
-    if not legacy_source:
-        await m.answer(f"Лимит бесплатных AI-кредитов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте SnapEat или напишите {SUPPORT_HANDLE}.")
-        return
+    legacy_source, legacy_period = "weighted", ""
     request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_voice")
     if not billing.get("ok"):
@@ -5256,9 +5255,7 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
     cached = _cache_get(cache_key)
     if cached is not None:
         return {**cached, "source": "cache"}
-    source, period_month = await asyncio.to_thread(consume_ai_quota, tu["id"])
-    if not source:
-        raise HTTPException(402, f"Лимит AI-кредитов исчерпан. Оформите PRO или пакет запросов либо напишите {SUPPORT_HANDLE}.")
+    source, period_month = "weighted", ""
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "analytics_insight")
     if not billing.get("ok"):
@@ -6198,9 +6195,7 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
     if cached is not None:
         updated_u = await asyncio.to_thread(get_user, u["id"])
         return {**cached, "source": "cache", "ai": ai_status(updated_u)}
-    source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
-    if not source:
-        raise HTTPException(402, f"Лимит AI-кредитов исчерпан. Оформите пакет или PRO либо напишите {SUPPORT_HANDLE}.")
+    source, period_month = "weighted", ""
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "coach")
     if not billing.get("ok"):
