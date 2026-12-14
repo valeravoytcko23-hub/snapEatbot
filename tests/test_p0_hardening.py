@@ -128,6 +128,14 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("pro_trial_eligible", source)
         self.assertIn("startProTrial()", frontend)
 
+    def test_payment_success_conversion_is_written_by_verified_backend(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("def _record_server_conversion(", source)
+        self.assertIn('"payment_succeeded", item_id, "yookassa"', source)
+        self.assertIn('"payment_succeeded", item, "stars"', source)
+        self.assertNotIn('trackConversion("payment_succeeded"', frontend)
+
     def test_conversion_funnel_events_are_recorded(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
