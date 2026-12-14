@@ -2578,16 +2578,20 @@ def _local_food_fallback(text: str) -> list[dict]:
     return items
 
 
+def _food_ai_cache_key(text: str, prepared_img, label_mode: bool = False) -> str:
+    img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
+    norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
+    norm_q = re.sub(r"\s+", " ", norm_q).strip()
+    return f"food:{int(label_mode)}:{img_hash}:{norm_q}"
+
+
 async def ask_ai(text: str, image: str, label_mode: bool = False):
     if not _get_admin_bool_setting("ai_enabled", True):
         raise HTTPException(503, "AI-функции временно отключены администратором.")
     if image and not _get_admin_bool_setting("vision_enabled", True):
         raise HTTPException(503, "Распознавание изображений временно отключено.")
     prepared_img = split_image(image) if image else None
-    img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
-    norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
-    norm_q = re.sub(r"\s+", " ", norm_q).strip()
-    cache_key = f"food:{int(label_mode)}:{img_hash}:{norm_q}"
+    cache_key = _food_ai_cache_key(text, prepared_img, label_mode)
     cached = _cache_get(cache_key)
     if cached is not None:
         return [dict(x) for x in cached]
@@ -4572,10 +4576,16 @@ async def _handle_chat_food_query(
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
     u = await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
+    cached_items = _cache_get(_food_ai_cache_key(
+        text_query, split_image(image_data_url) if image_data_url else None, False
+    ))
+    cache_hit = cached_items is not None
     if prepaid:
         source, period_month = str(prepaid.get("legacy_source") or ""), str(prepaid.get("legacy_period") or "")
         billing = prepaid.get("billing") or {}
         billing_request_id = str(prepaid.get("request_id") or "")
+    elif cache_hit:
+        source, period_month, billing_request_id, billing = "cache", "", "", {"ok": True}
     else:
         source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
         billing_request_id = uuid.uuid4().hex
@@ -4593,7 +4603,7 @@ async def _handle_chat_food_query(
             reply_markup=kb,
         )
         return
-    if not prepaid:
+    if not prepaid and not cache_hit:
         billing = await asyncio.to_thread(
             _reserve_weighted_ai_credits, uid, billing_request_id,
             food_feature(text_query, image_data_url, False)
@@ -4605,16 +4615,19 @@ async def _handle_chat_food_query(
     try:
         items = await ask_ai(text_query, image_data_url, label_mode=False)
     except HTTPException as he:
-        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer(f"⚠️ {he.detail}")
         return
     except Exception:
-        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer("⚠️ ИИ временно недоступен. Попробуйте ещё раз.")
         return
-    await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
+    if billing_request_id:
+        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
 
     if not items:
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
@@ -6056,8 +6069,10 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
     if not r.text.strip() and not r.image:
         raise HTTPException(400, "Опишите еду или приложите фото")
-    if r.image:
-        split_image(r.image)
+    prepared_img = split_image(r.image) if r.image else None
+    cached_items = _cache_get(_food_ai_cache_key(r.text, prepared_img, r.label_mode))
+    if cached_items is not None:
+        return {"items": [dict(x) for x in cached_items], "source": "cache", "ai": ai_status(u)}
 
     request_id = (r.request_id or "").strip()
     if request_id and len(request_id) < 16:
