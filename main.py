@@ -4564,7 +4564,7 @@ async def _handle_chat_food_query(
     prepaid: dict | None = None,
 ):
     uid = m.from_user.id
-    if not check_flood(uid, "ai"):
+    if not prepaid and not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
     u = await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
@@ -6719,6 +6719,14 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             f"Бесплатный рацион уже использован. Дальше генерация доступна в PRO или по разовому билету ({mp_stars} ⭐).",
         )
 
+    use_paid_ai = mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True)
+    billing_request_id = ""
+    if use_paid_ai:
+        billing_request_id = uuid.uuid4().hex
+        billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan")
+        if not billing.get("ok"):
+            await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+            raise HTTPException(402, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO.")
     try:
         _, tot = await asyncio.to_thread(day_totals, u["id"], norm_day(r.day))
         rem = {k: (u[k] or 0) - tot[k] for k in tot}
@@ -6736,11 +6744,15 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
                 "food_pref": u.get("food_pref"),
                 "allergies": u.get("allergies") or "",
             },
-            use_ai=mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True),
+            use_ai=use_paid_ai,
         )
     except BaseException:
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
+    if billing_request_id:
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
     try:
         plan_data = _recalculate_meal_plan(plan_data, "daily")
         plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, effective_prefs)
@@ -6795,6 +6807,13 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         )
         result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
         return result
+    billing_request_id = ""
+    if mp_source == "pro":
+        billing_request_id = uuid.uuid4().hex
+        billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "weekly_mealplan")
+        if not billing.get("ok"):
+            await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+            raise HTTPException(402, "Для AI-недельного меню нужно 15 кредитов. Оформите PRO или продолжайте вести дневник вручную.")
     try:
         try:
             result = await ask_ai_weekly_plan(targets, clean_prefs, {
@@ -6809,11 +6828,15 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
                 raise HTTPException(502, "Не удалось безопасно учесть указанные аллергии. Попробуйте позже или уточните список исключений.") from exc
             result = _local_weekly_mealplan_fallback(targets)
             _cache_set(cache_key, result)
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         result.setdefault("target", targets)
         plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", result, clean_prefs)
         result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
         return result
     except BaseException:
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
 
