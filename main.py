@@ -3439,7 +3439,7 @@ def ai_status(u):
     remaining_daily_today = min(max(pro_daily_limit - used_today, 0), pro_month_remaining) if pro else trial_remaining
     extra_credits = int(u.get("extra_ai_credits") or 0)
 
-    return {
+    status = {
         "pro": pro,
         "is_pro": pro,
         "trial_monthly_limit": free_limit,
@@ -3470,6 +3470,10 @@ def ai_status(u):
         "support_handle": SUPPORT_HANDLE,
         "support_url": SUPPORT_URL,
     }
+    uid = int(u.get("id") or 0)
+    if uid:
+        status.update(_weighted_ai_status(uid))
+    return status
 
 
 def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> tuple[str, str]:
