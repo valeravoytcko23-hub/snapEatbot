@@ -5586,9 +5586,14 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             food_pref=p.food_pref,
         )
         if p.use_ai_tuning:
-            tuned = await ask_ai_norms_adjustment(
-                {
-                    "sex": p.sex,
+            billing_request_id = uuid.uuid4().hex
+            billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "profile_tuning")
+            tuned = None
+            if billing.get("ok"):
+                try:
+                    tuned = await ask_ai_norms_adjustment(
+                        {
+                            "sex": p.sex,
                     "age": p.age,
                     "height": p.height,
                     "weight": p.weight,
@@ -5599,9 +5604,16 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
                     "workouts_per_week": p.workouts_per_week,
                     "workout_type": p.workout_type,
                     "food_pref": p.food_pref,
-                },
-                n,
-            )
+                        },
+                        n,
+                    )
+                except BaseException:
+                    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+                    ai_note = "Не удалось выполнить AI-корректировку; сохранены базовые расчётные нормы."
+                else:
+                    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+            else:
+                ai_note = "AI-корректировка требует 1 кредит; сохранены базовые расчётные нормы."
             if tuned:
                 ai_note = tuned.get("note") or ""
                 n = {"kcal": tuned["kcal"], "p": tuned["p"], "f": tuned["f"], "c": tuned["c"]}
@@ -6378,7 +6390,16 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
         "Каждый вариант: понятное название, 2–4 ингредиента с граммовками и КБЖУ на указанную порцию. "
         "Текущий приём: " + json.dumps(current, ensure_ascii=False) + ". Пожелания: " + str(row.get("preferences") or "")
     )
-    raw = await _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800)
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "meal_alternative")
+    if not billing.get("ok"):
+        raise HTTPException(402, "Для AI-замены блюда нужны дополнительные кредиты или PRO.")
+    try:
+        raw = await _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800)
+    except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+        raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
     parsed = _extract_json_obj(raw)
     options = []
     for option in (parsed.get("options") or [])[:3]:
@@ -6630,7 +6651,16 @@ async def meal_plan_ingredient_alternatives(plan_id: str, r: IngredientAlternati
         "Строгие исключения/аллергии: " + (allergy_text or "не указаны") + ". "
         "Текущий ингредиент: " + json.dumps(current, ensure_ascii=False) + ". Блюдо: " +
         json.dumps(meal, ensure_ascii=False) + ". Пожелания: " + str(row.get("preferences") or ""))
-    raw = await _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900)
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "ingredient_alternative")
+    if not billing.get("ok"):
+        raise HTTPException(402, "Для AI-замены ингредиента нужны дополнительные кредиты или PRO.")
+    try:
+        raw = await _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900)
+    except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+        raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
     parsed = _extract_json_obj(raw)
     options = []
     for raw_item in (parsed.get("options") or [])[:3]:
@@ -6679,7 +6709,16 @@ async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data
         "но не предлагай заранее смешивать блюда, которые потеряют текстуру. Дай короткие пошаговые действия и укажи, какие дни покрывает каждая заготовка. "
         "Не выдумывай холодильные сроки и температуры; добавь напоминание быстро охлаждать, хранить в холодильнике в закрытых контейнерах и разогревать до горячего состояния. "
         "Меню: " + json.dumps(data.get("days") or [], ensure_ascii=False) + ". Пожелания: " + str(rows[0].get("preferences") or ""))
-    raw = await _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600)
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "prep_plan")
+    if not billing.get("ok"):
+        raise HTTPException(402, "Для AI-плана заготовок нужны дополнительные кредиты или PRO.")
+    try:
+        raw = await _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600)
+    except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+        raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
     prep = _extract_json_obj(raw)
     batches = prep.get("batches") or []
     if not batches:
