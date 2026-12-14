@@ -626,6 +626,17 @@ def init_db():
     )"""
     )
     run("CREATE INDEX IF NOT EXISTS ix_entries ON entries(uid, day)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS entry_batches(
+            uid BIGINT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at BIGINT NOT NULL,
+            PRIMARY KEY(uid, request_id)
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_entry_batches_created_at ON entry_batches(created_at)")
 
     run(
         """CREATE TABLE IF NOT EXISTS water(
@@ -3512,6 +3523,10 @@ async def cleanup_stale_db_records() -> dict:
             "DELETE FROM pending_chat_food WHERE expires_at < ?",
             (now_ts,),
         ),
+        "entry_batches": await arun_rc(
+            "DELETE FROM entry_batches WHERE created_at < ?",
+            (now_ts - 30 * 86400,),
+        ),
         "bot_logs": await arun_rc(
             "DELETE FROM bot_logs WHERE id IN ("
             "SELECT id FROM bot_logs WHERE ts < ? ORDER BY ts ASC LIMIT 2000)",
@@ -5324,6 +5339,7 @@ class AddReq(BaseModel):
     items: list[Item] = Field(min_length=1, max_length=25)
     src: Literal["manual", "text", "photo", "suggest", "fav", "copy", "mealplan"] = "manual"
     meal: Literal["breakfast", "lunch", "dinner", "snack"] = "snack"
+    request_id: str = Field("", max_length=64)
 
 
 @app.post("/api/entry")
@@ -5332,9 +5348,23 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
     await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     day = norm_day(r.day)
     uid = int(tu["id"])
+    request_id = (r.request_id or "").strip()
+    if request_id and len(request_id) < 16:
+        raise HTTPException(400, "Некорректный идентификатор сохранения еды")
+    if not request_id:
+        request_id = uuid.uuid4().hex
     now_ms = int(time.time() * 1000)
     def _insert_batch(conn):
         with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO entry_batches(uid,request_id,created_at) VALUES(?,?,?) "
+                    "ON CONFLICT(uid,request_id) DO NOTHING"
+                ),
+                (uid, request_id, int(time.time())),
+            )
+            if cur.rowcount == 0:
+                return False
             cur.executemany(
                 _pg_sql(
                     "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
@@ -5346,9 +5376,10 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 ],
             )
             cur.execute(_pg_sql("UPDATE users SET last_seen=? WHERE id=?"), (int(time.time()), uid))
-    await asyncio.to_thread(_run_in_conn, _insert_batch)
-    _invalidate_gamification_cache(int(tu["id"]))
-    return {"ok": True}
+            return True
+    inserted = await asyncio.to_thread(_run_in_conn, _insert_batch)
+    _invalidate_gamification_cache(uid)
+    return {"ok": True, "duplicate": not inserted}
 
 
 class CopyMealReq(BaseModel):
