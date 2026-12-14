@@ -64,9 +64,12 @@ class P0HardeningContractTests(unittest.TestCase):
     def test_webhook_updates_have_persistent_deduplication_and_leases(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("CREATE TABLE IF NOT EXISTS telegram_updates", source)
-        self.assertIn("def _claim_telegram_update(", source)
-        self.assertIn('if claim == "done":', source)
-        self.assertIn('raise HTTPException(503, "Telegram update is already being processed")', source)
+        self.assertIn("def _enqueue_telegram_update(", source)
+        self.assertIn("def _claim_next_telegram_update(", source)
+        self.assertIn("async def telegram_update_worker_loop(", source)
+        self.assertIn("payload_json TEXT NOT NULL DEFAULT '{}'", source)
+        self.assertIn("await dp.feed_update(bot, upd)", source)
+        self.assertIn('"queued"', source)
 
     def test_diary_batch_insert_is_one_transaction(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
