@@ -110,6 +110,29 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('trackConversion("paywall_impression"', frontend)
         self.assertIn('trackConversion("checkout_started"', frontend)
 
+    def test_yookassa_receipt_uses_purchaser_email(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("def _build_yookassa_receipt(item: dict, amount_rub: float, customer_email: str)", source)
+        self.assertIn('"customer": {"email": email}', source)
+        self.assertIn("customer_email: str = Field(min_length=5, max_length=254)", source)
+        self.assertIn("submitYooKassaEmail", frontend)
+        self.assertNotIn('window.prompt("Укажите email для фискального чека ЮKassa:")', frontend)
+
+    def test_campaign_attribution_and_referral_message_are_truthful(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS user_attribution", source)
+        self.assertIn("campaign_payload = start_payload.lower()", source)
+        self.assertIn("if rewarded_ref_id else", source)
+        self.assertIn('@app.get("/api/admin/acquisition")', source)
+
+    def test_free_meal_repeat_is_limited_and_transactional(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("free_meal_copy_day TEXT DEFAULT ''", source)
+        self.assertIn("if not is_pro and str(user_row.get(\"free_meal_copy_day\") or \"\") == today_key:", source)
+        self.assertIn("cur.executemany(", source)
+        self.assertIn("Бесплатный повтор уже использован сегодня", source)
+
     def test_fallback_relay_client_signs_requests(self):
         source = (ROOT / "snapeat_relay_bridge.py").read_text(encoding="utf-8")
         for header in ("X-Relay-Timestamp", "X-Relay-Nonce", "X-Relay-Signature"):
