@@ -7559,6 +7559,17 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
         (now - 30 * 86400,)
     )
+    month_budget_rows = await arun(
+        "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
+        (_current_month_str(),),
+    )
+    credit_rows = await arun(
+        "SELECT COUNT(*) AS periods,COALESCE(SUM(credits_granted),0) AS credits_granted,"
+        "COALESCE(SUM(credits_used),0) AS credits_used,COALESCE(SUM(spend_reserved_usd),0) AS spend_reserved_usd,"
+        "COALESCE(SUM(spend_actual_usd),0) AS spend_actual_usd "
+        "FROM ai_periods WHERE ends_at>? AND starts_at<?",
+        (now, now),
+    )
     with _ai_cache_lock:
         cache_stats = dict(_ai_cache_counters)
     calls_30d = int(rows[0]["calls"] or 0)
@@ -7585,6 +7596,14 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "estimated_cost_today_usd": round(float(today[0]["estimated_cost_usd"] or 0), 6),
         "estimated_cost_30d_usd": round(float(rows[0]["estimated_cost_usd"] or 0), 6),
         "ai_users_30d": int(rows[0]["ai_users"] or 0),
+        "weighted_credit_periods": int(credit_rows[0]["periods"] or 0),
+        "weighted_credits_granted": int(credit_rows[0]["credits_granted"] or 0),
+        "weighted_credits_used": int(credit_rows[0]["credits_used"] or 0),
+        "weighted_spend_reserved_usd": round(float(credit_rows[0]["spend_reserved_usd"] or 0), 6),
+        "weighted_spend_charged_usd": round(float(credit_rows[0]["spend_actual_usd"] or 0), 6),
+        "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else float(GLOBAL_MONTHLY_SPEND_USD),
+        "global_budget_reserved_usd": round(float(month_budget_rows[0]["spend_reserved_usd"] or 0), 6) if month_budget_rows else 0.0,
+        "global_budget_charged_usd": round(float(month_budget_rows[0]["spend_actual_usd"] or 0), 6) if month_budget_rows else 0.0,
         "average_cost_per_user_usd": round(
             float(rows[0]["estimated_cost_usd"] or 0) /
             max(1, int(rows[0]["ai_users"] or 0)), 6
