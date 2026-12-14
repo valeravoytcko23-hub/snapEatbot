@@ -6073,15 +6073,21 @@ def _claim_ai_request_with_quota(
                         return "completed", json.loads(request_row["response_json"]), "", ""
                     except Exception:
                         pass
+                # An idempotency key may never start a second provider call.
+                # A stale lease is ambiguous (the first worker may have reached
+                # the provider before dying), so require a fresh client request ID.
+                if request_row["status"] == "failed":
+                    return "failed", None, "", ""
                 if int(request_row.get("lease_until") or 0) > now_ts:
                     return "processing", None, "", ""
                 cur.execute(
                     _pg_sql(
-                        "UPDATE ai_requests SET status='processing',lease_until=?,"
-                        "attempts=attempts+1,updated_at=? WHERE uid=? AND request_id=?"
+                        "UPDATE ai_requests SET status='failed',lease_until=0,updated_at=? "
+                        "WHERE uid=? AND request_id=?"
                     ),
-                    (now_ts + lease_seconds, now_ts, int(uid), request_id),
+                    (now_ts, int(uid), request_id),
                 )
+                return "failed", None, "", ""
                 existing_source = str(request_row.get("quota_source") or "")
                 existing_period = str(request_row.get("quota_period") or "")
                 if existing_source:
@@ -6128,7 +6134,7 @@ def _finish_ai_request(uid: int, request_id: str, response: dict) -> None:
         raise RuntimeError("AI request completion could not be committed")
 
 
-def _fail_ai_request_and_refund(uid: int, request_id: str) -> None:
+def _fail_ai_request_and_refund(uid: int, request_id: str, terminal: bool = False) -> None:
     now_ts = int(time.time())
     def _op(conn):
         with conn.cursor() as cur:
@@ -6164,7 +6170,14 @@ def _fail_ai_request_and_refund(uid: int, request_id: str) -> None:
                     _pg_sql("UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+1 WHERE id=?"),
                     (uid,),
                 )
-            cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
+            if terminal:
+                cur.execute(
+                    _pg_sql("UPDATE ai_requests SET status='failed',response_json=NULL,lease_until=0,updated_at=? "
+                            "WHERE uid=? AND request_id=?"),
+                    (now_ts, uid, request_id),
+                )
+            else:
+                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
     _run_in_conn(_op)
 
 
@@ -6199,6 +6212,8 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         return cached_response
     if claim == "processing":
         raise HTTPException(409, "Этот запрос уже обрабатывается. Подождите несколько секунд.")
+    if claim == "failed":
+        raise HTTPException(409, "Предыдущая попытка завершилась с ошибкой. Запустите новый запрос.")
     if claim == "no_quota":
         raise HTTPException(
             402,
@@ -6209,7 +6224,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     feature = food_feature(r.text, r.image, r.label_mode)
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), request_id, feature)
     if not billing.get("ok"):
-        await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
+        await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id, True)
         raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO."))
     try:
         items = await _await_billed_ai(request_id, feature, billing["tier"], ask_ai(r.text, r.image, label_mode=r.label_mode))
@@ -6220,7 +6235,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
     try:
         if not items:
-            await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
+            await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id, True)
             updated_u = await asyncio.to_thread(get_user, u["id"])
             return {"items": items, "source": source, "ai": ai_status(updated_u)}
         updated_u = await asyncio.to_thread(get_user, u["id"])
