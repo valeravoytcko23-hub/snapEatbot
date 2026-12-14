@@ -6019,11 +6019,18 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         )
     if claim != "claimed" or not source:
         raise HTTPException(503, "Не удалось безопасно зарезервировать ИИ-запрос. Повторите попытку.")
+    feature = food_feature(r.text, r.image, r.label_mode)
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), request_id, feature)
+    if not billing.get("ok"):
+        await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
+        raise HTTPException(402, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO.")
     try:
         items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
     except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
         raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
     try:
         if not items:
             await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
@@ -6067,6 +6074,11 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
     source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
     if not source:
         raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите пакет или PRO либо напишите {SUPPORT_HANDLE}.")
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "coach")
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+        raise HTTPException(402, "Лимит AI-кредитов исчерпан. Оформите PRO или продолжайте вести дневник вручную.")
     schema = {"type": "OBJECT", "required": ["title", "message", "action", "cta"], "properties": {
         "title": {"type": "STRING"}, "message": {"type": "STRING"},
         "action": {"type": "STRING"}, "cta": {"type": "STRING"}}}
@@ -6095,7 +6107,9 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
             "cta": str(data.get("cta") or ("Добавить еду" if action == "meal" else "+250 мл воды")).strip()[:30],
         }
         _cache_set(cache_key, result)
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
     except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
         raise
     updated_u = await asyncio.to_thread(get_user, u["id"])
