@@ -5569,9 +5569,11 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
         await asyncio.to_thread(_release_ai_request, u["id"], request_id)
         raise
+    quota_refunded = False
     try:
         if not items:
             await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+            quota_refunded = True
         updated_u = await asyncio.to_thread(get_user, u["id"])
         response = {"items": items, "source": source, "ai": ai_status(updated_u)}
         await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
@@ -5579,7 +5581,8 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     except BaseException:
         # If persistence fails after a successful provider response, release the
         # reservation and quota so the client is not permanently locked out.
-        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+        if not quota_refunded:
+            await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
         await asyncio.to_thread(_release_ai_request, u["id"], request_id)
         raise
 
