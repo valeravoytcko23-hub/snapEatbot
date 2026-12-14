@@ -4069,13 +4069,16 @@ def credit_payment(
                     (it["credits"], uid),
                 )
             else:
-                cur.execute(_pg_sql("SELECT pro_until FROM users WHERE id=?"), (uid,))
+                cur.execute(_pg_sql("SELECT pro_until,pro_started_at FROM users WHERE id=? FOR UPDATE"), (uid,))
                 row = cur.fetchone()
                 cur_until = int((row["pro_until"] if row else 0) or 0)
-                until = int(max(time.time(), cur_until) + it["days"] * 86400)
+                current_start = int((row.get("pro_started_at") if row else 0) or 0)
+                now_s = int(time.time())
+                new_start = current_start if cur_until > now_s and current_start > 0 else now_s
+                until = int(max(now_s, cur_until) + it["days"] * 86400)
                 cur.execute(
-                    _pg_sql("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?"),
-                    (until, uid),
+                    _pg_sql("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"),
+                    (until, new_start, uid),
                 )
             return True
 
