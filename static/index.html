@@ -3877,6 +3877,26 @@
     const YK_CHECKOUT_LOCKS = new Set();
     const YK_PENDING_CHECKOUTS = new Map();
 
+    function requestYooKassaEmail(itemId, paymentMethod) {
+      openSheet(`
+        <h3 class="title">Email для чека</h3>
+        <p class="sub">Укажите email покупателя. ЮKassa отправит на него фискальный чек.</p>
+        <label for="yookassaReceiptEmail">Email</label>
+        <input id="yookassaReceiptEmail" type="email" inputmode="email" autocomplete="email" placeholder="name@example.com" maxlength="254">
+        <button class="btn" style="margin-top:12px;" onclick="submitYooKassaEmail(${JSON.stringify(itemId)}, ${JSON.stringify(paymentMethod)})">Продолжить оплату</button>
+      `);
+    }
+
+    function submitYooKassaEmail(itemId, paymentMethod) {
+      const email = (document.getElementById("yookassaReceiptEmail")?.value || "").trim().toLowerCase();
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return toast("Введите корректный email для чека");
+      }
+      try { localStorage.setItem("snapeat_receipt_email", email); } catch (_) {}
+      closeSheet();
+      buyYooKassa(itemId, paymentMethod);
+    }
+
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
       trackConversion("tariff_click", itemId, paymentMethod);
       const lockKey = `${itemId}:${paymentMethod}`;
@@ -3894,13 +3914,9 @@
       try {
         let customerEmail = "";
         try { customerEmail = localStorage.getItem("snapeat_receipt_email") || ""; } catch (_) {}
-        if (!customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
-          customerEmail = (window.prompt("Укажите email для фискального чека ЮKassa:") || "").trim().toLowerCase();
-          if (!customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail) || customerEmail.length > 254) {
-            toast("Для оплаты укажите корректный email — на него придёт чек.");
-            return;
-          }
-          try { localStorage.setItem("snapeat_receipt_email", customerEmail); } catch (_) {}
+        if (!customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail) || customerEmail.length > 254) {
+          requestYooKassaEmail(itemId, paymentMethod);
+          return;
         }
         let requestId = "";
         try { requestId = localStorage.getItem(requestStorageKey) || ""; } catch (_) {}
