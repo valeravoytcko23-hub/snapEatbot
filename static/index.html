@@ -2000,23 +2000,23 @@
       const ykReady = Boolean(S && S.yookassa_configured);
       const ai = (S && S.ai) || {};
       const proItem = items.find(item => item.id === "sub_30d") || {
-        id: "sub_30d", price_rub: 299, price_stars: 150, title: "SnapEat Pro · 1 мес"
+        id: "sub_30d", price_rub: 300, price_stars: 150, title: "SnapEat Pro · 1 мес"
       };
       const extraItems = items.filter(item => item.id !== "sub_30d");
-      const freeAiLimit = Math.max(0, num(ai.trial_monthly_limit, 5));
-      const proDailyLimit = Math.max(1, num(ai.pro_daily_limit, 40));
-      const proMonthlyLimit = Math.max(1, num(ai.pro_monthly_cap, 100));
+      const freeAiLimit = Math.max(0, num(ai.credits_granted, 5));
+      const proDailyLimit = 10;
+      const proMonthlyLimit = 100;
       const freeMealPlans = Math.max(0, num(ai.free_mealplan_limit, 1));
-      const monthlyPrice = Math.max(0, Math.round(num(proItem.price_rub, 299)));
+      const monthlyPrice = Math.max(0, Math.round(num(proItem.price_rub, 300)));
       const dailyPrice = (monthlyPrice / 30).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
       const priceLine = monthlyPrice.toLocaleString("ru-RU") + " ₽";
       const trialButton = ai.pro_trial_eligible
         ? '<button class="btn accent" onclick="startProTrial()">🎁 Попробовать Pro бесплатно · 3 дня</button>'
         : "";
       const proFeatures = [
-        ["AI-анализ еды", `${freeAiLimit} / месяц`, `до ${proDailyLimit} в день · ${proMonthlyLimit} / мес.`],
-        ["Персональные рационы", `${freeMealPlans} бесплатно`, "Без ограничений"],
-        ["Недельное меню", "По лимиту / билету", "Без ограничений"],
+        ["AI-анализ еды", `${freeAiLimit} кредитов / месяц · 1 операция в день`, `${proMonthlyLimit} кредитов / 30 дней · до ${proDailyLimit} в день`],
+        ["Персональные рационы", `${freeMealPlans} локальный рацион`, "AI-дневной рацион · 5 кредитов"],
+        ["Недельное меню", "Локальный вариант", "AI-недельное меню · 15 кредитов"],
         ["Расширенная аналитика", "—", "7, 30 и 90 дней"],
         ["Персональные AI-инсайты", "—", "Анализ за 90 дней"],
         ["Быстрый повтор еды", "1 раз в день", "Без ограничений"]
@@ -2059,7 +2059,7 @@
         <section class="premium-hero">
           <div class="premium-kicker">👑 ТВОЙ ПЕРСОНАЛЬНЫЙ ПЛАН НА РЕЗУЛЬТАТ</div>
           <h2 class="premium-title">Больше ясности. Больше контроля. Больше пользы.</h2>
-          <div class="premium-copy">Расширь возможности дневника: анализируй динамику, получай персональные AI-выводы и составляй рацион без лимита.</div>
+          <div class="premium-copy">Расширь возможности дневника: 100 взвешенных AI-кредитов на 30 дней, персональная аналитика, AI-рационы и умные замены блюд.</div>
           <div class="premium-price-line">
             <span class="premium-price">${priceLine}</span>
             <span class="premium-price-period">за 30 дней</span>
@@ -2336,7 +2336,7 @@
           <div class="row">
             <div class="row-tight">
               <div class="logo">Snap<span>Eat</span></div>
-              <span class="pill ${isPro ? "pro" : "accent"}" onclick="openTariffsSheet()">${isPro ? `👑 PRO · ${proDaysLeft} дн.` : ("ИИ: " + num(ai.trial_remaining) + "/" + num(ai.trial_monthly_limit || 5))}</span>
+              <span class="pill ${isPro ? "pro" : "accent"}" onclick="openTariffsSheet()">${isPro ? `👑 PRO · ${proDaysLeft} дн.` : ("AI: " + num(ai.credits_remaining, num(ai.trial_remaining)) + "/" + num(ai.credits_granted, num(ai.trial_monthly_limit || 5)) + " кредитов")}</span>
               ${num(ai.extra_ai_credits) > 0 ? `<span class="pill gold" onclick="openTariffsSheet()">⚡ +${num(ai.extra_ai_credits)}</span>` : ""}
             </div>
             <div class="row-tight">
@@ -2946,7 +2946,7 @@
               <div class="profile-main-heading">
                 <span class="profile-eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
                 <h2 class="title">Мой профиль</h2>
-                <p class="sub">${isPro ? `SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
+                <p class="sub">${isPro ? `SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}` : "Базовый тариф · AI-кредиты: " + num(ai.credits_remaining, num(ai.trial_remaining)) + " из " + num(ai.credits_granted, num(ai.trial_monthly_limit || 5))}</p>
               </div>
               <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "👑 PRO" : "Free"}</span>
             </div>
