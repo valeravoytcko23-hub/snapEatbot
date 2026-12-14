@@ -8,7 +8,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000
 
 See the repository README for environment variables, Relay setup, Neon behavior and deployment.
 
-Payment options include Telegram Stars (`XTR`) and YooKassa bank card / SBP when configured. YooKassa credentials and receipt settings must be set in Render Environment. The backend verifies successful payments against YooKassa API, checks owner, catalog item, RUB currency and exact amount, and credits each payment once. Stars refunds are available from the admin panel; YooKassa refunds are currently handled in the YooKassa dashboard and require a separate access reconciliation.
+Payment options include Telegram Stars (`XTR`) and YooKassa bank card / SBP when configured. YooKassa credentials and receipt settings must be set in Render Environment. The backend verifies successful payments against YooKassa API, checks owner, catalog item, RUB currency and exact amount, and credits each payment once. Stars refunds are available from the admin panel; Full YooKassa refunds are reconciled from the `refund.succeeded` webhook event and revoke the remaining purchased entitlement. Configure both `payment.succeeded` and `refund.succeeded` events in the YooKassa webhook settings. Partial refunds are flagged for manual reconciliation; they do not automatically revoke the full entitlement.
 
 ## Current prices
 
@@ -23,7 +23,7 @@ See `CHANGELOG_PAYMENT_FIXES.md` for deployment/test checklist.
 ## Low-cost AI reliability and food catalogue
 
 - When `AI_RELAY_URL` and `RELAY_SECRET` are configured, SnapEat routes AI requests through AI Relay first by default. Legacy `PROXYAPI_PRIORITY` no longer overrides a configured Relay; ProxyAPI and free providers remain fallbacks.
-- Relay calls are signed with HMAC-SHA256 over the exact request body, timestamp and one-time nonce. Relay should be updated alongside this repository; after both services are deployed, set `RELAY_REQUIRE_SIGNATURE=1` in the Relay environment.
+- Relay calls are signed with HMAC-SHA256 over the exact request body, timestamp and one-time nonce. The Relay now requires signatures by default (`RELAY_REQUIRE_SIGNATURE=1`); set this explicitly in Render if you want the policy to be visible in the service configuration. Do not set it to `0` in production. The legacy fallback client also signs requests.
 - Barcode lookups use the persistent `food_products` PostgreSQL table before calling Open Food Facts. The product table is created idempotently by `init_db()`.
 - `GET /api/products/search?q=...` returns the current user's previously logged foods and their average per-100g nutrition values without calling AI.
 - Product nutrition from external sources is marked with its source and warning; the catalogue does not silently treat uncertain AI estimates as verified facts.
