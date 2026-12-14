@@ -3368,13 +3368,15 @@
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
         AI_PREVIEW_SRC = image ? "photo" : "text";
+        const aiRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+          ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
         let res = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             res = await api("/api/ai", {
               method: "POST",
               timeoutMs: 110000,
-              body: JSON.stringify({ text, image, label_mode: LABEL_MODE })
+              body: JSON.stringify({ text, image, label_mode: LABEL_MODE, request_id: aiRequestId })
             });
             break;
           } catch (err) {
@@ -3408,8 +3410,17 @@
         render();
       } catch (e) {
         haptic("error");
-        setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
-        toast("ИИ временно недоступен. Попробуйте ещё раз.");
+        if (Number(e && e.status) === 402) {
+          setStatus("Лимит ИИ-запросов закончился. Выберите пакет или SnapEat Pro.");
+          toast("Лимит запросов исчерпан");
+          if (typeof openTariffsSheet === "function") openTariffsSheet();
+        } else if (Number(e && e.status) === 409) {
+          setStatus("Этот запрос уже обрабатывается. Подождите и обновите результат.");
+          toast("Запрос уже обрабатывается");
+        } else {
+          setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
+          toast("ИИ временно недоступен. Попробуйте ещё раз.");
+        }
       } finally {
         if (btn) {
           btn.disabled = false;
