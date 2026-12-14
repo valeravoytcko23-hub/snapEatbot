@@ -640,6 +640,21 @@ def init_db():
         """
     )
     run("CREATE INDEX IF NOT EXISTS ix_entry_batches_created_at ON entry_batches(created_at)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS conversion_events(
+            event_id TEXT PRIMARY KEY,
+            uid BIGINT NOT NULL,
+            event_name TEXT NOT NULL,
+            item_id TEXT DEFAULT '',
+            source TEXT DEFAULT '',
+            session_id TEXT DEFAULT '',
+            created_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_conversion_events_created ON conversion_events(created_at DESC)")
+    run("CREATE INDEX IF NOT EXISTS ix_conversion_events_name_created ON conversion_events(event_name,created_at DESC)")
 
     run(
         """CREATE TABLE IF NOT EXISTS water(
@@ -7841,6 +7856,48 @@ async def admin_export_payments_csv(init_data: str = "", x_init_data: str = Head
         headers={"Content-Disposition": "attachment; filename=snapeat_payments.csv"},
     )
 
+
+
+class ConversionEventReq(BaseModel):
+    event_id: str = Field(min_length=16, max_length=64)
+    event_name: Literal[
+        "paywall_impression", "tariff_click", "checkout_started",
+        "payment_succeeded", "payment_canceled", "trial_started"
+    ]
+    item_id: str = Field("", max_length=40)
+    source: str = Field("", max_length=40)
+    session_id: str = Field("", max_length=64)
+
+
+@app.post("/api/analytics/events")
+async def track_conversion_event(r: ConversionEventReq, init_data: str = "", x_init_data: str = Header(default="")):
+    user = auth(x_init_data or init_data)
+    uid = int(user["id"])
+    if not check_flood(uid, "conversion_event"):
+        raise HTTPException(429, "Слишком много событий. Попробуйте позже.")
+    await arun(
+        "INSERT INTO conversion_events(event_id,uid,event_name,item_id,source,session_id,created_at) "
+        "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
+        (
+            r.event_id, uid, r.event_name, r.item_id.strip(),
+            r.source.strip(), r.session_id.strip(), int(time.time()),
+        ),
+    )
+    return {"ok": True}
+
+
+@app.get("/api/admin/conversion-funnel")
+async def admin_conversion_funnel(days: int = 30, init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    if days not in (7, 30, 90):
+        raise HTTPException(422, "Период должен быть 7, 30 или 90 дней")
+    since = int(time.time()) - days * 86400
+    rows = await arun(
+        "SELECT event_name, item_id, COUNT(*) AS events, COUNT(DISTINCT uid) AS users "
+        "FROM conversion_events WHERE created_at>=? GROUP BY event_name,item_id ORDER BY event_name,item_id",
+        (since,),
+    )
+    return {"days": days, "events": rows}
 
 
 class PromoRedeemReq(BaseModel):
