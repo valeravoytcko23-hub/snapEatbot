@@ -33,6 +33,23 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("def _finish_ai_request(", source)
         self.assertIn('request_id: str = Field("", max_length=64)', source)
 
+    def test_weighted_ai_billing_fails_closed_without_provider_rates(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _reserve_weighted_ai_credits(")
+        end = source.index("def _settle_weighted_ai_credits(", start)
+        helper = source[start:end]
+        self.assertIn('input_cost_usd_per_1m", 0.0', helper)
+        self.assertIn('output_cost_usd_per_1m", 0.0', helper)
+        self.assertIn('return {"ok": False, "reason": "provider_pricing_not_configured"}', helper)
+
+    def test_ai_settlement_releases_reserved_cost_not_actual_cost(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _settle_weighted_ai_credits(")
+        end = source.index("def _weighted_ai_status(", start)
+        helper = source[start:end]
+        self.assertIn('(str(reserved_cost), str(cost), now_ts, int(uid), period_key)', helper)
+        self.assertIn('(str(reserved_cost), str(cost), now_ts, month_key)', helper)
+
     def test_ai_quota_claim_and_idempotency_are_one_transaction(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("def _claim_ai_request_with_quota(")
