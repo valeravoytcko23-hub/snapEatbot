@@ -5201,6 +5201,11 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
     source, period_month = await asyncio.to_thread(consume_ai_quota, tu["id"])
     if not source:
         raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите PRO или пакет запросов либо напишите {SUPPORT_HANDLE}.")
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "analytics_insight")
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, tu["id"], source, period_month)
+        raise HTTPException(402, "Для AI-выводов нужен 1 кредит. Продолжайте пользоваться базовой статистикой или оформите PRO.")
     schema = {"type": "OBJECT", "required": ["summary", "observations", "next_steps"], "properties": {"summary": {"type": "STRING"}, "observations": {"type": "ARRAY", "items": {"type": "STRING"}}, "next_steps": {"type": "ARRAY", "items": {"type": "STRING"}}}}
     prompt = ("Проанализируй только эти агрегированные данные дневника питания и веса за 90 дней. На русском, доброжелательно, без стыда, диагнозов и медицинских обещаний. Не делай выводов о днях без записей. Если данных мало — честно скажи. Дай 2-4 наблюдения и 1-3 реалистичных следующих шага. Не рекомендуй голодание или резкое ограничение калорий. Верни JSON. Данные: " + json.dumps(context, ensure_ascii=False))
     try:
@@ -5208,7 +5213,9 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
         data = _extract_json_obj(raw)
         result = {"summary": str(data.get("summary") or "Пока недостаточно данных для надёжных выводов.")[:500], "observations": [str(x)[:220] for x in (data.get("observations") or [])[:4]], "next_steps": [str(x)[:220] for x in (data.get("next_steps") or [])[:3]]}
         _cache_set(cache_key, result)
+        await asyncio.to_thread(_settle_weighted_ai_credits, tu["id"], billing_request_id)
     except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, tu["id"], billing_request_id)
         await asyncio.to_thread(refund_ai_quota, tu["id"], source, period_month)
         raise
     return {**result, "source": source}
@@ -6827,7 +6834,10 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
         if not mp_source:
             raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
-        cached_result = json.loads(json.dumps(cached))
+        # A cached AI plan must not become a free-tier bypass after Pro expires.
+        cached_result = (_local_weekly_mealplan_fallback(targets)
+                         if not mealplan_uses_ai(mp_source)
+                         else json.loads(json.dumps(cached)))
         cached_result.setdefault("target", targets)
         try:
             plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", cached_result, clean_prefs)
