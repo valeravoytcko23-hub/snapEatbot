@@ -5382,7 +5382,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     if r.image:
         split_image(r.image)
 
-    request_id = (request_id or "").strip()
+    request_id = (r.request_id or "").strip()
     if request_id and len(request_id) < 16:
         raise HTTPException(400, "Некорректный идентификатор ИИ-запроса")
     # Compatibility with already-open Mini App sessions running an older frontend.
