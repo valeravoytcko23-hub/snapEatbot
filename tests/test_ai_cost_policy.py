@@ -7,7 +7,7 @@ class WeightedCreditPolicyTests(unittest.TestCase):
  def test_allowances(self):
   self.assertEqual(FREE_MONTHLY_CREDITS,5); self.assertEqual(PRO_PERIOD_CREDITS,100); self.assertEqual(PRO_DAILY_CREDITS,10)
  def test_costs(self):
-  self.assertEqual(operation_credits("food_text"),1); self.assertEqual(operation_credits("food_photo"),2)
+  self.assertEqual(operation_credits("food_text"),1); self.assertEqual(operation_credits("food_voice"),2); self.assertEqual(operation_credits("food_photo"),2)
   self.assertEqual(operation_credits("weekly_mealplan"),15); self.assertEqual(operation_credits("daily_mealplan"),5)
  def test_unknown_operation_fails_closed(self):
   with self.assertRaises(ValueError): operation_credits("unknown")
@@ -19,7 +19,7 @@ class WeightedCreditPolicyTests(unittest.TestCase):
   with self.assertRaises(ValueError): estimate_cost_usd(100,100,0,0)
   self.assertEqual(estimate_cost_usd(1_000_000,500_000,"0.15","0.60"),Decimal("0.450000"))
  def test_food_feature_selection(self):
-  self.assertEqual(food_feature("hi"),"food_text"); self.assertEqual(food_feature("","b64"),"food_photo")
+  self.assertEqual(food_feature("hi"),"food_text"); self.assertEqual(food_feature("hi",voice=True),"food_voice"); self.assertEqual(food_feature("","b64"),"food_photo")
   self.assertEqual(food_feature("","b64",True),"food_label")
  def test_free_mealplan_is_local_only(self):
   self.assertFalse(mealplan_uses_ai("free_trial")); self.assertFalse(mealplan_uses_ai("unknown")); self.assertTrue(mealplan_uses_ai("pro"))
