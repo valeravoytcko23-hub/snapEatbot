@@ -21,6 +21,34 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("INSERT INTO entries", helper)
         self.assertIn("return _run_in_conn(_op)", helper)
 
+    def test_ai_analysis_uses_persistent_idempotency_records(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS ai_requests", source)
+        self.assertIn("PRIMARY KEY(uid, request_id)", source)
+        self.assertIn("def _claim_ai_request(", source)
+        self.assertIn("def _finish_ai_request(", source)
+        self.assertIn("request_id: str = Field(min_length=16, max_length=64)", source)
+
+    def test_yookassa_checkout_is_persisted_before_provider_call(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS payment_orders", source)
+        self.assertIn("UNIQUE(uid, request_id)", source)
+        self.assertIn("def _get_or_create_yookassa_order(", source)
+        self.assertIn("def _save_yookassa_order_result(", source)
+        self.assertIn("Слишком много попыток оплаты", source)
+
+    def test_full_yookassa_refunds_are_reconciled_once(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn('event_type == "refund.succeeded"', source)
+        self.assertIn("def finalize_yookassa_refund(", source)
+        self.assertIn("status='refunded'", source)
+
+    def test_frontend_reuses_ai_and_checkout_idempotency_keys(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("request_id: aiRequestId", source)
+        self.assertIn("snapeat_yk_request:", source)
+        self.assertIn("localStorage.setItem(requestStorageKey, requestId)", source)
+
     def test_relay_signed_requests_are_the_default(self):
         relay_source = (ROOT.parent / "ai_relay_proxy_render" / "app.py")
         if not relay_source.exists():
