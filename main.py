@@ -4560,14 +4560,22 @@ async def on_addai_cmd(m: Message):
 
 
 async def _handle_chat_food_query(
-    m: Message, text_query: str = "", image_data_url: str = "", transcript_prefix: str = ""
+    m: Message, text_query: str = "", image_data_url: str = "", transcript_prefix: str = "",
+    prepaid: dict | None = None,
 ):
     uid = m.from_user.id
     if not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
     u = await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
-    source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+    if prepaid:
+        source, period_month = str(prepaid.get("legacy_source") or ""), str(prepaid.get("legacy_period") or "")
+        billing = prepaid.get("billing") or {}
+        billing_request_id = str(prepaid.get("request_id") or "")
+    else:
+        source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+        billing_request_id = uuid.uuid4().hex
+        billing = {}
     if not source:
         kb = (
             InlineKeyboardMarkup(
@@ -4581,16 +4589,28 @@ async def _handle_chat_food_query(
             reply_markup=kb,
         )
         return
+    if not prepaid:
+        billing = await asyncio.to_thread(
+            _reserve_weighted_ai_credits, uid, billing_request_id,
+            food_feature(text_query, image_data_url, False)
+        )
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
+        await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
+        return
     try:
         items = await ask_ai(text_query, image_data_url, label_mode=False)
     except HTTPException as he:
+        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer(f"⚠️ {he.detail}")
         return
     except Exception:
+        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer("⚠️ ИИ временно недоступен. Попробуйте ещё раз.")
         return
+    await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
 
     if not items:
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
@@ -4652,16 +4672,38 @@ async def on_addfood_cb(cb: CallbackQuery):
 
 @dp.message(F.voice)
 async def on_voice_msg(m: Message):
+    uid = int(m.from_user.id)
+    if not check_flood(uid, "ai"):
+        await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
+        return
+    legacy_source, legacy_period = await asyncio.to_thread(consume_ai_quota, uid)
+    if not legacy_source:
+        await m.answer(f"Лимит бесплатных ИИ-запросов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте SnapEat или напишите {SUPPORT_HANDLE}.")
+        return
+    request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_text")
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, uid, legacy_source, legacy_period)
+        await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
+        return
     try:
         file_info = await bot.get_file(m.voice.file_id)
         buf = await bot.download_file(file_info.file_path)
         audio_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
         transcript = await transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg")
     except Exception as e:
+        # The transcription provider may already have incurred a charge; keep the
+        # conservative reservation rather than refunding spend that cannot be verified.
+        await asyncio.to_thread(_settle_weighted_ai_credits, uid, request_id)
+        await asyncio.to_thread(refund_ai_quota, uid, legacy_source, legacy_period)
         log.warning("Voice handling error: %s", _err(e))
         await m.answer("⚠️ Не удалось распознать голосовое сообщение. Попробуйте продиктовать чётче или написать текстом.")
         return
-    await _handle_chat_food_query(m, text_query=transcript, transcript_prefix=transcript)
+    await _handle_chat_food_query(
+        m, text_query=transcript, transcript_prefix=transcript,
+        prepaid={"legacy_source": legacy_source, "legacy_period": legacy_period,
+                 "billing": billing, "request_id": request_id},
+    )
 
 
 @dp.message(F.photo)
