@@ -3846,7 +3846,6 @@
         if (tg && typeof tg.openInvoice === "function" && res.invoice_url) {
           tg.openInvoice(res.invoice_url, (status) => {
             if (status === "paid") {
-              trackConversion("payment_succeeded", itemId, "stars");
               closeSheet();
               haptic("success");
               toast("Оплата прошла! Обновляем баланс…");
@@ -3939,7 +3938,7 @@
           setTimeout(() => {
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
-                if (st && st.credited) { trackConversion("payment_succeeded", itemId, paymentMethod); YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
+                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
                 else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
               })
               .catch(() => {});
