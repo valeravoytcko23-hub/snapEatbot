@@ -7149,10 +7149,10 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
                 return "paid_before"
             cur.execute(
                 _pg_sql(
-                    "UPDATE users SET pro_until=?,pro_trial_used=1,pro_trial_started_at=?,"
+                    "UPDATE users SET pro_until=?,pro_started_at=?,pro_trial_used=1,pro_trial_started_at=?,"
                     "pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"
                 ),
-                (trial_until, now_ts, uid),
+                (trial_until, now_ts, now_ts, uid),
             )
             return "ok"
 
