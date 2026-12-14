@@ -3892,6 +3892,16 @@
       YK_CHECKOUT_LOCKS.add(lockKey);
       if (button) button.disabled = true;
       try {
+        let customerEmail = "";
+        try { customerEmail = localStorage.getItem("snapeat_receipt_email") || ""; } catch (_) {}
+        if (!customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+          customerEmail = (window.prompt("Укажите email для фискального чека ЮKassa:") || "").trim().toLowerCase();
+          if (!customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail) || customerEmail.length > 254) {
+            toast("Для оплаты укажите корректный email — на него придёт чек.");
+            return;
+          }
+          try { localStorage.setItem("snapeat_receipt_email", customerEmail); } catch (_) {}
+        }
         let requestId = "";
         try { requestId = localStorage.getItem(requestStorageKey) || ""; } catch (_) {}
         if (!requestId) {
@@ -3902,7 +3912,7 @@
         trackConversion("checkout_started", itemId, paymentMethod);
         const res = await api("/api/billing/yookassa/create", {
           method: "POST",
-          body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId })
+          body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId, customer_email: customerEmail })
         });
         if (!res.confirmation_url || !res.payment_id) throw new Error("ЮKassa не вернула ссылку на оплату");
         YK_PENDING_CHECKOUTS.set(lockKey, { payment_id: res.payment_id, confirmation_url: res.confirmation_url });
