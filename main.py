@@ -226,7 +226,7 @@ CATALOG = {
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "price_stars": 150,
         "price": 150,
-        "price_rub": 299,
+        "price_rub": 300,
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
@@ -6554,6 +6554,16 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
     if not mp_source:
         raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
+    # A free meal-plan entitlement is deliberately local-only. Never let this
+    # route call a paid model just because the weekly-plan endpoint was used.
+    if not mealplan_uses_ai(mp_source):
+        result = _local_weekly_mealplan_fallback(targets)
+        result.setdefault("target", targets)
+        plan_id = await asyncio.to_thread(
+            _create_meal_plan_draft, int(tu["id"]), "weekly", result, clean_prefs
+        )
+        result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
+        return result
     try:
         try:
             result = await ask_ai_weekly_plan(targets, clean_prefs, {
