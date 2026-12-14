@@ -295,6 +295,9 @@ _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
 _ADMIN_RUNTIME_SETTINGS = {}
 _current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
+_current_ai_request_id = ContextVar("snapeat_ai_request_id", default="")
+_current_ai_feature = ContextVar("snapeat_ai_feature", default="unknown")
+_current_ai_tier = ContextVar("snapeat_ai_tier", default="unknown")
 _ADMIN_RUNTIME_SETTINGS_LOCK = threading.Lock()
 _ADMIN_SETTING_DEFAULTS = {
     "free_monthly_limit": FREE_MONTHLY_LIMIT,
@@ -1715,6 +1718,21 @@ def _normalize_relay_ask_url(url: str) -> str:
     return clean_url + "/v1/ask"
 
 
+@asynccontextmanager
+async def _ai_billing_context(request_id: str, feature: str, tier: str):
+    tokens = (
+        _current_ai_request_id.set(str(request_id or "")),
+        _current_ai_feature.set(str(feature or "unknown")),
+        _current_ai_tier.set(str(tier or "unknown")),
+    )
+    try:
+        yield
+    finally:
+        _current_ai_tier.reset(tokens[2])
+        _current_ai_feature.reset(tokens[1])
+        _current_ai_request_id.reset(tokens[0])
+
+
 async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_ms: int, success: bool = True, provider: str = "AI"):
     """Best-effort per-user token and estimated-cost telemetry."""
     usage = usage or {}
@@ -1723,24 +1741,25 @@ async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_m
     input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
     output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
     estimated_cost = (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
+    request_id = str(_current_ai_request_id.get() or "")[:64]
+    feature = str(_current_ai_feature.get() or "unknown")[:48]
+    tier = str(_current_ai_tier.get() or "unknown")[:16]
+    cost_source = "configured_rates" if input_rate > 0 and output_rate > 0 else "unpriced"
     values = (
         int(time.time()), str(task or "other")[:24], str(provider or "AI")[:40], str(model or "")[:120],
         prompt_tokens, completion_tokens, max(0, int(usage.get("total_tokens") or 0)),
         max(0, min(600000, int(duration_ms or 0))), 1 if success else 0,
         max(0, int(_current_ai_uid.get() or 0)), float(estimated_cost),
+        request_id or None, feature, tier, cost_source, bool(request_id),
     )
-
-    async def _write():
-        try:
-            await arun(
-                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success,uid,estimated_cost_usd) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                values,
-            )
-        except Exception as exc:
-            log.warning("AI usage telemetry skipped: %s", _err(exc))
-
-    asyncio.create_task(_write(), name="snapeat-ai-usage")
+    try:
+        await arun(
+            "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success,uid,estimated_cost_usd,request_id,feature,tier,cost_source,billable) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            values,
+        )
+    except Exception as exc:
+        log.warning("AI usage telemetry skipped: %s", _err(exc))
 
 
 async def _call_relay_ask(
