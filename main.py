@@ -765,12 +765,14 @@ def init_db():
             update_id BIGINT PRIMARY KEY,
             status TEXT NOT NULL DEFAULT 'processing',
             lease_until BIGINT NOT NULL,
-            attempts INT NOT NULL DEFAULT 1,
+            attempts INT NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL DEFAULT '{}',
             created_at BIGINT NOT NULL,
             updated_at BIGINT NOT NULL
         )
         """
     )
+    run("ALTER TABLE telegram_updates ADD COLUMN IF NOT EXISTS payload_json TEXT NOT NULL DEFAULT '{}'") 
     run("CREATE INDEX IF NOT EXISTS ix_telegram_updates_lease ON telegram_updates(status, lease_until)")
     run_rc("DELETE FROM telegram_updates WHERE updated_at < ?", (int(time.time()) - 14 * 86400,))
     run(
@@ -4779,13 +4781,17 @@ async def lifespan(app):
     task = asyncio.create_task(reminder_loop())
     cleanup_task = asyncio.create_task(db_cleanup_loop())
     broadcast_task = asyncio.create_task(broadcast_scheduler())
+    telegram_worker_task = asyncio.create_task(telegram_update_worker_loop())
     try:
         yield
     finally:
         cleanup_task.cancel()
         task.cancel()
         broadcast_task.cancel()
-        await asyncio.gather(cleanup_task, task, broadcast_task, return_exceptions=True)
+        telegram_worker_task.cancel()
+        await asyncio.gather(
+            cleanup_task, task, broadcast_task, telegram_worker_task, return_exceptions=True
+        )
         _close_pool()
         if _relay_http_client is not None:
             await _relay_http_client.aclose()
@@ -4805,38 +4811,66 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера. Попробуйте ещё раз."})
 
 
-def _claim_telegram_update(update_id: int, lease_seconds: int = 600) -> str:
+def _enqueue_telegram_update(update_id: int, payload_json: str) -> str:
     now_ts = int(time.time())
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "INSERT INTO telegram_updates(update_id,status,lease_until,attempts,created_at,updated_at) "
-                    "VALUES(?,'processing',?,1,?,?) ON CONFLICT(update_id) DO NOTHING"
+                    "INSERT INTO telegram_updates(update_id,status,lease_until,attempts,payload_json,created_at,updated_at) "
+                    "VALUES(?,'queued',0,0,?,?,?) ON CONFLICT(update_id) DO NOTHING"
                 ),
-                (int(update_id), now_ts + lease_seconds, now_ts, now_ts),
+                (int(update_id), payload_json, now_ts, now_ts),
             )
             if cur.rowcount:
-                return "claimed"
+                return "queued"
             cur.execute(
-                _pg_sql("SELECT status,lease_until FROM telegram_updates WHERE update_id=? FOR UPDATE"),
+                _pg_sql("SELECT status FROM telegram_updates WHERE update_id=? FOR UPDATE"),
                 (int(update_id),),
             )
             row = cur.fetchone()
             if not row:
-                return "claimed"
-            if row["status"] == "done":
-                return "done"
-            if int(row.get("lease_until") or 0) > now_ts:
-                return "processing"
+                return "queued"
+            if row["status"] == "failed":
+                cur.execute(
+                    _pg_sql(
+                        "UPDATE telegram_updates SET status='queued',lease_until=0,payload_json=?,updated_at=? "
+                        "WHERE update_id=?"
+                    ),
+                    (payload_json, now_ts, int(update_id)),
+                )
+                return "queued"
+            return str(row["status"] or "queued")
+    return _run_in_conn(_op)
+
+
+def _claim_next_telegram_update(lease_seconds: int = 600) -> dict | None:
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "SELECT update_id,payload_json,attempts FROM telegram_updates "
+                    "WHERE status IN ('queued','processing') AND lease_until<=? "
+                    "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1"
+                ),
+                (now_ts,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
             cur.execute(
                 _pg_sql(
                     "UPDATE telegram_updates SET status='processing',lease_until=?,"
                     "attempts=attempts+1,updated_at=? WHERE update_id=?"
                 ),
-                (now_ts + lease_seconds, now_ts, int(update_id)),
+                (now_ts + lease_seconds, now_ts, int(row["update_id"])),
             )
-            return "claimed"
+            return {
+                "update_id": int(row["update_id"]),
+                "payload_json": row["payload_json"],
+                "attempts": int(row.get("attempts") or 0) + 1,
+            }
     return _run_in_conn(_op)
 
 
@@ -4848,11 +4882,36 @@ def _finish_telegram_update(update_id: int, success: bool) -> None:
             (now_ts, int(update_id)),
         )
     else:
-        # Expire the lease so Telegram's retry can safely reclaim this update.
         run_rc(
-            "UPDATE telegram_updates SET status='processing',lease_until=?,updated_at=? WHERE update_id=?",
-            (now_ts - 1, now_ts, int(update_id)),
+            "UPDATE telegram_updates SET status=CASE WHEN attempts>=8 THEN 'failed' ELSE 'queued' END,"
+            "lease_until=CASE WHEN attempts>=8 THEN 0 ELSE ? END,updated_at=? WHERE update_id=?",
+            (now_ts + 30, now_ts, int(update_id)),
         )
+
+
+async def telegram_update_worker_loop():
+    while True:
+        try:
+            job = await asyncio.to_thread(_claim_next_telegram_update)
+            if not job:
+                await asyncio.sleep(0.5)
+                continue
+            update_id = int(job["update_id"])
+            try:
+                payload = json.loads(job["payload_json"] or "{}")
+                upd = Update.model_validate(payload, context={"bot": bot})
+                await dp.feed_update(bot, upd)
+                await asyncio.to_thread(_finish_telegram_update, update_id, True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("Telegram update %s failed (attempt %s): %s", update_id, job["attempts"], _err(exc))
+                await asyncio.to_thread(_finish_telegram_update, update_id, False)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error("Telegram update worker failed: %s", _err(exc))
+            await asyncio.sleep(1.0)
 
 
 @app.post("/webhook/{secret}")
@@ -4864,24 +4923,13 @@ async def webhook(secret: str, req: Request):
     try:
         payload = await req.json()
         upd = Update.model_validate(payload, context={"bot": bot})
+        update_id = int(upd.update_id)
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         log.warning("Invalid Telegram webhook payload: %s", _err(e))
         return {"ok": False, "ignored": True}
-    update_id = int(upd.update_id)
-    claim = await asyncio.to_thread(_claim_telegram_update, update_id)
-    if claim == "done":
-        return {"ok": True, "duplicate": True}
-    if claim == "processing":
-        # Do not acknowledge a concurrent in-flight delivery: Telegram must retry
-        # if the original worker disappears before it commits the update.
-        raise HTTPException(503, "Telegram update is already being processed")
-    try:
-        await dp.feed_update(bot, upd)
-    except Exception:
-        await asyncio.to_thread(_finish_telegram_update, update_id, False)
-        raise
-    await asyncio.to_thread(_finish_telegram_update, update_id, True)
-    return {"ok": True}
+    queue_state = await asyncio.to_thread(_enqueue_telegram_update, update_id, payload_json)
+    return {"ok": True, "queued": queue_state == "queued", "duplicate": queue_state in ("done", "processing", "queued")}
 
 
 @app.get("/api/analytics")
