@@ -1570,6 +1570,27 @@
       return data;
     }
 
+    function trackConversion(eventName, itemId = "", source = "miniapp") {
+      const eventId = (window.crypto && typeof window.crypto.randomUUID === "function")
+        ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+      const sessionId = (() => {
+        try {
+          let id = sessionStorage.getItem("snapeat_conversion_session");
+          if (!id) {
+            id = (window.crypto && typeof window.crypto.randomUUID === "function")
+              ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+            sessionStorage.setItem("snapeat_conversion_session", id);
+          }
+          return id;
+        } catch (_) { return ""; }
+      })();
+      api("/api/analytics/events", {
+        method: "POST",
+        body: JSON.stringify({ event_id: eventId, event_name: eventName, item_id: itemId, source, session_id: sessionId }),
+        timeoutMs: 8000
+      }).catch(() => {});
+    }
+
     function renderFallback(err) {
       const app = document.getElementById("app");
       const nav = document.getElementById("nav");
@@ -1974,6 +1995,7 @@
     }
 
     function openTariffsSheet() {
+      trackConversion("paywall_impression", "sub_30d", "tariffs");
       const items = (S && S.catalog) || [];
       const ykReady = Boolean(S && S.yookassa_configured);
       const ai = (S && S.ai) || {};
@@ -3813,6 +3835,8 @@
     }
 
     async function buyStars(itemId) {
+      trackConversion("tariff_click", itemId, "stars");
+      trackConversion("checkout_started", itemId, "stars");
       try {
         const res = await api("/api/billing/create-invoice", {
           method: "POST",
@@ -3822,6 +3846,7 @@
         if (tg && typeof tg.openInvoice === "function" && res.invoice_url) {
           tg.openInvoice(res.invoice_url, (status) => {
             if (status === "paid") {
+              trackConversion("payment_succeeded", itemId, "stars");
               closeSheet();
               haptic("success");
               toast("Оплата прошла! Обновляем баланс…");
@@ -3839,6 +3864,7 @@
     async function startProTrial() {
       try {
         await api("/api/pro/trial/start", { method: "POST", body: "{}" });
+        trackConversion("trial_started", "sub_30d", "trial");
         closeSheet();
         haptic("success");
         toast("SnapEat Pro открыт на 3 дня. Приятного использования!");
@@ -3852,6 +3878,7 @@
     const YK_PENDING_CHECKOUTS = new Map();
 
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
+      trackConversion("tariff_click", itemId, paymentMethod);
       const lockKey = `${itemId}:${paymentMethod}`;
       const requestStorageKey = `snapeat_yk_request:${itemId}:${paymentMethod}`;
       if (YK_CHECKOUT_LOCKS.has(lockKey)) return;
@@ -3872,6 +3899,7 @@
             ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
           try { localStorage.setItem(requestStorageKey, requestId); } catch (_) {}
         }
+        trackConversion("checkout_started", itemId, paymentMethod);
         const res = await api("/api/billing/yookassa/create", {
           method: "POST",
           body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId })
@@ -3885,8 +3913,8 @@
           setTimeout(() => {
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
-                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
+                if (st && st.credited) { trackConversion("payment_succeeded", itemId, paymentMethod); YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
+                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
               })
               .catch(() => {});
           }, delay);
