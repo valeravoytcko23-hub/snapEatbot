@@ -4627,8 +4627,11 @@ async def on_grantpro_cmd(m: Message):
         return
     uid = int(u["id"])
     now_ts = int(time.time())
-    new_until = int(max(now_ts, int(u.get("pro_until") or 0)) + days * 86400)
-    await arun("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?", (new_until, uid))
+    current_until = int(u.get("pro_until") or 0)
+    current_start = int(u.get("pro_started_at") or 0)
+    new_start = current_start if current_until > now_ts and current_start > 0 else now_ts
+    new_until = int(max(now_ts, current_until) + days * 86400)
+    await arun("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?", (new_until, new_start, uid))
     await arun(
         "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
         (now_ts, m.from_user.id, uid, "grant_pro", f"bot /grantpro +{days}d"),
@@ -7817,13 +7820,16 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
     log_detail = ""
 
     if r.action == "grant_pro":
-        new_until = int(max(now_ts, int(u.get("pro_until") or 0)) + r.days * 86400)
-        await arun("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?", (new_until, uid))
+        current_until = int(u.get("pro_until") or 0)
+        current_start = int(u.get("pro_started_at") or 0)
+        new_start = current_start if current_until > now_ts and current_start > 0 else now_ts
+        new_until = int(max(now_ts, current_until) + r.days * 86400)
+        await arun("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?", (new_until, new_start, uid))
         dt_str = datetime.fromtimestamp(new_until, tz=timezone.utc).strftime("%d.%m.%Y")
         notify_msg = f"👑 Администратор активировал вам подписку <b>SnapEat Pro</b> на {r.days} дн. (до {dt_str})!"
         log_detail = f"grant_pro +{r.days}d -> {dt_str}"
     elif r.action == "revoke_pro":
-        await arun("UPDATE users SET pro_until=0 WHERE id=?", (uid,))
+        await arun("UPDATE users SET pro_until=0,pro_started_at=0 WHERE id=?", (uid,))
         notify_msg = "ℹ️ Ваша подписка SnapEat Pro была отключена администратором."
         log_detail = "revoke_pro"
     elif r.action == "add_credits":
@@ -8655,13 +8661,15 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
             rtype = promo.get("reward_type") or "pro_days"
             rval = max(1, int(promo.get("reward_value") or 1))
             if rtype == "pro_days":
-                cur.execute(_pg_sql("SELECT pro_until FROM users WHERE id=? FOR UPDATE"), (uid,))
+                cur.execute(_pg_sql("SELECT pro_until,pro_started_at FROM users WHERE id=? FOR UPDATE"), (uid,))
                 urow = cur.fetchone()
                 cur_until = int((urow["pro_until"] if urow else 0) or 0)
+                current_start = int((urow.get("pro_started_at") if urow else 0) or 0)
+                new_start = current_start if cur_until > now_ts and current_start > 0 else now_ts
                 new_until = int(max(now_ts, cur_until) + rval * 86400)
                 cur.execute(
-                    _pg_sql("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?"),
-                    (new_until, uid),
+                    _pg_sql("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"),
+                    (new_until, new_start, uid),
                 )
                 return ("ok", {"reward_type": rtype, "reward_value": rval, "pro_until": new_until})
             elif rtype == "ai_credits":
