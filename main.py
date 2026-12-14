@@ -605,6 +605,8 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_subscribed INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_prompt_shown INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_meal_copy_day TEXT DEFAULT ''")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_used INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_started_at BIGINT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
@@ -4905,6 +4907,20 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     day = norm_day(day)
     ai = ai_status(u)
     entries, total = await asyncio.to_thread(day_totals, u["id"], day)
+    trial_eligible = False
+    if not ai["is_pro"] and int(u.get("pro_trial_used") or 0) == 0:
+        saved_meals = await arun("SELECT COUNT(*) AS n FROM entries WHERE uid=?", (u["id"],))
+        paid_pro = await arun(
+            "SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'",
+            (u["id"],),
+        )
+        trial_eligible = (
+            u.get("kcal") is not None
+            and int((saved_meals[0] or {}).get("n") or 0) >= 2
+            and int((paid_pro[0] or {}).get("n") or 0) == 0
+        )
+    ai["pro_trial_eligible"] = trial_eligible
+    ai["pro_trial_used"] = bool(int(u.get("pro_trial_used") or 0))
     has = u["kcal"] is not None
     norm = {k: u[k] for k in ("kcal", "p", "f", "c")} if has else None
     rem = {k: norm[k] - total[k] for k in total} if has else None
@@ -6470,6 +6486,64 @@ async def create_invoice(r: InvoiceReq, init_data: str = "", x_init_data: str = 
         await adb_log("ERROR", "stars_invoice_error", _err(e), tu["id"])
         raise HTTPException(502, "Не удалось создать счёт в Telegram. Попробуйте позже.")
     return {"invoice_url": link, "item_id": r.item_id, "stars": stars_amount}
+
+
+@app.post("/api/pro/trial/start")
+async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default="")):
+    user = auth(x_init_data or init_data)
+    uid = int(user["id"])
+    await asyncio.to_thread(get_user, uid, user.get("first_name", ""), None, user.get("username", ""))
+    now_ts = int(time.time())
+    trial_until = now_ts + 3 * 86400
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql("SELECT pro_until,pro_trial_used,kcal FROM users WHERE id=? FOR UPDATE"),
+                (uid,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return "missing"
+            if int(row.get("pro_until") or 0) > now_ts:
+                return "already_pro"
+            if int(row.get("pro_trial_used") or 0) == 1:
+                return "already_used"
+            if row.get("kcal") is None:
+                return "profile_required"
+            cur.execute(_pg_sql("SELECT COUNT(*) AS n FROM entries WHERE uid=?"), (uid,))
+            saved_meals = int((cur.fetchone() or {}).get("n") or 0)
+            if saved_meals < 2:
+                return "meals_required"
+            cur.execute(
+                _pg_sql("SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'"),
+                (uid,),
+            )
+            if int((cur.fetchone() or {}).get("n") or 0) > 0:
+                return "paid_before"
+            cur.execute(
+                _pg_sql(
+                    "UPDATE users SET pro_until=?,pro_trial_used=1,pro_trial_started_at=?,"
+                    "pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"
+                ),
+                (trial_until, now_ts, uid),
+            )
+            return "ok"
+
+    status = await asyncio.to_thread(_run_in_conn, _op)
+    errors = {
+        "missing": (404, "Пользователь не найден"),
+        "already_pro": (409, "SnapEat Pro уже активен"),
+        "already_used": (409, "Пробный период уже использован"),
+        "profile_required": (400, "Сначала заполните профиль"),
+        "meals_required": (400, "Сохраните минимум два приёма пищи, чтобы открыть пробный период"),
+        "paid_before": (409, "Пробный период доступен только до первой покупки Pro"),
+    }
+    if status in errors:
+        code, message = errors[status]
+        raise HTTPException(code, message)
+    await adb_log("INFO", "pro_trial_started", "duration_days=3", uid)
+    return {"ok": True, "pro_until": trial_until, "trial_days": 3}
 
 
 class YooKassaCreateReq(BaseModel):
