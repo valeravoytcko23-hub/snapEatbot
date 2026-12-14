@@ -604,6 +604,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge_ts BIGINT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_subscribed INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_prompt_shown INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_meal_copy_day TEXT DEFAULT ''")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
@@ -5392,21 +5393,54 @@ class CopyMealReq(BaseModel):
 async def copy_meal(r: CopyMealReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
-    if not ai_status(u)["is_pro"]:
-        raise HTTPException(403, "Быстрый повтор приёмов пищи доступен в SnapEat Pro")
+    is_pro = bool(ai_status(u)["is_pro"])
     fd, td = norm_day(r.from_day), norm_day(r.to_day)
-    rows = await arun(
-        "SELECT * FROM entries WHERE uid=? AND day=? AND meal=? ORDER BY ts", (tu["id"], fd, r.meal)
-    )
-    if not rows:
+    uid = int(tu["id"])
+    today_key = _today_moscow_str()
+    now_ms = int(time.time() * 1000)
+    def _copy_meal_transaction(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql("SELECT free_meal_copy_day FROM users WHERE id=? FOR UPDATE"),
+                (uid,),
+            )
+            user_row = cur.fetchone()
+            if not user_row:
+                return "missing_user", 0
+            if not is_pro and str(user_row.get("free_meal_copy_day") or "") == today_key:
+                return "daily_limit", 0
+            cur.execute(
+                _pg_sql("SELECT name,grams,kcal,p,f,c FROM entries WHERE uid=? AND day=? AND meal=? ORDER BY ts"),
+                (uid, fd, r.meal),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return "no_items", 0
+            cur.executemany(
+                _pg_sql(
+                    "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+                ),
+                [
+                    (uid, td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", now_ms + i, r.meal)
+                    for i, e in enumerate(rows)
+                ],
+            )
+            if not is_pro:
+                cur.execute(
+                    _pg_sql("UPDATE users SET free_meal_copy_day=? WHERE id=?"),
+                    (today_key, uid),
+                )
+            return "ok", len(rows)
+    status, count = await asyncio.to_thread(_run_in_conn, _copy_meal_transaction)
+    if status == "daily_limit":
+        raise HTTPException(403, "Бесплатный повтор уже использован сегодня. В SnapEat Pro повторяйте приёмы пищи без ограничений.")
+    if status == "no_items":
         raise HTTPException(404, "В выбранном приёме пищи ничего нет")
-    for i, e in enumerate(rows):
-        await arun(
-            "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (tu["id"], td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", int(time.time() * 1000) + i, r.meal),
-        )
-    _invalidate_gamification_cache(int(tu["id"]))
-    return {"ok": True, "count": len(rows)}
+    if status != "ok":
+        raise HTTPException(404, "Не удалось найти пользователя")
+    _invalidate_gamification_cache(uid)
+    return {"ok": True, "count": count, "free_daily": not is_pro}
 
 
 class EditReq(BaseModel):
