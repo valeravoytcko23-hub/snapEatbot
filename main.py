@@ -3509,7 +3509,7 @@ def ai_status(u):
     pro_month_used = (u.get("pro_month_used") or 0) if (u.get("pro_month") or "") == cur_month else 0
     pro_month_remaining = max(global_pro_month_cap - pro_month_used, 0) if pro else 0
 
-    free_mp_used = int(u.get("free_mealplan_used") or 0)
+    free_mp_used = int(u.get("free_mealplan_used") or 0) if str(u.get("free_mealplan_week") or "") == weekly_period_key(int(now_ts)) else 0
     free_mp_remaining = max(FREE_MEALPLAN_LIMIT - free_mp_used, 0)
 
     daily_limit = pro_daily_limit if pro else free_limit
