@@ -248,7 +248,7 @@ CATALOG = {
 CATALOG_LIST = [{"id": k, **v} for k, v in CATALOG.items()]
 
 def _yookassa_configured() -> bool:
-    return bool(YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY and YOOKASSA_RETURN_URL and YOOKASSA_RECEIPT_EMAIL and "@" in YOOKASSA_RECEIPT_EMAIL)
+    return bool(YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY and YOOKASSA_RETURN_URL)
 
 def _money_matches(actual: dict, expected_rub: float) -> bool:
     try:
@@ -6637,13 +6637,15 @@ class YooKassaCreateReq(BaseModel):
     item_id: TariffId
     payment_method: Literal["bank_card", "sbp"] = "bank_card"
     request_id: str = Field(min_length=16, max_length=64)
+    customer_email: str = Field(min_length=5, max_length=254)
 
 
-def _build_yookassa_receipt(item: dict, amount_rub: float) -> dict:
-    if not YOOKASSA_RECEIPT_EMAIL or "@" not in YOOKASSA_RECEIPT_EMAIL:
-        raise HTTPException(503, "Для онлайн-кассы задайте YOOKASSA_RECEIPT_EMAIL в настройках Render")
+def _build_yookassa_receipt(item: dict, amount_rub: float, customer_email: str) -> dict:
+    email = (customer_email or "").strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or len(email) > 254:
+        raise HTTPException(400, "Укажите корректный email покупателя для фискального чека")
     return {
-        "customer": {"email": YOOKASSA_RECEIPT_EMAIL},
+        "customer": {"email": email},
         "items": [{
             "description": str(item["title"])[:128],
             "quantity": "1.00",
@@ -6810,6 +6812,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     await asyncio.to_thread(get_user, user["id"], user.get("first_name", ""), None, user.get("username", ""))
     if not _yookassa_configured():
         raise HTTPException(503, "Оплата картой временно недоступна: проверьте настройки ЮKassa в Render")
+    customer_email = (r.customer_email or "").strip().lower()
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", customer_email) or len(customer_email) > 254:
+        raise HTTPException(400, "Укажите корректный email для фискального чека")
     item = CATALOG.get(r.item_id)
     if not item or not item.get("price_rub") or float(item["price_rub"]) <= 0:
         raise HTTPException(400, "Товар или цена для ЮKassa не настроены")
@@ -6842,7 +6847,7 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
         "capture": True,
         "confirmation": {"type": "redirect", "return_url": YOOKASSA_RETURN_URL},
         "payment_method_data": {"type": r.payment_method},
-        "receipt": _build_yookassa_receipt(item, amount_rub),
+        "receipt": _build_yookassa_receipt(item, amount_rub, customer_email),
         "description": f"SnapEat: {item['title']} ({amount_rub:.2f} RUB)",
         "metadata": {
             "user_id": str(user["id"]), "item_id": r.item_id,
