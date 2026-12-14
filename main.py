@@ -752,12 +752,20 @@ def init_db():
             request_id TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'processing',
             response_json TEXT,
+            quota_source TEXT NOT NULL DEFAULT '',
+            quota_period TEXT NOT NULL DEFAULT '',
+            lease_until BIGINT NOT NULL DEFAULT 0,
+            attempts INT NOT NULL DEFAULT 0,
             created_at BIGINT NOT NULL,
             updated_at BIGINT NOT NULL,
             PRIMARY KEY(uid, request_id)
         )
         """
     )
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS quota_source TEXT NOT NULL DEFAULT ''")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS quota_period TEXT NOT NULL DEFAULT ''")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS lease_until BIGINT NOT NULL DEFAULT 0")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
     run(
         """
@@ -5640,46 +5648,106 @@ class AIReq(BaseModel):
     request_id: str = Field("", max_length=64)
 
 
-def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
-    """Claim an idempotency key or return a previously completed response."""
+def _claim_ai_request_with_quota(
+    uid: int, request_id: str, daily_limit: int, pro_limit: int, monthly_cap: int,
+    lease_seconds: int = 600,
+) -> tuple[str, dict | None, str, str]:
+    """Atomically claim an AI idempotency key and reserve quota exactly once."""
     now_ts = int(time.time())
+    cur_month = _current_month_str()
+    today_str = _today_moscow_str()
 
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at) "
-                    "VALUES(?,?,'processing',?,?) ON CONFLICT(uid,request_id) DO NOTHING"
+                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at,lease_until,attempts) "
+                    "VALUES(?,?,'processing',?,?,?,1) ON CONFLICT(uid,request_id) DO NOTHING"
                 ),
-                (int(uid), request_id, now_ts, now_ts),
+                (int(uid), request_id, now_ts, now_ts, now_ts + lease_seconds),
             )
-            if cur.rowcount:
-                return "claimed", None
+            created = cur.rowcount == 1
+            if not created:
+                cur.execute(
+                    _pg_sql(
+                        "SELECT status,response_json,quota_source,quota_period,lease_until "
+                        "FROM ai_requests WHERE uid=? AND request_id=? FOR UPDATE"
+                    ),
+                    (int(uid), request_id),
+                )
+                request_row = cur.fetchone()
+                if not request_row:
+                    return "retry", None, "", ""
+                if request_row["status"] == "completed" and request_row.get("response_json"):
+                    try:
+                        return "completed", json.loads(request_row["response_json"]), "", ""
+                    except Exception:
+                        pass
+                if int(request_row.get("lease_until") or 0) > now_ts:
+                    return "processing", None, "", ""
+                cur.execute(
+                    _pg_sql(
+                        "UPDATE ai_requests SET status='processing',lease_until=?,"
+                        "attempts=attempts+1,updated_at=? WHERE uid=? AND request_id=?"
+                    ),
+                    (now_ts + lease_seconds, now_ts, int(uid), request_id),
+                )
+                existing_source = str(request_row.get("quota_source") or "")
+                existing_period = str(request_row.get("quota_period") or "")
+                if existing_source:
+                    return "claimed", None, existing_source, existing_period
+
             cur.execute(
                 _pg_sql(
-                    "SELECT status,response_json,updated_at FROM ai_requests "
-                    "WHERE uid=? AND request_id=? FOR UPDATE"
+                    "SELECT pro_until,trial_month,trial_used,ai_day,ai_n,pro_month,pro_month_used,"
+                    "extra_ai_credits,is_blocked,free_ai_limit_override,pro_ai_limit_override "
+                    "FROM users WHERE id=? FOR UPDATE"
                 ),
-                (int(uid), request_id),
+                (int(uid),),
             )
-            row = cur.fetchone()
-            if not row:
-                return "claimed", None
-            if row["status"] == "completed" and row["response_json"]:
-                try:
-                    return "completed", json.loads(row["response_json"])
-                except Exception:
-                    pass
-            if row["status"] == "processing" and now_ts - int(row["updated_at"] or 0) < 600:
-                return "processing", None
+            user_row = cur.fetchone()
+            if not user_row or int(user_row.get("is_blocked") or 0) == 1:
+                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
+                return "no_quota", None, "", ""
+
+            free_override = int(user_row.get("free_ai_limit_override") if user_row.get("free_ai_limit_override") is not None else -1)
+            pro_override = int(user_row.get("pro_ai_limit_override") if user_row.get("pro_ai_limit_override") is not None else -1)
+            free_cap = max(0, free_override if free_override >= 0 else daily_limit)
+            pro_cap = max(0, pro_override if pro_override >= 0 else pro_limit)
+            is_pro = int(user_row.get("pro_until") or 0) > now_ts
+            trial_used = int(user_row.get("trial_used") or 0) if str(user_row.get("trial_month") or "") == cur_month else 0
+            ai_used = int(user_row.get("ai_n") or 0) if str(user_row.get("ai_day") or "") == today_str else 0
+            pro_month_used = int(user_row.get("pro_month_used") or 0) if str(user_row.get("pro_month") or "") == cur_month else 0
+            extra = int(user_row.get("extra_ai_credits") or 0)
+            source = ""
+            period = f"{cur_month}|{today_str}"
+            if is_pro and ai_used < pro_cap and pro_month_used < monthly_cap:
+                source = "pro"
+                cur.execute(
+                    _pg_sql("UPDATE users SET ai_day=?,ai_n=?,pro_month=?,pro_month_used=? WHERE id=?"),
+                    (today_str, ai_used + 1, cur_month, pro_month_used + 1, uid),
+                )
+            elif not is_pro and trial_used < free_cap:
+                source = "trial"
+                cur.execute(
+                    _pg_sql("UPDATE users SET trial_month=?,trial_used=?,ai_day=?,ai_n=? WHERE id=?"),
+                    (cur_month, trial_used + 1, today_str, ai_used + 1, uid),
+                )
+            elif extra > 0:
+                source = "extra"
+                period = cur_month
+                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=? WHERE id=?"), (extra - 1, uid))
+            else:
+                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
+                return "no_quota", None, "", ""
             cur.execute(
                 _pg_sql(
-                    "UPDATE ai_requests SET status='processing',response_json=NULL,updated_at=? "
+                    "UPDATE ai_requests SET quota_source=?,quota_period=?,updated_at=?,lease_until=? "
                     "WHERE uid=? AND request_id=?"
                 ),
-                (now_ts, int(uid), request_id),
+                (source, period, now_ts, now_ts + lease_seconds, uid, request_id),
             )
-            return "claimed", None
+            return "claimed", None, source, period
 
     return _run_in_conn(_op)
 
@@ -5687,18 +5755,53 @@ def _claim_ai_request(uid: int, request_id: str) -> tuple[str, dict | None]:
 def _finish_ai_request(uid: int, request_id: str, response: dict) -> None:
     now_ts = int(time.time())
     payload = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
-    run_rc(
-        "UPDATE ai_requests SET status='completed',response_json=?,updated_at=? "
-        "WHERE uid=? AND request_id=?",
+    updated = run_rc(
+        "UPDATE ai_requests SET status='completed',response_json=?,lease_until=0,updated_at=? "
+        "WHERE uid=? AND request_id=? AND status='processing'",
         (payload, now_ts, int(uid), request_id),
     )
+    if updated != 1:
+        raise RuntimeError("AI request completion could not be committed")
 
 
-def _release_ai_request(uid: int, request_id: str) -> None:
-    run_rc(
-        "DELETE FROM ai_requests WHERE uid=? AND request_id=? AND status='processing'",
-        (int(uid), request_id),
-    )
+def _fail_ai_request_and_refund(uid: int, request_id: str) -> None:
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "SELECT quota_source,quota_period FROM ai_requests "
+                    "WHERE uid=? AND request_id=? AND status='processing' FOR UPDATE"
+                ),
+                (int(uid), request_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return
+            source = str(row.get("quota_source") or "")
+            parts = str(row.get("quota_period") or "").split("|", 1)
+            month_key = parts[0] if parts else ""
+            consumed_day = parts[1] if len(parts) > 1 else ""
+            if source in ("pro", "trial"):
+                if consumed_day:
+                    cur.execute(
+                        _pg_sql("UPDATE users SET ai_n=GREATEST(COALESCE(ai_n,0)-1,0) WHERE id=? AND ai_day=?"),
+                        (uid, consumed_day),
+                    )
+                if month_key:
+                    col = "pro_month_used" if source == "pro" else "trial_used"
+                    month_col = "pro_month" if source == "pro" else "trial_month"
+                    cur.execute(
+                        _pg_sql(f"UPDATE users SET {col}=GREATEST(COALESCE({col},0)-1,0) WHERE id=? AND {month_col}=?"),
+                        (uid, month_key),
+                    )
+            elif source == "extra":
+                cur.execute(
+                    _pg_sql("UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+1 WHERE id=?"),
+                    (uid,),
+                )
+            cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
+    _run_in_conn(_op)
 
 
 @app.post("/api/ai")
@@ -5718,40 +5821,42 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     # Compatibility with already-open Mini App sessions running an older frontend.
     if not request_id:
         request_id = uuid.uuid4().hex
-    claim, cached_response = await asyncio.to_thread(_claim_ai_request, u["id"], request_id)
+    claim, cached_response, source, period_month = await asyncio.to_thread(
+        _claim_ai_request_with_quota,
+        u["id"],
+        request_id,
+        _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
+        _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+    )
     if claim == "completed" and cached_response is not None:
         return cached_response
     if claim == "processing":
         raise HTTPException(409, "Этот запрос уже обрабатывается. Подождите несколько секунд.")
-
-    source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
-    if not source:
-        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
+    if claim == "no_quota":
         raise HTTPException(
             402,
             f"Пробный лимит ({FREE_MONTHLY_LIMIT} запросов в месяц) закончился. Оформите пакет или подписку либо напишите {SUPPORT_HANDLE}.",
         )
+    if claim != "claimed" or not source:
+        raise HTTPException(503, "Не удалось безопасно зарезервировать ИИ-запрос. Повторите попытку.")
     try:
         items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
     except BaseException:
-        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
+        await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
         raise
-    quota_refunded = False
     try:
         if not items:
-            await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-            quota_refunded = True
+            await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
+            updated_u = await asyncio.to_thread(get_user, u["id"])
+            return {"items": items, "source": source, "ai": ai_status(updated_u)}
         updated_u = await asyncio.to_thread(get_user, u["id"])
         response = {"items": items, "source": source, "ai": ai_status(updated_u)}
         await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
         return response
     except BaseException:
-        # If persistence fails after a successful provider response, release the
-        # reservation and quota so the client is not permanently locked out.
-        if not quota_refunded:
-            await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-        await asyncio.to_thread(_release_ai_request, u["id"], request_id)
+        # Keep the reservation and processing lease if completion cannot be persisted.
+        # A retry after lease expiry reuses the same quota reservation instead of charging twice.
         raise
 
 
