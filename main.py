@@ -690,6 +690,19 @@ def init_db():
     )
     run("CREATE INDEX IF NOT EXISTS ix_payment_orders_uid_status ON payment_orders(uid,status,created_at DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_payment_orders_payment_id ON payment_orders(payment_id)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS payment_refunds(
+            refund_id TEXT PRIMARY KEY,
+            payment_id TEXT NOT NULL,
+            amount_rub NUMERIC(12,2) NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'RUB',
+            status TEXT NOT NULL DEFAULT 'succeeded',
+            created_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_payment_refunds_payment_id ON payment_refunds(payment_id)")
 
     run(
         """
@@ -3844,6 +3857,30 @@ def credit_payment(
     return ok
 
 
+def _record_yookassa_refund(refund_id: str, payment_id: str, amount_rub: float) -> float:
+    """Idempotently record a provider-verified refund and return cumulative successful refunds."""
+    now_ts = int(time.time())
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "INSERT INTO payment_refunds(refund_id,payment_id,amount_rub,currency,status,created_at) "
+                    "VALUES(?,?,?,'RUB','succeeded',?) ON CONFLICT(refund_id) DO NOTHING"
+                ),
+                (refund_id, payment_id, Decimal(str(amount_rub)).quantize(Decimal("0.01")), now_ts),
+            )
+            cur.execute(
+                _pg_sql(
+                    "SELECT COALESCE(SUM(amount_rub),0) AS total FROM payment_refunds "
+                    "WHERE payment_id=? AND status='succeeded' AND currency='RUB'"
+                ),
+                (payment_id,),
+            )
+            row = cur.fetchone() or {}
+            return float(row.get("total") or 0)
+    return _run_in_conn(_op)
+
+
 def finalize_yookassa_refund(payment_id: str) -> bool:
     """Reverse remaining entitlement once a full YooKassa refund is verified."""
     charge_id = f"yk:{payment_id}"
@@ -4711,7 +4748,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Внутренняя ошибка сервера. Попробуйте ещё раз."})
 
 
-def _claim_telegram_update(update_id: int, lease_seconds: int = 180) -> str:
+def _claim_telegram_update(update_id: int, lease_seconds: int = 600) -> str:
     now_ts = int(time.time())
     def _op(conn):
         with conn.cursor() as cur:
@@ -4775,8 +4812,12 @@ async def webhook(secret: str, req: Request):
         return {"ok": False, "ignored": True}
     update_id = int(upd.update_id)
     claim = await asyncio.to_thread(_claim_telegram_update, update_id)
-    if claim in ("done", "processing"):
+    if claim == "done":
         return {"ok": True, "duplicate": True}
+    if claim == "processing":
+        # Do not acknowledge a concurrent in-flight delivery: Telegram must retry
+        # if the original worker disappears before it commits the update.
+        raise HTTPException(503, "Telegram update is already being processed")
     try:
         await dp.feed_update(bot, upd)
     except Exception:
@@ -6662,9 +6703,28 @@ async def yookassa_webhook(request: Request):
                 or not _money_matches(original.get("amount"), float(item["price_rub"]))):
             return {"ok": True, "ignored": True}
         if not _money_matches(refund.get("amount"), float(item["price_rub"])):
-            await adb_log("WARNING", "yookassa_partial_refund_review", f"refund={refund_id}; payment={payment_id}", refund_uid)
+            refund_amount = refund.get("amount") or {}
+            try:
+                if str(refund_amount.get("currency") or "").upper() != "RUB":
+                    return {"ok": True, "ignored": True}
+                refund_value = float(Decimal(str(refund_amount.get("value"))).quantize(Decimal("0.01")))
+                if refund_value <= 0 or refund_value > float(item["price_rub"]):
+                    return {"ok": True, "ignored": True}
+            except (InvalidOperation, TypeError, ValueError):
+                return {"ok": True, "ignored": True}
+        else:
+            refund_value = float(item["price_rub"])
+        refunded_total = await asyncio.to_thread(
+            _record_yookassa_refund, refund_id, payment_id, refund_value
+        )
+        if refunded_total + 0.001 < float(item["price_rub"]):
+            await adb_log(
+                "WARNING", "yookassa_partial_refund_review",
+                f"refund={refund_id}; payment={payment_id}; total={refunded_total:.2f}",
+                refund_uid,
+            )
             await asyncio.to_thread(_update_yookassa_order_status, payment_id, "partial_refund_review")
-            return {"ok": True, "partial_refund_review": True}
+            return {"ok": True, "partial_refund_review": True, "refunded_total": refunded_total}
         # A refund event can race ahead of the payment.succeeded webhook. In that
         # case, persist the verified payment first, then reverse it in the same
         # idempotent ledger flow without sending a misleading purchase notification.
