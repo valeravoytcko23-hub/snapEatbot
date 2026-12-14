@@ -3316,6 +3316,52 @@ async def save_pending_chat_food_db(token: str, uid: int, day: str, meal: str, s
     )
 
 
+def add_pending_chat_food_to_entries(token: str, uid: int) -> dict | None:
+    """Consume a pending chat meal and insert every item in one database transaction."""
+    now_ms = int(time.time() * 1000)
+    now_ts = int(time.time())
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql(
+                    "DELETE FROM pending_chat_food WHERE token=? AND uid=? AND expires_at>=? "
+                    "RETURNING uid,day,meal,src,items_json,expires_at"
+                ),
+                (token, uid, now_ts),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            try:
+                items = json.loads(row["items_json"] or "[]")
+            except Exception as exc:
+                raise ValueError("Invalid pending meal payload") from exc
+            if not isinstance(items, list) or not items:
+                raise ValueError("Pending meal contains no items")
+            for index, item in enumerate(items):
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid pending meal item")
+                cur.execute(
+                    _pg_sql(
+                        "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+                    ),
+                    (
+                        int(row["uid"]), row["day"], str(item.get("name") or "Еда")[:160],
+                        float(item.get("grams") or 0), float(item.get("kcal") or 0),
+                        float(item.get("p") or 0), float(item.get("f") or 0),
+                        float(item.get("c") or 0), str(row["src"] or "bot_chat"),
+                        now_ms + index, str(row["meal"] or "snack"),
+                    ),
+                )
+            result = dict(row)
+            result["items"] = items
+            return result
+
+    return _run_in_conn(_op)
+
+
 async def pop_pending_chat_food_db(token: str, uid: int) -> dict | None:
     now_ts = int(time.time())
     rows = await arun(
@@ -3823,7 +3869,7 @@ async def on_start(m: Message):
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
 
 📸 Фотографируй еду или этикетки, пиши текстом, отправляй голос или фото прямо сюда — я посчитаю КБЖУ и предложу добавить в дневник.
-🔒 Все ваши данные строго конфиденциальны: фотографии и записи еды никуда не передаются и остаются только у вас.
+🔒 Для анализа фото, текста и голосовых сообщений данные могут передаваться внешним AI-провайдерам через серверный сервис. Записи дневника сохраняются в базе SnapEat для работы приложения. Не отправляйте чувствительную информацию.
 Бесплатный пробный лимит — <b>{FREE_MONTHLY_LIMIT} ИИ-запросов в месяц</b> и <b>{FREE_MEALPLAN_LIMIT} бесплатный рацион</b>.{chan_line}
 💬 Вопросы и оплата: {SUPPORT_HANDLE}{bonus_txt}""",
         parse_mode="HTML",
@@ -4112,27 +4158,15 @@ async def _handle_chat_food_query(
 @dp.callback_query(F.data.startswith("addfood:"))
 async def on_addfood_cb(cb: CallbackQuery):
     token = cb.data.split(":", 1)[1]
-    rec = await pop_pending_chat_food_db(token, cb.from_user.id)
+    try:
+        rec = await asyncio.to_thread(add_pending_chat_food_to_entries, token, cb.from_user.id)
+    except Exception as exc:
+        log.error("Atomic chat meal save failed: %s", _err(exc))
+        await cb.answer("Не удалось сохранить приём пищи. Попробуйте ещё раз.", show_alert=True)
+        return
     if not rec or not rec.get("items"):
         await cb.answer("Предложение устарело", show_alert=True)
         return
-    for i, it in enumerate(rec["items"]):
-        await arun(
-            "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                rec["uid"],
-                rec["day"],
-                it["name"],
-                it["grams"],
-                it["kcal"],
-                it["p"],
-                it["f"],
-                it["c"],
-                rec.get("src") or "bot_chat",
-                int(time.time() * 1000) + i,
-                rec["meal"],
-            ),
-        )
     _invalidate_gamification_cache(int(cb.from_user.id))
     await cb.answer("Добавлено в дневник!")
     try:
