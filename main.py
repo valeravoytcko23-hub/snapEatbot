@@ -4840,7 +4840,7 @@ def _enqueue_telegram_update(update_id: int, payload_json: str) -> str:
                     (payload_json, now_ts, int(update_id)),
                 )
                 return "queued"
-            return str(row["status"] or "queued")
+            return "duplicate"
     return _run_in_conn(_op)
 
 
@@ -4929,7 +4929,7 @@ async def webhook(secret: str, req: Request):
         log.warning("Invalid Telegram webhook payload: %s", _err(e))
         return {"ok": False, "ignored": True}
     queue_state = await asyncio.to_thread(_enqueue_telegram_update, update_id, payload_json)
-    return {"ok": True, "queued": queue_state == "queued", "duplicate": queue_state in ("done", "processing", "queued")}
+    return {"ok": True, "queued": queue_state == "queued", "duplicate": queue_state in ("done", "duplicate")}
 
 
 @app.get("/api/analytics")
