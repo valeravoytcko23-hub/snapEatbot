@@ -3449,6 +3449,25 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
     _run_in_conn(_op)
 
 
+def _weighted_billing_status(billing: dict) -> int:
+    return 503 if str((billing or {}).get("reason") or "") == "provider_pricing_not_configured" else 402
+
+
+def _weighted_billing_message(billing: dict, fallback: str) -> str:
+    reason = str((billing or {}).get("reason") or "")
+    if reason == "provider_pricing_not_configured":
+        return "AI временно недоступен: администратор ещё не настроил тарифы AI-провайдера. Попробуйте позже."
+    if reason == "global_spend_limit":
+        return "AI временно приостановлен: достигнут общий лимит расходов. Базовый дневник и ручные записи доступны."
+    if reason == "user_spend_limit":
+        return "Достигнут лимит AI-бюджета на ваш период. Базовый дневник и ручные записи остаются доступны."
+    if reason == "daily_limit":
+        return "Дневной лимит AI-кредитов исчерпан. Попробуйте завтра или продолжайте вести дневник вручную."
+    if reason == "photo_limit":
+        return "Лимит AI-фото на этот месяц исчерпан. Можно добавить еду вручную или продолжить с текстом."
+    return fallback
+
+
 def _weighted_ai_status(uid: int) -> dict:
     now_ts = int(time.time())
     user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
@@ -4719,7 +4738,7 @@ async def _handle_chat_food_query(
         )
     if not billing.get("ok"):
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
-        await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
+        await m.answer(_weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO."))
         return
     try:
         items = await _await_billed_ai(billing_request_id, billing.get("feature") or food_feature(text_query, image_data_url, False), billing.get("tier", "free"), ask_ai(text_query, image_data_url, label_mode=False))
@@ -4807,7 +4826,7 @@ async def on_voice_msg(m: Message):
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_voice")
     if not billing.get("ok"):
         await asyncio.to_thread(refund_ai_quota, uid, legacy_source, legacy_period)
-        await m.answer("Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO.")
+        await m.answer(_weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO."))
         return
     try:
         file_info = await bot.get_file(m.voice.file_id)
@@ -5323,7 +5342,7 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "analytics_insight")
     if not billing.get("ok"):
         await asyncio.to_thread(refund_ai_quota, tu["id"], source, period_month)
-        raise HTTPException(402, "Для AI-выводов нужен 1 кредит. Продолжайте пользоваться базовой статистикой или оформите PRO.")
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-выводов нужен 1 кредит. Продолжайте пользоваться базовой статистикой или оформите PRO."))
     schema = {"type": "OBJECT", "required": ["summary", "observations", "next_steps"], "properties": {"summary": {"type": "STRING"}, "observations": {"type": "ARRAY", "items": {"type": "STRING"}}, "next_steps": {"type": "ARRAY", "items": {"type": "STRING"}}}}
     prompt = ("Проанализируй только эти агрегированные данные дневника питания и веса за 90 дней. На русском, доброжелательно, без стыда, диагнозов и медицинских обещаний. Не делай выводов о днях без записей. Если данных мало — честно скажи. Дай 2-4 наблюдения и 1-3 реалистичных следующих шага. Не рекомендуй голодание или резкое ограничение калорий. Верни JSON. Данные: " + json.dumps(context, ensure_ascii=False))
     try:
@@ -6184,7 +6203,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), request_id, feature)
     if not billing.get("ok"):
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
-        raise HTTPException(402, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO.")
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO."))
     try:
         items = await _await_billed_ai(request_id, feature, billing["tier"], ask_ai(r.text, r.image, label_mode=r.label_mode))
     except BaseException:
@@ -6237,7 +6256,7 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "coach")
     if not billing.get("ok"):
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
-        raise HTTPException(402, "Лимит AI-кредитов исчерпан. Оформите PRO или продолжайте вести дневник вручную.")
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Оформите PRO или продолжайте вести дневник вручную."))
     schema = {"type": "OBJECT", "required": ["title", "message", "action", "cta"], "properties": {
         "title": {"type": "STRING"}, "message": {"type": "STRING"},
         "action": {"type": "STRING"}, "cta": {"type": "STRING"}}}
@@ -6498,7 +6517,7 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "meal_alternative")
     if not billing.get("ok"):
-        raise HTTPException(402, "Для AI-замены блюда нужны дополнительные кредиты или PRO.")
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-замены блюда нужны дополнительные кредиты или PRO."))
     try:
         raw = await _await_billed_ai(billing_request_id, "meal_alternative", billing["tier"], _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800))
     except BaseException:
@@ -6759,7 +6778,7 @@ async def meal_plan_ingredient_alternatives(plan_id: str, r: IngredientAlternati
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "ingredient_alternative")
     if not billing.get("ok"):
-        raise HTTPException(402, "Для AI-замены ингредиента нужны дополнительные кредиты или PRO.")
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-замены ингредиента нужны дополнительные кредиты или PRO."))
     try:
         raw = await _await_billed_ai(billing_request_id, "ingredient_alternative", billing["tier"], _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900))
     except BaseException:
@@ -6817,7 +6836,7 @@ async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data
     billing_request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "prep_plan")
     if not billing.get("ok"):
-        raise HTTPException(402, "Для AI-плана заготовок нужны дополнительные кредиты или PRO.")
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-плана заготовок нужны дополнительные кредиты или PRO."))
     try:
         raw = await _await_billed_ai(billing_request_id, "prep_plan", billing["tier"], _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600))
     except BaseException:
@@ -6899,7 +6918,7 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             )
             if not billing.get("ok"):
                 await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
-                raise HTTPException(402, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO.")
+                raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO."))
         if billing_request_id:
             plan_data = await _await_billed_ai(billing_request_id, "daily_mealplan", billing["tier"], ask_mealplan_ai(
                 rem, effective_prefs, user_ctx=mealplan_ctx, use_ai=use_paid_ai,
@@ -6979,7 +6998,7 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         )
         if not billing.get("ok"):
             await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
-            raise HTTPException(402, "Для AI-недельного меню нужно 10 кредитов. Оформите PRO или продолжайте вести дневник вручную.")
+            raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-недельного меню нужно 10 кредитов. Оформите PRO или продолжайте вести дневник вручную."))
     try:
         try:
             result = await _await_billed_ai(billing_request_id, "weekly_mealplan", "pro", ask_ai_weekly_plan(targets, clean_prefs, {
