@@ -3812,11 +3812,12 @@ def finalize_yookassa_refund(payment_id: str) -> bool:
                 _pg_sql("UPDATE payments SET status='refunded',refunded_at=? WHERE charge_id=? AND status='succeeded'"),
                 (now_ts, charge_id),
             )
+            payment_updated = cur.rowcount == 1
             cur.execute(
                 _pg_sql("UPDATE payment_orders SET status='refunded',updated_at=? WHERE payment_id=?"),
                 (now_ts, payment_id),
             )
-            return cur.rowcount == 1
+            return payment_updated
 
     ok = bool(_run_in_conn(_op))
     if ok:
