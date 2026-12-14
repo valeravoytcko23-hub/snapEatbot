@@ -82,6 +82,34 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("def _record_yookassa_refund(", source)
         self.assertIn("SUM(amount_rub)", source)
 
+    def test_diary_saves_use_persistent_idempotency_keys(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS entry_batches", source)
+        self.assertIn("ON CONFLICT(uid,request_id) DO NOTHING", source)
+        self.assertIn("request_id: str = Field(\"\", max_length=64)", source)
+        self.assertIn("snapeat_entry_request:", frontend)
+
+    def test_pro_trial_is_activation_gated_and_one_time(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS", source)
+        self.assertIn("pro_trial_used INT DEFAULT 0", source)
+        self.assertIn('@app.post("/api/pro/trial/start")', source)
+        self.assertIn("saved_meals < 2", source)
+        self.assertIn("paid_before", source)
+        self.assertIn("pro_trial_eligible", source)
+        self.assertIn("startProTrial()", frontend)
+
+    def test_conversion_funnel_events_are_recorded(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS conversion_events", source)
+        self.assertIn('@app.post("/api/analytics/events")', source)
+        self.assertIn('@app.get("/api/admin/conversion-funnel")', source)
+        self.assertIn('trackConversion("paywall_impression"', frontend)
+        self.assertIn('trackConversion("checkout_started"', frontend)
+
     def test_fallback_relay_client_signs_requests(self):
         source = (ROOT / "snapeat_relay_bridge.py").read_text(encoding="utf-8")
         for header in ("X-Relay-Timestamp", "X-Relay-Nonce", "X-Relay-Signature"):
