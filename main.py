@@ -3372,9 +3372,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                     1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
             else:  # a separately purchased meal-plan ticket covers credits, not provider spend
                 cur.execute(_pg_sql(
-                    "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_key=?,"
-                    "daily_operations_used=?,updated_at=? WHERE uid=? AND period_key=?"
-                ), (str(reserve_cost), day_key, daily_ops + 1, now_ts, int(uid), period_key))
+                    "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_credits_used=?,"
+                    "daily_key=?,daily_operations_used=?,updated_at=? WHERE uid=? AND period_key=?"
+                ), (str(reserve_cost), daily_used + credits, day_key, daily_ops + 1, now_ts, int(uid), period_key))
             cur.execute(_pg_sql(
                 "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserve_cost), now_ts, month_key))
