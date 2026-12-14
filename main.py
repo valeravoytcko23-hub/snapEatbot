@@ -655,6 +655,18 @@ def init_db():
     )
     run("CREATE INDEX IF NOT EXISTS ix_conversion_events_created ON conversion_events(created_at DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_conversion_events_name_created ON conversion_events(event_name,created_at DESC)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS user_attribution(
+            uid BIGINT PRIMARY KEY,
+            first_touch TEXT NOT NULL DEFAULT '',
+            last_touch TEXT NOT NULL DEFAULT '',
+            first_seen_at BIGINT NOT NULL,
+            last_seen_at BIGINT NOT NULL
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_user_attribution_first_touch ON user_attribution(first_touch)")
 
     run(
         """CREATE TABLE IF NOT EXISTS water(
@@ -4090,15 +4102,27 @@ async def _check_user_in_channel(uid: int) -> bool:
 @dp.message(CommandStart())
 async def on_start(m: Message):
     ref_id = None
+    campaign_payload = ""
     parts = (m.text or "").split(maxsplit=1)
-    if len(parts) > 1 and parts[1].startswith("ref_"):
+    start_payload = parts[1].strip()[:64] if len(parts) > 1 else ""
+    if start_payload.startswith("ref_"):
         try:
-            ref_id = int(parts[1][4:])
+            ref_id = int(start_payload[4:])
         except ValueError:
             pass
+    elif re.fullmatch(r"[A-Za-z0-9_-]{2,64}", start_payload):
+        campaign_payload = start_payload.lower()
     _, rewarded_ref_id = await asyncio.to_thread(
         get_user, m.from_user.id, m.from_user.full_name, ref_id, m.from_user.username or "", True
     )
+    if campaign_payload:
+        now_ts = int(time.time())
+        await arun(
+            "INSERT INTO user_attribution(uid,first_touch,last_touch,first_seen_at,last_seen_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET "
+            "last_touch=EXCLUDED.last_touch,last_seen_at=EXCLUDED.last_seen_at",
+            (int(m.from_user.id), campaign_payload, campaign_payload, now_ts, now_ts),
+        )
     if rewarded_ref_id:
         ref_u_rows = await arun("SELECT extra_ai_credits FROM users WHERE id=?", (rewarded_ref_id,))
         ref_bal = int((ref_u_rows[0] or {}).get("extra_ai_credits") or 5) if ref_u_rows else 5
@@ -4124,7 +4148,7 @@ async def on_start(m: Message):
     is_sub = await _check_user_in_channel(m.from_user.id)
     if is_sub:
         await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (m.from_user.id,))
-    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if ref_id else ""
+    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if rewarded_ref_id else ""
     chan_line = "" if is_sub else f'\n📢 Новости и обновления (по желанию): <a href="{CHANNEL_URL}">{CHANNEL_HANDLE}</a>'
     await m.answer(
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
@@ -7884,6 +7908,22 @@ async def track_conversion_event(r: ConversionEventReq, init_data: str = "", x_i
         ),
     )
     return {"ok": True}
+
+
+@app.get("/api/admin/acquisition")
+async def admin_acquisition(init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    rows = await arun(
+        "SELECT first_touch, COUNT(*) AS users FROM user_attribution "
+        "GROUP BY first_touch ORDER BY users DESC LIMIT 100"
+    )
+    return {
+        "campaigns": rows,
+        "examples": (
+            {key: f"https://t.me/{BOT_USERNAME}?start={key}" for key in ("tt_protein", "tt_breakfast", "tt_weight_loss", "tt_easy_dinner")}
+            if BOT_USERNAME else {}
+        ),
+    }
 
 
 @app.get("/api/admin/conversion-funnel")
