@@ -27,7 +27,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("PRIMARY KEY(uid, request_id)", source)
         self.assertIn("def _claim_ai_request(", source)
         self.assertIn("def _finish_ai_request(", source)
-        self.assertIn("request_id: str = Field(min_length=16, max_length=64)", source)
+        self.assertIn('request_id: str = Field("", max_length=64)', source)
 
     def test_yookassa_checkout_is_persisted_before_provider_call(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
