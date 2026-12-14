@@ -22,7 +22,12 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from safe_logging import install_access_log_redaction, redact_request_target
-from ai_cost_policy import mealplan_uses_ai
+from ai_billing import (
+    FREE_DAILY_OPERATIONS, FREE_MONTHLY_CREDITS, FREE_MONTHLY_PHOTO_OPERATIONS,
+    FREE_MONTHLY_SPEND_USD, GLOBAL_MONTHLY_SPEND_USD, PRO_DAILY_CREDITS,
+    PRO_PERIOD_CREDITS, PRO_PERIOD_SPEND_USD, food_feature, mealplan_uses_ai,
+    operation_credits, rolling_period,
+)
 from gamification import ACHIEVEMENTS, build_daily_tasks, level_for_xp, longest_streak
 from analytics import build_analytics
 
@@ -3190,6 +3195,176 @@ def _today_moscow_str() -> str:
 
 def _current_month_str() -> str:
     return _now_moscow().strftime("%Y-%m")
+
+
+def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str) -> dict:
+    """Atomically reserve weighted credits and conservative spend budget before a model call."""
+    credits = operation_credits(feature)
+    now_ts = int(time.time())
+    day_key = _today_moscow_str()
+    month_key = _current_month_str()
+    event_id = f"reserve:{int(uid)}:{request_id}"[:180]
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql(
+                "SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked FROM users WHERE id=? FOR UPDATE"
+            ), (int(uid),))
+            user = cur.fetchone()
+            if not user or int(user.get("is_blocked") or 0) == 1:
+                return {"ok": False, "reason": "blocked"}
+            existing = cur.execute(_pg_sql(
+                "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
+            ), (event_id,)).fetchone()
+            if existing:
+                try:
+                    meta = json.loads(existing.get("metadata_json") or "{}")
+                except Exception:
+                    meta = {}
+                return {"ok": True, "duplicate": True, **meta}
+            is_pro = int(user.get("pro_until") or 0) > now_ts
+            tier = "pro" if is_pro else "free"
+            anchor = int(user.get("pro_started_at") or 0) if is_pro else 0
+            if is_pro and not anchor:
+                anchor = now_ts
+                cur.execute(_pg_sql("UPDATE users SET pro_started_at=? WHERE id=? AND COALESCE(pro_started_at,0)=0"), (anchor, int(uid)))
+            start_ts, end_ts, period_key = rolling_period(now_ts, anchor if is_pro else None)
+            grant = PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS
+            spend_limit = PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_periods(uid,period_key,tier,starts_at,ends_at,credits_granted,spend_limit_usd,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,period_key) DO NOTHING"
+            ), (int(uid), period_key, tier, start_ts, end_ts, grant, str(spend_limit), now_ts, now_ts))
+            cur.execute(_pg_sql(
+                "SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,"
+                "photo_operations_used,daily_credits_used,daily_key,daily_operations_used "
+                "FROM ai_periods WHERE uid=? AND period_key=? FOR UPDATE"
+            ), (int(uid), period_key))
+            period = cur.fetchone()
+            if not period:
+                raise RuntimeError("AI billing period could not be created")
+            daily_used = int(period.get("daily_credits_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
+            daily_ops = int(period.get("daily_operations_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
+            photo_ops = int(period.get("photo_operations_used") or 0)
+            if not is_pro and daily_ops >= FREE_DAILY_OPERATIONS:
+                return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
+            if is_pro and daily_used + credits > PRO_DAILY_CREDITS:
+                return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
+            if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= FREE_MONTHLY_PHOTO_OPERATIONS:
+                return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
+            remaining = int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0)
+            source = "period"
+            if remaining < credits:
+                extra = int(user.get("extra_ai_credits") or 0)
+                if extra < credits:
+                    return {"ok": False, "reason": "credits_exhausted", "tier": tier, "period_key": period_key}
+                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (credits, int(uid)))
+                source = "extra"
+            unit_budget = Decimal(str(period.get("spend_limit_usd") or spend_limit)) / Decimal(max(1, grant))
+            reserve_cost = (unit_budget * Decimal(credits)).quantize(Decimal("0.000001"))
+            period_spend = Decimal(str(period.get("spend_actual_usd") or 0)) + Decimal(str(period.get("spend_reserved_usd") or 0))
+            if period_spend + reserve_cost > Decimal(str(period.get("spend_limit_usd") or spend_limit)):
+                return {"ok": False, "reason": "user_spend_limit", "tier": tier, "period_key": period_key}
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(month_key) DO NOTHING"
+            ), (month_key, str(GLOBAL_MONTHLY_SPEND_USD), now_ts))
+            cur.execute(_pg_sql(
+                "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=? FOR UPDATE"
+            ), (month_key,))
+            global_budget = cur.fetchone()
+            global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
+            if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
+                return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
+            if source == "period":
+                cur.execute(_pg_sql(
+                    "UPDATE ai_periods SET credits_used=credits_used+?,spend_reserved_usd=spend_reserved_usd+?,"
+                    "daily_credits_used=?,daily_key=?,daily_operations_used=?,"
+                    "photo_operations_used=photo_operations_used+?,updated_at=? WHERE uid=? AND period_key=?"
+                ), (credits, str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
+                    1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
+            else:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_credits_used=?,"
+                    "daily_key=?,daily_operations_used=?,photo_operations_used=photo_operations_used+?,updated_at=? "
+                    "WHERE uid=? AND period_key=?"
+                ), (str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
+                    1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
+            ), (str(reserve_cost), now_ts, month_key))
+            metadata = {"feature": feature, "tier": tier, "credits": credits, "source": source,
+                        "period_key": period_key, "month_key": month_key, "reserved_cost_usd": str(reserve_cost)}
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
+            ), (int(uid), event_id, period_key, "reserve:" + feature, -credits,
+                json.dumps(metadata, separators=(",", ":")), now_ts))
+            cur.execute(_pg_sql(
+                "UPDATE ai_requests SET feature=?,tier=?,credits_reserved=?,reserved_cost_usd=? "
+                "WHERE uid=? AND request_id=?"
+            ), (feature, tier, credits, str(reserve_cost), int(uid), request_id))
+            return {"ok": True, **metadata}
+    return _run_in_conn(_op)
+
+
+def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
+    """Convert a reservation into a conservative spend charge; never erase provider-attempt cost."""
+    now_ts = int(time.time())
+    reserve_event = f"reserve:{int(uid)}:{request_id}"[:180]
+    settle_event = f"settle:{int(uid)}:{request_id}"[:180]
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=? FOR UPDATE"), (reserve_event,))
+            row = cur.fetchone()
+            if not row:
+                return
+            cur.execute(_pg_sql("SELECT id FROM ai_credit_ledger WHERE event_id=?"), (settle_event,))
+            if cur.fetchone():
+                return
+            meta = json.loads(row.get("metadata_json") or "{}")
+            cost = Decimal(str(meta.get("reserved_cost_usd") or 0))
+            period_key = str(meta.get("period_key") or "")
+            month_key = str(meta.get("month_key") or _current_month_str())
+            cur.execute(_pg_sql(
+                "UPDATE ai_periods SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE uid=? AND period_key=?"
+            ), (str(cost), str(cost), now_ts, int(uid), period_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE month_key=?"
+            ), (str(cost), str(cost), now_ts, month_key))
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
+                "VALUES(?,?,?,?,0,?,?) ON CONFLICT(event_id) DO NOTHING"
+            ), (int(uid), settle_event, period_key, "settle", json.dumps(meta, separators=(",", ":")), now_ts))
+            cur.execute(_pg_sql(
+                "UPDATE ai_requests SET actual_cost_usd=?,settled_at=? WHERE uid=? AND request_id=?"
+            ), (str(cost), now_ts, int(uid), request_id))
+    _run_in_conn(_op)
+
+
+def _weighted_ai_status(uid: int) -> dict:
+    now_ts = int(time.time())
+    user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
+    if not user:
+        return {}
+    is_pro = int(user[0].get("pro_until") or 0) > now_ts
+    start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
+    rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
+    if not rows:
+        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
+                "credits_used": 0, "credits_remaining": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
+                "credits_period_ends_at": end_ts}
+    row = rows[0]
+    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
+            "credits_used": int(row.get("credits_used") or 0),
+            "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
+            "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
+            "credits_photo_used": int(row.get("photo_operations_used") or 0),
+            "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
+            "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
+            "ai_budget_charged_usd": float(row.get("spend_actual_usd") or 0)}
 
 
 def ai_status(u):
