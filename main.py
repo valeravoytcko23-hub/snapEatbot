@@ -22,7 +22,12 @@ import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from safe_logging import install_access_log_redaction, redact_request_target
-from ai_cost_policy import mealplan_uses_ai
+from ai_billing import (
+    FREE_DAILY_OPERATIONS, FREE_MONTHLY_CREDITS, FREE_MONTHLY_PHOTO_OPERATIONS,
+    FREE_MONTHLY_SPEND_USD, GLOBAL_MONTHLY_SPEND_USD, PRO_DAILY_CREDITS,
+    PRO_PERIOD_CREDITS, PRO_PERIOD_SPEND_USD, food_feature, mealplan_uses_ai,
+    operation_credits, rolling_period,
+)
 from gamification import ACHIEVEMENTS, build_daily_tasks, level_for_xp, longest_streak
 from analytics import build_analytics
 
@@ -207,8 +212,8 @@ CATALOG = {
         "price_stars": 50,
         "price": 50,
         "price_rub": 99,
-        "title": "Пакет 10 запросов",
-        "desc": "+10 ИИ-запросов на баланс. Не сгорают в конце месяца.",
+        "title": "Пакет 10 AI-кредитов",
+        "desc": "+10 взвешенных AI-кредитов на баланс. Не сгорают в конце месяца.",
     },
     "pack_30": {
         "kind": "pack",
@@ -217,8 +222,8 @@ CATALOG = {
         "price": 115,
         "price_rub": 229,
         "badge": "Популярный",
-        "title": "Пакет 30 запросов",
-        "desc": "+30 ИИ-запросов на баланс. Не сгорают в конце месяца.",
+        "title": "Пакет 30 AI-кредитов",
+        "desc": "+30 взвешенных AI-кредитов на баланс. Не сгорают в конце месяца.",
     },
     "sub_30d": {
         "kind": "pro",
@@ -226,13 +231,13 @@ CATALOG = {
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "price_stars": 150,
         "price": 150,
-        "price_rub": 299,
+        "price_rub": 300,
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
-            f"Подписка на 30 дней: до {PRO_MONTHLY_REQUEST_CAP} ИИ-запросов в месяц "
-            f"(не более {PRO_LIMIT} в день), безлимитный ИИ-рацион, "
-            "график веса, быстрый повтор приёмов пищи и аналитика."
+            "Подписка на 30 дней: 100 взвешенных AI-кредитов, до 10 кредитов в сутки. "
+            "AI-анализ еды, дневные и недельные рационы, замены блюд и ингредиентов, "
+            "план заготовок, AI-коуч и расширенная аналитика."
         ),
     },
     "mealplan_1": {
@@ -242,7 +247,7 @@ CATALOG = {
         "price": 35,
         "price_rub": 69,
         "title": "ИИ-рацион под остаток КБЖУ",
-        "desc": "Разовая генерация персонального меню под ваши цели, тренировки и пожелания. В Pro — безлимитно!",
+        "desc": "Разовая генерация персонального меню под ваши цели, тренировки и пожелания. В Pro — в рамках доступных AI-кредитов.",
     },
 }
 CATALOG_LIST = [{"id": k, **v} for k, v in CATALOG.items()]
@@ -290,6 +295,9 @@ _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
 _ADMIN_RUNTIME_SETTINGS = {}
 _current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
+_current_ai_request_id = ContextVar("snapeat_ai_request_id", default="")
+_current_ai_feature = ContextVar("snapeat_ai_feature", default="unknown")
+_current_ai_tier = ContextVar("snapeat_ai_tier", default="unknown")
 _ADMIN_RUNTIME_SETTINGS_LOCK = threading.Lock()
 _ADMIN_SETTING_DEFAULTS = {
     "free_monthly_limit": FREE_MONTHLY_LIMIT,
@@ -926,6 +934,54 @@ def init_db():
     run("ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_ts ON ai_usage(ts DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_ai_usage_uid_ts ON ai_usage(uid, ts DESC)")
+
+    # Weighted AI billing schema. Keep startup migration idempotent so a deploy
+    # cannot start the new billing code against a database missing its tables.
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_started_at BIGINT NOT NULL DEFAULT 0")
+    run("""CREATE TABLE IF NOT EXISTS ai_periods(
+        uid BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        period_key TEXT NOT NULL, tier TEXT NOT NULL CHECK(tier IN ('free','pro')),
+        starts_at BIGINT NOT NULL, ends_at BIGINT NOT NULL,
+        credits_granted INTEGER NOT NULL CHECK(credits_granted>=0),
+        credits_used INTEGER NOT NULL DEFAULT 0 CHECK(credits_used>=0),
+        spend_limit_usd NUMERIC(12,6) NOT NULL DEFAULT 0 CHECK(spend_limit_usd>=0),
+        spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0 CHECK(spend_reserved_usd>=0),
+        spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0 CHECK(spend_actual_usd>=0),
+        photo_operations_used INTEGER NOT NULL DEFAULT 0,
+        daily_credits_used INTEGER NOT NULL DEFAULT 0, daily_key TEXT NOT NULL DEFAULT '',
+        daily_operations_used INTEGER NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+        PRIMARY KEY(uid,period_key), CHECK(credits_used<=credits_granted)
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_periods_ends_at ON ai_periods(ends_at)")
+    run("""CREATE TABLE IF NOT EXISTS ai_credit_ledger(
+        id BIGSERIAL PRIMARY KEY, uid BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL UNIQUE, period_key TEXT NOT NULL, operation TEXT NOT NULL,
+        credits_delta INTEGER NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at BIGINT NOT NULL
+    )""")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_credit_ledger_uid_period ON ai_credit_ledger(uid,period_key,created_at DESC)")
+    run("""CREATE TABLE IF NOT EXISTS ai_global_budget(
+        month_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
+        spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
+        spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
+    )""")
+    for statement in (
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS feature TEXT NOT NULL DEFAULT 'food_text'",
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS tier TEXT NOT NULL DEFAULT 'free'",
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS credits_reserved INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS reserved_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0",
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS actual_cost_usd NUMERIC(12,6) NOT NULL DEFAULT 0",
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS cache_hit BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS settled_at BIGINT",
+        "ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS request_id TEXT",
+        "ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS feature TEXT NOT NULL DEFAULT 'unknown'",
+        "ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS tier TEXT NOT NULL DEFAULT 'unknown'",
+        "ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS cost_source TEXT NOT NULL DEFAULT 'unpriced'",
+        "ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS billable BOOLEAN NOT NULL DEFAULT TRUE",
+    ):
+        run(statement)
+    run("CREATE INDEX IF NOT EXISTS ix_ai_usage_request_id ON ai_usage(request_id)")
 
     # User-owned meal plans: drafts never replace the active plan until confirmed.
     run("""CREATE TABLE IF NOT EXISTS meal_plans(
@@ -1710,6 +1766,26 @@ def _normalize_relay_ask_url(url: str) -> str:
     return clean_url + "/v1/ask"
 
 
+@asynccontextmanager
+async def _ai_billing_context(request_id: str, feature: str, tier: str):
+    tokens = (
+        _current_ai_request_id.set(str(request_id or "")),
+        _current_ai_feature.set(str(feature or "unknown")),
+        _current_ai_tier.set(str(tier or "unknown")),
+    )
+    try:
+        yield
+    finally:
+        _current_ai_tier.reset(tokens[2])
+        _current_ai_feature.reset(tokens[1])
+        _current_ai_request_id.reset(tokens[0])
+
+
+async def _await_billed_ai(request_id: str, feature: str, tier: str, awaitable):
+    async with _ai_billing_context(request_id, feature, tier):
+        return await awaitable
+
+
 async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_ms: int, success: bool = True, provider: str = "AI"):
     """Best-effort per-user token and estimated-cost telemetry."""
     usage = usage or {}
@@ -1718,24 +1794,25 @@ async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_m
     input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
     output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
     estimated_cost = (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
+    request_id = str(_current_ai_request_id.get() or "")[:64]
+    feature = str(_current_ai_feature.get() or "unknown")[:48]
+    tier = str(_current_ai_tier.get() or "unknown")[:16]
+    cost_source = "configured_rates" if input_rate > 0 and output_rate > 0 else "unpriced"
     values = (
         int(time.time()), str(task or "other")[:24], str(provider or "AI")[:40], str(model or "")[:120],
         prompt_tokens, completion_tokens, max(0, int(usage.get("total_tokens") or 0)),
         max(0, min(600000, int(duration_ms or 0))), 1 if success else 0,
         max(0, int(_current_ai_uid.get() or 0)), float(estimated_cost),
+        request_id or None, feature, tier, cost_source, bool(request_id),
     )
-
-    async def _write():
-        try:
-            await arun(
-                "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success,uid,estimated_cost_usd) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                values,
-            )
-        except Exception as exc:
-            log.warning("AI usage telemetry skipped: %s", _err(exc))
-
-    asyncio.create_task(_write(), name="snapeat-ai-usage")
+    try:
+        await arun(
+            "INSERT INTO ai_usage(ts,task,provider,model,prompt_tokens,completion_tokens,total_tokens,duration_ms,success,uid,estimated_cost_usd,request_id,feature,tier,cost_source,billable) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            values,
+        )
+    except Exception as exc:
+        log.warning("AI usage telemetry skipped: %s", _err(exc))
 
 
 async def _call_relay_ask(
@@ -2573,16 +2650,20 @@ def _local_food_fallback(text: str) -> list[dict]:
     return items
 
 
+def _food_ai_cache_key(text: str, prepared_img, label_mode: bool = False) -> str:
+    img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
+    norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
+    norm_q = re.sub(r"\s+", " ", norm_q).strip()
+    return f"food:{int(label_mode)}:{img_hash}:{norm_q}"
+
+
 async def ask_ai(text: str, image: str, label_mode: bool = False):
     if not _get_admin_bool_setting("ai_enabled", True):
         raise HTTPException(503, "AI-функции временно отключены администратором.")
     if image and not _get_admin_bool_setting("vision_enabled", True):
         raise HTTPException(503, "Распознавание изображений временно отключено.")
     prepared_img = split_image(image) if image else None
-    img_hash = hashlib.sha256(prepared_img[1].encode()).hexdigest()[:16] if prepared_img else ""
-    norm_q = re.sub(r"\b(сегодня|вчера|утром|вечером|на завтрак|на обед|на ужин|на перекус|съел|съела|поел|поела|выпил|выпила)\b", " ", (text or "").lower())
-    norm_q = re.sub(r"\s+", " ", norm_q).strip()
-    cache_key = f"food:{int(label_mode)}:{img_hash}:{norm_q}"
+    cache_key = _food_ai_cache_key(text, prepared_img, label_mode)
     cached = _cache_get(cache_key)
     if cached is not None:
         return [dict(x) for x in cached]
@@ -3192,6 +3273,221 @@ def _current_month_str() -> str:
     return _now_moscow().strftime("%Y-%m")
 
 
+def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge_credits: bool = True) -> dict:
+    """Atomically reserve weighted credits and conservative spend budget before a model call."""
+    credits = operation_credits(feature)
+    # No provider call is allowed until real per-token prices are configured.
+    # Zero/default rates must never be treated as free AI.
+    input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
+    output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
+    if input_rate <= 0 or output_rate <= 0:
+        return {"ok": False, "reason": "provider_pricing_not_configured"}
+    now_ts = int(time.time())
+    day_key = _today_moscow_str()
+    month_key = _current_month_str()
+    event_id = f"reserve:{int(uid)}:{request_id}"[:180]
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql(
+                "SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked FROM users WHERE id=? FOR UPDATE"
+            ), (int(uid),))
+            user = cur.fetchone()
+            if not user or int(user.get("is_blocked") or 0) == 1:
+                return {"ok": False, "reason": "blocked"}
+            existing = cur.execute(_pg_sql(
+                "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
+            ), (event_id,)).fetchone()
+            if existing:
+                try:
+                    meta = json.loads(existing.get("metadata_json") or "{}")
+                except Exception:
+                    meta = {}
+                return {"ok": True, "duplicate": True, **meta}
+            is_pro = int(user.get("pro_until") or 0) > now_ts
+            tier = "pro" if is_pro else "free"
+            anchor = int(user.get("pro_started_at") or 0) if is_pro else 0
+            if is_pro and not anchor:
+                anchor = now_ts
+                cur.execute(_pg_sql("UPDATE users SET pro_started_at=? WHERE id=? AND COALESCE(pro_started_at,0)=0"), (anchor, int(uid)))
+            start_ts, end_ts, period_key = rolling_period(now_ts, anchor if is_pro else None)
+            grant = PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS
+            spend_limit = PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_periods(uid,period_key,tier,starts_at,ends_at,credits_granted,spend_limit_usd,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,period_key) DO NOTHING"
+            ), (int(uid), period_key, tier, start_ts, end_ts, grant, str(spend_limit), now_ts, now_ts))
+            cur.execute(_pg_sql(
+                "SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,"
+                "photo_operations_used,daily_credits_used,daily_key,daily_operations_used "
+                "FROM ai_periods WHERE uid=? AND period_key=? FOR UPDATE"
+            ), (int(uid), period_key))
+            period = cur.fetchone()
+            if not period:
+                raise RuntimeError("AI billing period could not be created")
+            daily_used = int(period.get("daily_credits_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
+            daily_ops = int(period.get("daily_operations_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
+            photo_ops = int(period.get("photo_operations_used") or 0)
+            if not is_pro and daily_ops >= FREE_DAILY_OPERATIONS:
+                return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
+            if is_pro and daily_used + credits > PRO_DAILY_CREDITS:
+                return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
+            if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= FREE_MONTHLY_PHOTO_OPERATIONS:
+                return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
+            remaining = max(0, int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0))
+            source = "ticket" if not charge_credits else "period"
+            extra = int(user.get("extra_ai_credits") or 0)
+            period_debit = min(remaining, credits) if charge_credits else 0
+            extra_debit = credits - period_debit if charge_credits else 0
+            if extra_debit > extra:
+                return {"ok": False, "reason": "credits_exhausted", "tier": tier, "period_key": period_key}
+            if extra_debit and period_debit:
+                source = "mixed"
+            elif extra_debit:
+                source = "extra"
+            unit_budget = Decimal(str(period.get("spend_limit_usd") or spend_limit)) / Decimal(max(1, grant))
+            reserve_cost = (unit_budget * Decimal(credits)).quantize(Decimal("0.000001"))
+            period_spend = Decimal(str(period.get("spend_actual_usd") or 0)) + Decimal(str(period.get("spend_reserved_usd") or 0))
+            if period_spend + reserve_cost > Decimal(str(period.get("spend_limit_usd") or spend_limit)):
+                return {"ok": False, "reason": "user_spend_limit", "tier": tier, "period_key": period_key}
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(month_key) DO NOTHING"
+            ), (month_key, str(GLOBAL_MONTHLY_SPEND_USD), now_ts))
+            cur.execute(_pg_sql(
+                "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=? FOR UPDATE"
+            ), (month_key,))
+            global_budget = cur.fetchone()
+            global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
+            if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
+                return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
+            if extra_debit:
+                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (extra_debit, int(uid)))
+            if charge_credits:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_periods SET credits_used=credits_used+?,spend_reserved_usd=spend_reserved_usd+?,"
+                    "daily_credits_used=?,daily_key=?,daily_operations_used=?,"
+                    "photo_operations_used=photo_operations_used+?,updated_at=? WHERE uid=? AND period_key=?"
+                ), (period_debit, str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
+                    1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
+            else:  # a separately purchased meal-plan ticket covers credits, not provider spend
+                cur.execute(_pg_sql(
+                    "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_credits_used=?,"
+                    "daily_key=?,daily_operations_used=?,updated_at=? WHERE uid=? AND period_key=?"
+                ), (str(reserve_cost), daily_used + credits, day_key, daily_ops + 1, now_ts, int(uid), period_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
+            ), (str(reserve_cost), now_ts, month_key))
+            metadata = {"feature": feature, "tier": tier, "credits": credits,
+                        "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
+                        "period_key": period_key, "month_key": month_key, "reserved_cost_usd": str(reserve_cost)}
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
+            ), (int(uid), event_id, period_key, "reserve:" + feature, -(credits if charge_credits else 0),
+                json.dumps(metadata, separators=(",", ":")), now_ts))
+            cur.execute(_pg_sql(
+                "UPDATE ai_requests SET feature=?,tier=?,credits_reserved=?,reserved_cost_usd=? "
+                "WHERE uid=? AND request_id=?"
+            ), (feature, tier, credits, str(reserve_cost), int(uid), request_id))
+            return {"ok": True, **metadata}
+    return _run_in_conn(_op)
+
+
+def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
+    """Convert a reservation into a conservative spend charge; never erase provider-attempt cost."""
+    now_ts = int(time.time())
+    reserve_event = f"reserve:{int(uid)}:{request_id}"[:180]
+    settle_event = f"settle:{int(uid)}:{request_id}"[:180]
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=? FOR UPDATE"), (reserve_event,))
+            row = cur.fetchone()
+            if not row:
+                return
+            cur.execute(_pg_sql("SELECT id FROM ai_credit_ledger WHERE event_id=?"), (settle_event,))
+            if cur.fetchone():
+                return
+            meta = json.loads(row.get("metadata_json") or "{}")
+            reserved_cost = Decimal(str(meta.get("reserved_cost_usd") or 0))
+            cur.execute(_pg_sql(
+                "SELECT COUNT(*) AS calls,COALESCE(SUM(estimated_cost_usd),0) AS actual_cost,"
+                "COUNT(*) FILTER (WHERE cost_source='unpriced') AS unpriced_calls "
+                "FROM ai_usage WHERE uid=? AND request_id=?"
+            ), (int(uid), request_id))
+            usage_row = cur.fetchone() or {}
+            calls = int(usage_row.get("calls") or 0)
+            # Use provider token pricing only when every recorded attempt is priced.
+            # Otherwise retain the conservative pre-call reservation; zero is never
+            # interpreted as evidence that a provider call was free.
+            if calls > 0 and int(usage_row.get("unpriced_calls") or 0) == 0:
+                cost = Decimal(str(usage_row.get("actual_cost") or 0))
+            else:
+                cost = reserved_cost
+            meta["actual_cost_usd"] = str(cost)
+            meta["cost_source"] = "provider_token_rates" if calls > 0 and int(usage_row.get("unpriced_calls") or 0) == 0 else "conservative_reservation"
+            period_key = str(meta.get("period_key") or "")
+            month_key = str(meta.get("month_key") or _current_month_str())
+            cur.execute(_pg_sql(
+                "UPDATE ai_periods SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE uid=? AND period_key=?"
+            ), (str(reserved_cost), str(cost), now_ts, int(uid), period_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE month_key=?"
+            ), (str(reserved_cost), str(cost), now_ts, month_key))
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
+                "VALUES(?,?,?,?,0,?,?) ON CONFLICT(event_id) DO NOTHING"
+            ), (int(uid), settle_event, period_key, "settle", json.dumps(meta, separators=(",", ":")), now_ts))
+            cur.execute(_pg_sql(
+                "UPDATE ai_requests SET actual_cost_usd=?,settled_at=? WHERE uid=? AND request_id=?"
+            ), (str(cost), now_ts, int(uid), request_id))
+    _run_in_conn(_op)
+
+
+def _weighted_billing_status(billing: dict) -> int:
+    return 503 if str((billing or {}).get("reason") or "") == "provider_pricing_not_configured" else 402
+
+
+def _weighted_billing_message(billing: dict, fallback: str) -> str:
+    reason = str((billing or {}).get("reason") or "")
+    if reason == "provider_pricing_not_configured":
+        return "AI временно недоступен: администратор ещё не настроил тарифы AI-провайдера. Попробуйте позже."
+    if reason == "global_spend_limit":
+        return "AI временно приостановлен: достигнут общий лимит расходов. Базовый дневник и ручные записи доступны."
+    if reason == "user_spend_limit":
+        return "Достигнут лимит AI-бюджета на ваш период. Базовый дневник и ручные записи остаются доступны."
+    if reason == "daily_limit":
+        return "Дневной лимит AI-кредитов исчерпан. Попробуйте завтра или продолжайте вести дневник вручную."
+    if reason == "photo_limit":
+        return "Лимит AI-фото на этот месяц исчерпан. Можно добавить еду вручную или продолжить с текстом."
+    return fallback
+
+
+def _weighted_ai_status(uid: int) -> dict:
+    now_ts = int(time.time())
+    user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
+    if not user:
+        return {}
+    is_pro = int(user[0].get("pro_until") or 0) > now_ts
+    start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
+    rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
+    if not rows:
+        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
+                "credits_used": 0, "credits_remaining": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
+                "credits_period_ends_at": end_ts}
+    row = rows[0]
+    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
+            "credits_used": int(row.get("credits_used") or 0),
+            "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
+            "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
+            "credits_photo_used": int(row.get("photo_operations_used") or 0),
+            "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
+            "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
+            "ai_budget_charged_usd": float(row.get("spend_actual_usd") or 0)}
+
+
 def ai_status(u):
     now_ts = time.time()
     cur_month = _current_month_str()
@@ -3219,7 +3515,7 @@ def ai_status(u):
     remaining_daily_today = min(max(pro_daily_limit - used_today, 0), pro_month_remaining) if pro else trial_remaining
     extra_credits = int(u.get("extra_ai_credits") or 0)
 
-    return {
+    status = {
         "pro": pro,
         "is_pro": pro,
         "trial_monthly_limit": free_limit,
@@ -3250,6 +3546,10 @@ def ai_status(u):
         "support_handle": SUPPORT_HANDLE,
         "support_url": SUPPORT_URL,
     }
+    uid = int(u.get("id") or 0)
+    if uid:
+        status.update(_weighted_ai_status(uid))
+    return status
 
 
 def consume_free_ai_quota(uid: int, daily_limit: int = FREE_DAILY_AI_LIMIT) -> tuple[str, str]:
@@ -3894,13 +4194,16 @@ def credit_payment(
                     (it["credits"], uid),
                 )
             else:
-                cur.execute(_pg_sql("SELECT pro_until FROM users WHERE id=?"), (uid,))
+                cur.execute(_pg_sql("SELECT pro_until,pro_started_at FROM users WHERE id=? FOR UPDATE"), (uid,))
                 row = cur.fetchone()
                 cur_until = int((row["pro_until"] if row else 0) or 0)
-                until = int(max(time.time(), cur_until) + it["days"] * 86400)
+                current_start = int((row.get("pro_started_at") if row else 0) or 0)
+                now_s = int(time.time())
+                new_start = current_start if cur_until > now_s and current_start > 0 else now_s
+                until = int(max(now_s, cur_until) + it["days"] * 86400)
                 cur.execute(
-                    _pg_sql("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?"),
-                    (until, uid),
+                    _pg_sql("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"),
+                    (until, new_start, uid),
                 )
             return True
 
@@ -4141,7 +4444,7 @@ async def on_start(m: Message):
             await bot.send_message(
                 rewarded_ref_id,
                 f"🎉 По вашей реферальной ссылке перешёл пользователь ({who_lbl})!\n"
-                f"🎁 Вам начислено <b>+5 ИИ-запросов</b>. Текущий баланс: <b>{ref_bal}</b>.",
+                f"🎁 Вам начислено <b>+5 AI-кредитов</b>. Текущий баланс: <b>{ref_bal}</b>.",
                 parse_mode="HTML",
             )
         except Exception as e:
@@ -4158,14 +4461,14 @@ async def on_start(m: Message):
     is_sub = await _check_user_in_channel(m.from_user.id)
     if is_sub:
         await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (m.from_user.id,))
-    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных ИИ-запросов!" if rewarded_ref_id else ""
+    bonus_txt = "\n🎁 Переход по приглашению друга засчитан — пригласившему начислено +5 бонусных AI-кредитов!" if rewarded_ref_id else ""
     chan_line = "" if is_sub else f'\n📢 Новости и обновления (по желанию): <a href="{CHANNEL_URL}">{CHANNEL_HANDLE}</a>'
     await m.answer(
         f"""Привет! Я <b>SnapEat</b> — умный дневник питания и КБЖУ.
 
 📸 Фотографируй еду или этикетки, пиши текстом, отправляй голос или фото прямо сюда — я посчитаю КБЖУ и предложу добавить в дневник.
 🔒 Для анализа фото, текста и голосовых сообщений данные могут передаваться внешним AI-провайдерам через серверный сервис. Записи дневника сохраняются в базе SnapEat для работы приложения. Не отправляйте чувствительную информацию.
-Бесплатный пробный лимит — <b>{FREE_MONTHLY_LIMIT} ИИ-запросов в месяц</b> и <b>{FREE_MEALPLAN_LIMIT} бесплатный рацион</b>.{chan_line}
+Бесплатный пробный лимит — <b>{FREE_MONTHLY_LIMIT} AI-кредитов в месяц</b> и <b>{FREE_MEALPLAN_LIMIT} бесплатный рацион</b>.{chan_line}
 💬 Вопросы и оплата: {SUPPORT_HANDLE}{bonus_txt}""",
         parse_mode="HTML",
         disable_web_page_preview=True,
@@ -4252,7 +4555,7 @@ async def _notify_payment_admins_and_user(
     if notify_user:
         prefix = "Доступ вручную скорректирован администратором." if provider == "manual" else f"Оплата ({price_str}) прошла!"
         if it["kind"] == "pack":
-            u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). Баланс: {u['extra_ai_credits']}."
+            u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b> (+{it['credits']} AI-кредитов). Баланс: {u['extra_ai_credits']}."
         elif it["kind"] == "mealplan":
             u_msg = f"✅ {prefix} Услуга: <b>{html.escape(it['title'])}</b>. Откройте вкладку «Рацион» в приложении."
         else:
@@ -4312,7 +4615,7 @@ async def on_paid(m: Message):
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
     if it["kind"] == "pack":
-        text = f"⭐ Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} ИИ-запросов). На балансе: {u['extra_ai_credits']}."
+        text = f"⭐ Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b> (+{it['credits']} AI-кредитов). На балансе: {u['extra_ai_credits']}."
     elif it["kind"] == "mealplan":
         text = f"🥗 Оплата ({sp.total_amount} ⭐) прошла! Вы приобрели: <b>{html.escape(it['title'])}</b>. Открой вкладку «Рацион» в приложении, чтобы сгенерировать меню."
     else:
@@ -4340,8 +4643,11 @@ async def on_grantpro_cmd(m: Message):
         return
     uid = int(u["id"])
     now_ts = int(time.time())
-    new_until = int(max(now_ts, int(u.get("pro_until") or 0)) + days * 86400)
-    await arun("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?", (new_until, uid))
+    current_until = int(u.get("pro_until") or 0)
+    current_start = int(u.get("pro_started_at") or 0)
+    new_start = current_start if current_until > now_ts and current_start > 0 else now_ts
+    new_until = int(max(now_ts, current_until) + days * 86400)
+    await arun("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?", (new_until, new_start, uid))
     await arun(
         "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
         (now_ts, m.from_user.id, uid, "grant_pro", f"bot /grantpro +{days}d"),
@@ -4379,20 +4685,36 @@ async def on_addai_cmd(m: Message):
     await m.answer(f"✅ Баланс ИИ обновлён для @{u.get('username') or uid}: {new_c}")
     if amt > 0:
         try:
-            await bot.send_message(uid, f"🎁 Вам начислено +{amt} бонусных ИИ-запросов! Баланс: {new_c}.")
+            await bot.send_message(uid, f"🎁 Вам начислено +{amt} бонусных AI-кредитов! Баланс: {new_c}.")
         except Exception:
             pass
 
 
 async def _handle_chat_food_query(
-    m: Message, text_query: str = "", image_data_url: str = "", transcript_prefix: str = ""
+    m: Message, text_query: str = "", image_data_url: str = "", transcript_prefix: str = "",
+    prepaid: dict | None = None,
 ):
     uid = m.from_user.id
-    if not check_flood(uid, "ai"):
+    if not prepaid and not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
     u = await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
-    source, period_month = await asyncio.to_thread(consume_ai_quota, uid)
+    cached_items = _cache_get(_food_ai_cache_key(
+        text_query, split_image(image_data_url) if image_data_url else None, False
+    ))
+    cache_hit = cached_items is not None
+    if prepaid:
+        source, period_month = str(prepaid.get("legacy_source") or ""), str(prepaid.get("legacy_period") or "")
+        billing = prepaid.get("billing") or {}
+        billing_request_id = str(prepaid.get("request_id") or "")
+    elif cache_hit:
+        source, period_month, billing_request_id, billing = "cache", "", "", {"ok": True}
+    else:
+        # The weighted ledger is the sole entitlement authority; do not also
+        # consume the legacy request counter.
+        source, period_month = "weighted", ""
+        billing_request_id = uuid.uuid4().hex
+        billing = {}
     if not source:
         kb = (
             InlineKeyboardMarkup(
@@ -4402,20 +4724,45 @@ async def _handle_chat_food_query(
             else None
         )
         await m.answer(
-            f"Лимит бесплатных ИИ-запросов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте приложение или напишите {SUPPORT_HANDLE}.",
+            f"Лимит бесплатных AI-кредитов ({FREE_MONTHLY_LIMIT}/мес) исчерпан. Откройте приложение или напишите {SUPPORT_HANDLE}.",
             reply_markup=kb,
         )
         return
+    if not prepaid and not cache_hit:
+        billing = await asyncio.to_thread(
+            _reserve_weighted_ai_credits, uid, billing_request_id,
+            food_feature(text_query, image_data_url, False)
+        )
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
+        await m.answer(_weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO."))
+        return
     try:
-        items = await ask_ai(text_query, image_data_url, label_mode=False)
+        # Reuse the cached result directly. Never invoke the paid provider on a
+        # cache hit without a fresh weighted reservation.
+        if cache_hit:
+            items = [dict(x) for x in (cached_items or [])]
+        else:
+            items = await _await_billed_ai(
+                billing_request_id,
+                billing.get("feature") or food_feature(text_query, image_data_url, False),
+                billing.get("tier", "free"),
+                ask_ai(text_query, image_data_url, label_mode=False),
+            )
     except HTTPException as he:
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer(f"⚠️ {he.detail}")
         return
     except Exception:
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
         await m.answer("⚠️ ИИ временно недоступен. Попробуйте ещё раз.")
         return
+    if billing_request_id:
+        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
 
     if not items:
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
@@ -4477,16 +4824,35 @@ async def on_addfood_cb(cb: CallbackQuery):
 
 @dp.message(F.voice)
 async def on_voice_msg(m: Message):
+    uid = int(m.from_user.id)
+    if not check_flood(uid, "ai"):
+        await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
+        return
+    legacy_source, legacy_period = "weighted", ""
+    request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_voice")
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, uid, legacy_source, legacy_period)
+        await m.answer(_weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO."))
+        return
     try:
         file_info = await bot.get_file(m.voice.file_id)
         buf = await bot.download_file(file_info.file_path)
         audio_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
-        transcript = await transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg")
+        transcript = await _await_billed_ai(request_id, "food_voice", billing["tier"], transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg"))
     except Exception as e:
+        # The transcription provider may already have incurred a charge; keep the
+        # conservative reservation rather than refunding spend that cannot be verified.
+        await asyncio.to_thread(_settle_weighted_ai_credits, uid, request_id)
+        await asyncio.to_thread(refund_ai_quota, uid, legacy_source, legacy_period)
         log.warning("Voice handling error: %s", _err(e))
         await m.answer("⚠️ Не удалось распознать голосовое сообщение. Попробуйте продиктовать чётче или написать текстом.")
         return
-    await _handle_chat_food_query(m, text_query=transcript, transcript_prefix=transcript)
+    await _handle_chat_food_query(
+        m, text_query=transcript, transcript_prefix=transcript,
+        prepaid={"legacy_source": legacy_source, "legacy_period": legacy_period,
+                 "billing": billing, "request_id": request_id},
+    )
 
 
 @dp.message(F.photo)
@@ -4978,17 +5344,22 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
     cached = _cache_get(cache_key)
     if cached is not None:
         return {**cached, "source": "cache"}
-    source, period_month = await asyncio.to_thread(consume_ai_quota, tu["id"])
-    if not source:
-        raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите PRO или пакет запросов либо напишите {SUPPORT_HANDLE}.")
+    source, period_month = "weighted", ""
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "analytics_insight")
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, tu["id"], source, period_month)
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-выводов нужен 1 кредит. Продолжайте пользоваться базовой статистикой или оформите PRO."))
     schema = {"type": "OBJECT", "required": ["summary", "observations", "next_steps"], "properties": {"summary": {"type": "STRING"}, "observations": {"type": "ARRAY", "items": {"type": "STRING"}}, "next_steps": {"type": "ARRAY", "items": {"type": "STRING"}}}}
     prompt = ("Проанализируй только эти агрегированные данные дневника питания и веса за 90 дней. На русском, доброжелательно, без стыда, диагнозов и медицинских обещаний. Не делай выводов о днях без записей. Если данных мало — честно скажи. Дай 2-4 наблюдения и 1-3 реалистичных следующих шага. Не рекомендуй голодание или резкое ограничение калорий. Верни JSON. Данные: " + json.dumps(context, ensure_ascii=False))
     try:
-        raw = await _call_gemini_raw("Ты — аналитический AI-коуч SnapEat. Опирайся на факты, отделяй корреляции от причинности.", [{"text": prompt}], schema, temp=0.3, timeout_sec=20.0, max_tokens=500)
+        raw = await _await_billed_ai(billing_request_id, "analytics_insight", billing["tier"], _call_gemini_raw("Ты — аналитический AI-коуч SnapEat. Опирайся на факты, отделяй корреляции от причинности.", [{"text": prompt}], schema, temp=0.3, timeout_sec=20.0, max_tokens=500))
         data = _extract_json_obj(raw)
         result = {"summary": str(data.get("summary") or "Пока недостаточно данных для надёжных выводов.")[:500], "observations": [str(x)[:220] for x in (data.get("observations") or [])[:4]], "next_steps": [str(x)[:220] for x in (data.get("next_steps") or [])[:3]]}
         _cache_set(cache_key, result)
+        await asyncio.to_thread(_settle_weighted_ai_credits, tu["id"], billing_request_id)
     except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, tu["id"], billing_request_id)
         await asyncio.to_thread(refund_ai_quota, tu["id"], source, period_month)
         raise
     return {**result, "source": source}
@@ -5369,22 +5740,37 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             food_pref=p.food_pref,
         )
         if p.use_ai_tuning:
-            tuned = await ask_ai_norms_adjustment(
-                {
-                    "sex": p.sex,
-                    "age": p.age,
-                    "height": p.height,
-                    "weight": p.weight,
-                    "target_weight": p.target_weight,
-                    "act": p.act,
-                    "goal": p.goal,
-                    "pace": p.pace,
-                    "workouts_per_week": p.workouts_per_week,
-                    "workout_type": p.workout_type,
-                    "food_pref": p.food_pref,
-                },
-                n,
-            )
+            billing_request_id = uuid.uuid4().hex
+            billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "profile_tuning")
+            tuned = None
+            if billing.get("ok"):
+                try:
+                    tuned = await _await_billed_ai(
+                        billing_request_id, "profile_tuning", billing["tier"],
+                        ask_ai_norms_adjustment(
+                            {
+                                "sex": p.sex,
+                                "age": p.age,
+                                "height": p.height,
+                                "weight": p.weight,
+                                "target_weight": p.target_weight,
+                                "act": p.act,
+                                "goal": p.goal,
+                                "pace": p.pace,
+                                "workouts_per_week": p.workouts_per_week,
+                                "workout_type": p.workout_type,
+                                "food_pref": p.food_pref,
+                            },
+                            n,
+                        ),
+                    )
+                except BaseException:
+                    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+                    ai_note = "Не удалось выполнить AI-корректировку; сохранены базовые расчётные нормы."
+                else:
+                    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+            else:
+                ai_note = "AI-корректировка требует 1 кредит; сохранены базовые расчётные нормы."
             if tuned:
                 ai_note = tuned.get("note") or ""
                 n = {"kcal": tuned["kcal"], "p": tuned["p"], "f": tuned["f"], "c": tuned["c"]}
@@ -5687,15 +6073,21 @@ def _claim_ai_request_with_quota(
                         return "completed", json.loads(request_row["response_json"]), "", ""
                     except Exception:
                         pass
+                # An idempotency key may never start a second provider call.
+                # A stale lease is ambiguous (the first worker may have reached
+                # the provider before dying), so require a fresh client request ID.
+                if request_row["status"] == "failed":
+                    return "failed", None, "", ""
                 if int(request_row.get("lease_until") or 0) > now_ts:
                     return "processing", None, "", ""
                 cur.execute(
                     _pg_sql(
-                        "UPDATE ai_requests SET status='processing',lease_until=?,"
-                        "attempts=attempts+1,updated_at=? WHERE uid=? AND request_id=?"
+                        "UPDATE ai_requests SET status='failed',lease_until=0,updated_at=? "
+                        "WHERE uid=? AND request_id=?"
                     ),
-                    (now_ts + lease_seconds, now_ts, int(uid), request_id),
+                    (now_ts, int(uid), request_id),
                 )
+                return "failed", None, "", ""
                 existing_source = str(request_row.get("quota_source") or "")
                 existing_period = str(request_row.get("quota_period") or "")
                 if existing_source:
@@ -5714,36 +6106,10 @@ def _claim_ai_request_with_quota(
                 cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
                 return "no_quota", None, "", ""
 
-            free_override = int(user_row.get("free_ai_limit_override") if user_row.get("free_ai_limit_override") is not None else -1)
-            pro_override = int(user_row.get("pro_ai_limit_override") if user_row.get("pro_ai_limit_override") is not None else -1)
-            free_cap = max(0, free_override if free_override >= 0 else daily_limit)
-            pro_cap = max(0, pro_override if pro_override >= 0 else pro_limit)
-            is_pro = int(user_row.get("pro_until") or 0) > now_ts
-            trial_used = int(user_row.get("trial_used") or 0) if str(user_row.get("trial_month") or "") == cur_month else 0
-            ai_used = int(user_row.get("ai_n") or 0) if str(user_row.get("ai_day") or "") == today_str else 0
-            pro_month_used = int(user_row.get("pro_month_used") or 0) if str(user_row.get("pro_month") or "") == cur_month else 0
-            extra = int(user_row.get("extra_ai_credits") or 0)
-            source = ""
-            period = f"{cur_month}|{today_str}"
-            if is_pro and ai_used < pro_cap and pro_month_used < monthly_cap:
-                source = "pro"
-                cur.execute(
-                    _pg_sql("UPDATE users SET ai_day=?,ai_n=?,pro_month=?,pro_month_used=? WHERE id=?"),
-                    (today_str, ai_used + 1, cur_month, pro_month_used + 1, uid),
-                )
-            elif not is_pro and trial_used < free_cap:
-                source = "trial"
-                cur.execute(
-                    _pg_sql("UPDATE users SET trial_month=?,trial_used=?,ai_day=?,ai_n=? WHERE id=?"),
-                    (cur_month, trial_used + 1, today_str, ai_used + 1, uid),
-                )
-            elif extra > 0:
-                source = "extra"
-                period = cur_month
-                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=? WHERE id=?"), (extra - 1, uid))
-            else:
-                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
-                return "no_quota", None, "", ""
+            # Request idempotency/lease is retained, but the weighted credit
+            # ledger is now the only source of entitlement and spend limits.
+            source = "weighted"
+            period = ""
             cur.execute(
                 _pg_sql(
                     "UPDATE ai_requests SET quota_source=?,quota_period=?,updated_at=?,lease_until=? "
@@ -5768,7 +6134,7 @@ def _finish_ai_request(uid: int, request_id: str, response: dict) -> None:
         raise RuntimeError("AI request completion could not be committed")
 
 
-def _fail_ai_request_and_refund(uid: int, request_id: str) -> None:
+def _fail_ai_request_and_refund(uid: int, request_id: str, terminal: bool = False) -> None:
     now_ts = int(time.time())
     def _op(conn):
         with conn.cursor() as cur:
@@ -5804,7 +6170,14 @@ def _fail_ai_request_and_refund(uid: int, request_id: str) -> None:
                     _pg_sql("UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+1 WHERE id=?"),
                     (uid,),
                 )
-            cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
+            if terminal:
+                cur.execute(
+                    _pg_sql("UPDATE ai_requests SET status='failed',response_json=NULL,lease_until=0,updated_at=? "
+                            "WHERE uid=? AND request_id=?"),
+                    (now_ts, uid, request_id),
+                )
+            else:
+                cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (uid, request_id))
     _run_in_conn(_op)
 
 
@@ -5816,12 +6189,14 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
     if not r.text.strip() and not r.image:
         raise HTTPException(400, "Опишите еду или приложите фото")
-    if r.image:
-        split_image(r.image)
+    prepared_img = split_image(r.image) if r.image else None
+    cached_items = _cache_get(_food_ai_cache_key(r.text, prepared_img, r.label_mode))
+    if cached_items is not None:
+        return {"items": [dict(x) for x in cached_items], "source": "cache", "ai": ai_status(u)}
 
     request_id = (r.request_id or "").strip()
     if request_id and len(request_id) < 16:
-        raise HTTPException(400, "Некорректный идентификатор ИИ-запроса")
+        raise HTTPException(400, "Некорректный идентификатор AI-запроса")
     # Compatibility with already-open Mini App sessions running an older frontend.
     if not request_id:
         request_id = uuid.uuid4().hex
@@ -5837,21 +6212,30 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         return cached_response
     if claim == "processing":
         raise HTTPException(409, "Этот запрос уже обрабатывается. Подождите несколько секунд.")
+    if claim == "failed":
+        raise HTTPException(409, "Предыдущая попытка завершилась с ошибкой. Запустите новый запрос.")
     if claim == "no_quota":
         raise HTTPException(
             402,
             f"Пробный лимит ({FREE_MONTHLY_LIMIT} запросов в месяц) закончился. Оформите пакет или подписку либо напишите {SUPPORT_HANDLE}.",
         )
     if claim != "claimed" or not source:
-        raise HTTPException(503, "Не удалось безопасно зарезервировать ИИ-запрос. Повторите попытку.")
+        raise HTTPException(503, "Не удалось безопасно зарезервировать AI-запрос. Повторите попытку.")
+    feature = food_feature(r.text, r.image, r.label_mode)
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), request_id, feature)
+    if not billing.get("ok"):
+        await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id, True)
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO."))
     try:
-        items = await ask_ai(r.text, r.image, label_mode=r.label_mode)
+        items = await _await_billed_ai(request_id, feature, billing["tier"], ask_ai(r.text, r.image, label_mode=r.label_mode))
     except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
         raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
     try:
         if not items:
-            await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
+            await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id, True)
             updated_u = await asyncio.to_thread(get_user, u["id"])
             return {"items": items, "source": source, "ai": ai_status(updated_u)}
         updated_u = await asyncio.to_thread(get_user, u["id"])
@@ -5889,9 +6273,12 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
     if cached is not None:
         updated_u = await asyncio.to_thread(get_user, u["id"])
         return {**cached, "source": "cache", "ai": ai_status(updated_u)}
-    source, period_month = await asyncio.to_thread(consume_ai_quota, u["id"])
-    if not source:
-        raise HTTPException(402, f"Лимит ИИ-запросов исчерпан. Оформите пакет или PRO либо напишите {SUPPORT_HANDLE}.")
+    source, period_month = "weighted", ""
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "coach")
+    if not billing.get("ok"):
+        await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Оформите PRO или продолжайте вести дневник вручную."))
     schema = {"type": "OBJECT", "required": ["title", "message", "action", "cta"], "properties": {
         "title": {"type": "STRING"}, "message": {"type": "STRING"},
         "action": {"type": "STRING"}, "cta": {"type": "STRING"}}}
@@ -5905,10 +6292,10 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
         + json.dumps(context, ensure_ascii=False)
     )
     try:
-        raw = await _call_gemini_raw(
+        raw = await _await_billed_ai(billing_request_id, "coach", billing["tier"], _call_gemini_raw(
             "Ты — бережный AI-коуч по пищевым привычкам SnapEat. Давай только безопасные, реалистичные рекомендации.",
             [{"text": prompt}], schema, temp=0.35, timeout_sec=18.0, max_tokens=260,
-        )
+        ))
         data = _extract_json_obj(raw)
         action = str(data.get("action") or "meal").strip().lower()
         if action not in ("meal", "water"):
@@ -5920,7 +6307,9 @@ async def ai_coach(r: CoachReq, init_data: str = "", x_init_data: str = Header(d
             "cta": str(data.get("cta") or ("Добавить еду" if action == "meal" else "+250 мл воды")).strip()[:30],
         }
         _cache_set(cache_key, result)
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
     except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         await asyncio.to_thread(refund_ai_quota, u["id"], source, period_month)
         raise
     updated_u = await asyncio.to_thread(get_user, u["id"])
@@ -6147,7 +6536,16 @@ async def meal_plan_alternatives(plan_id: str, r: MealPlanAlternativesReq, init_
         "Каждый вариант: понятное название, 2–4 ингредиента с граммовками и КБЖУ на указанную порцию. "
         "Текущий приём: " + json.dumps(current, ensure_ascii=False) + ". Пожелания: " + str(row.get("preferences") or "")
     )
-    raw = await _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800)
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "meal_alternative")
+    if not billing.get("ok"):
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-замены блюда нужны дополнительные кредиты или PRO."))
+    try:
+        raw = await _await_billed_ai(billing_request_id, "meal_alternative", billing["tier"], _call_gemini_raw("Ты практичный помощник по домашнему питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.25, timeout_sec=40, max_tokens=1800))
+    except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+        raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
     parsed = _extract_json_obj(raw)
     options = []
     for option in (parsed.get("options") or [])[:3]:
@@ -6399,7 +6797,16 @@ async def meal_plan_ingredient_alternatives(plan_id: str, r: IngredientAlternati
         "Строгие исключения/аллергии: " + (allergy_text or "не указаны") + ". "
         "Текущий ингредиент: " + json.dumps(current, ensure_ascii=False) + ". Блюдо: " +
         json.dumps(meal, ensure_ascii=False) + ". Пожелания: " + str(row.get("preferences") or ""))
-    raw = await _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900)
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "ingredient_alternative")
+    if not billing.get("ok"):
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-замены ингредиента нужны дополнительные кредиты или PRO."))
+    try:
+        raw = await _await_billed_ai(billing_request_id, "ingredient_alternative", billing["tier"], _call_gemini_raw("Ты практичный помощник по питанию SnapEat. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=35, max_tokens=900))
+    except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+        raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
     parsed = _extract_json_obj(raw)
     options = []
     for raw_item in (parsed.get("options") or [])[:3]:
@@ -6448,7 +6855,16 @@ async def generate_meal_plan_prep(plan_id: str, init_data: str = "", x_init_data
         "но не предлагай заранее смешивать блюда, которые потеряют текстуру. Дай короткие пошаговые действия и укажи, какие дни покрывает каждая заготовка. "
         "Не выдумывай холодильные сроки и температуры; добавь напоминание быстро охлаждать, хранить в холодильнике в закрытых контейнерах и разогревать до горячего состояния. "
         "Меню: " + json.dumps(data.get("days") or [], ensure_ascii=False) + ". Пожелания: " + str(rows[0].get("preferences") or ""))
-    raw = await _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600)
+    billing_request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(tu["id"]), billing_request_id, "prep_plan")
+    if not billing.get("ok"):
+        raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-плана заготовок нужны дополнительные кредиты или PRO."))
+    try:
+        raw = await _await_billed_ai(billing_request_id, "prep_plan", billing["tier"], _call_gemini_raw("Ты практичный помощник по домашней готовке. Верни только JSON.", [{"text": prompt}], schema, temp=0.2, timeout_sec=40, max_tokens=1600))
+    except BaseException:
+        await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
+        raise
+    await asyncio.to_thread(_settle_weighted_ai_credits, int(tu["id"]), billing_request_id)
     prep = _extract_json_obj(raw)
     batches = prep.get("batches") or []
     if not batches:
@@ -6488,6 +6904,9 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             f"Бесплатный рацион уже использован. Дальше генерация доступна в PRO или по разовому билету ({mp_stars} ⭐).",
         )
 
+    use_paid_ai = mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True)
+    billing_request_id = ""
+    billing = {}
     try:
         _, tot = await asyncio.to_thread(day_totals, u["id"], norm_day(r.day))
         rem = {k: (u[k] or 0) - tot[k] for k in tot}
@@ -6495,21 +6914,46 @@ async def ai_mealplan(r: MealPlanReq, init_data: str = "", x_init_data: str = He
             rem = {k: u[k] or 0 for k in ("kcal", "p", "f", "c")}
         pantry_rows = await arun("SELECT name,grams FROM user_pantry WHERE uid=? ORDER BY updated_at DESC LIMIT 20", (tu["id"],))
         effective_prefs = _mealplan_preferences_with_pantry(r.prefs, pantry_rows)
-        plan_data = await ask_mealplan_ai(
-            rem,
-            effective_prefs,
-            user_ctx={
-                "goal": u.get("goal"),
-                "workouts_per_week": u.get("workouts_per_week"),
-                "workout_type": u.get("workout_type"),
-                "food_pref": u.get("food_pref"),
-                "allergies": u.get("allergies") or "",
-            },
-            use_ai=mealplan_uses_ai(mp_source) and _get_admin_bool_setting("mealplan_ai_enabled", True),
-        )
+        mealplan_ctx = {
+            "goal": u.get("goal"),
+            "workouts_per_week": u.get("workouts_per_week"),
+            "workout_type": u.get("workout_type"),
+            "food_pref": u.get("food_pref"),
+            "allergies": u.get("allergies") or "",
+        }
+        norm_rem = {
+            "kcal": max(round(float(rem.get("kcal") or 0) / 25) * 25, 200),
+            "p": max(round(float(rem.get("p") or 0) / 5) * 5, 10),
+            "f": max(round(float(rem.get("f") or 0) / 5) * 5, 5),
+            "c": max(round(float(rem.get("c") or 0) / 5) * 5, 10),
+        }
+        cache_prefs = re.sub(r"\s+", " ", effective_prefs.strip())[:300]
+        mealplan_cache_key = "mealplan:" + hashlib.sha256(
+            json.dumps({"r": norm_rem, "p": cache_prefs.lower(), "c": mealplan_ctx, "ai": bool(use_paid_ai)}, sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()[:20]
+        mealplan_cache_hit = _cache_get(mealplan_cache_key) is not None
+        if use_paid_ai and mp_source in ("pro", "ticket") and not mealplan_cache_hit:
+            billing_request_id = uuid.uuid4().hex
+            billing = await asyncio.to_thread(
+                _reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "daily_mealplan",
+                mp_source == "pro",
+            )
+            if not billing.get("ok"):
+                await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+                raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-рациона недостаточно кредитов. Продолжайте пользоваться дневником или оформите PRO."))
+        if billing_request_id:
+            plan_data = await _await_billed_ai(billing_request_id, "daily_mealplan", billing["tier"], ask_mealplan_ai(
+                rem, effective_prefs, user_ctx=mealplan_ctx, use_ai=use_paid_ai,
+            ))
+        else:
+            plan_data = await ask_mealplan_ai(rem, effective_prefs, user_ctx=mealplan_ctx, use_ai=use_paid_ai)
     except BaseException:
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
+    if billing_request_id:
+        await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
     try:
         plan_data = _recalculate_meal_plan(plan_data, "daily")
         plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(u["id"]), "daily", plan_data, effective_prefs)
@@ -6542,7 +6986,10 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
         mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
         if not mp_source:
             raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
-        cached_result = json.loads(json.dumps(cached))
+        # A cached AI plan must not become a free-tier bypass after Pro expires.
+        cached_result = (_local_weekly_mealplan_fallback(targets)
+                         if not mealplan_uses_ai(mp_source)
+                         else json.loads(json.dumps(cached)))
         cached_result.setdefault("target", targets)
         try:
             plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", cached_result, clean_prefs)
@@ -6554,13 +7001,33 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
     mp_source = await asyncio.to_thread(consume_mealplan_quota, u["id"])
     if not mp_source:
         raise HTTPException(402, "Для генерации недельного меню нужен доступ PRO или доступный билет на рацион.")
+    # A free meal-plan entitlement is deliberately local-only. Never let this
+    # route call a paid model just because the weekly-plan endpoint was used.
+    if not mealplan_uses_ai(mp_source):
+        result = _local_weekly_mealplan_fallback(targets)
+        result.setdefault("target", targets)
+        plan_id = await asyncio.to_thread(
+            _create_meal_plan_draft, int(tu["id"]), "weekly", result, clean_prefs
+        )
+        result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
+        return result
+    billing_request_id = ""
+    if mp_source in ("pro", "ticket"):
+        billing_request_id = uuid.uuid4().hex
+        billing = await asyncio.to_thread(
+            _reserve_weighted_ai_credits, int(u["id"]), billing_request_id, "weekly_mealplan",
+            mp_source == "pro",
+        )
+        if not billing.get("ok"):
+            await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
+            raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Для AI-недельного меню нужно 10 кредитов. Оформите PRO или продолжайте вести дневник вручную."))
     try:
         try:
-            result = await ask_ai_weekly_plan(targets, clean_prefs, {
+            result = await _await_billed_ai(billing_request_id, "weekly_mealplan", "pro", ask_ai_weekly_plan(targets, clean_prefs, {
                 "goal": u.get("goal"), "food_pref": u.get("food_pref"),
                 "workouts_per_week": u.get("workouts_per_week"),
                 "allergies": u.get("allergies") or "",
-            }, cache_key)
+            }, cache_key))
         except Exception as exc:
             log.warning("Weekly meal plan AI failed; using local fallback: %s", _err(exc))
             await adb_log("WARNING", "weekly_mealplan_fallback", _err(exc))
@@ -6568,11 +7035,15 @@ async def ai_weekly_plan(r: WeeklyMealPlanReq, init_data: str = "", x_init_data:
                 raise HTTPException(502, "Не удалось безопасно учесть указанные аллергии. Попробуйте позже или уточните список исключений.") from exc
             result = _local_weekly_mealplan_fallback(targets)
             _cache_set(cache_key, result)
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         result.setdefault("target", targets)
         plan_id = await asyncio.to_thread(_create_meal_plan_draft, int(tu["id"]), "weekly", result, clean_prefs)
         result.update({"plan_id": plan_id, "plan_status": "draft", "plan_source": mp_source})
         return result
     except BaseException:
+        if billing_request_id:
+            await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], billing_request_id)
         await asyncio.to_thread(refund_mealplan_quota, u["id"], mp_source)
         raise
 
@@ -6719,10 +7190,10 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
                 return "paid_before"
             cur.execute(
                 _pg_sql(
-                    "UPDATE users SET pro_until=?,pro_trial_used=1,pro_trial_started_at=?,"
+                    "UPDATE users SET pro_until=?,pro_started_at=?,pro_trial_used=1,pro_trial_started_at=?,"
                     "pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"
                 ),
-                (trial_until, now_ts, uid),
+                (trial_until, now_ts, now_ts, uid),
             )
             return "ok"
 
@@ -6881,8 +7352,15 @@ async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_ui
     item = CATALOG.get(item_id)
     if uid <= 0 or (expected_uid is not None and uid != int(expected_uid)) or not item:
         return False, False
-    expected_amount = float(item["price_rub"])
-    if not _money_matches(verified.get("amount"), expected_amount):
+    local_order = await arun(
+        "SELECT uid,item_id,amount_rub FROM payment_orders WHERE payment_id=? LIMIT 1", (payment_id,)
+    )
+    if not local_order or int(local_order[0].get("uid") or 0) != uid or local_order[0].get("item_id") != item_id:
+        return False, False
+    # Validate against the immutable amount saved when checkout began. This keeps
+    # older pending orders valid when the public catalogue price changes.
+    expected_amount = float(local_order[0].get("amount_rub") or 0)
+    if expected_amount <= 0 or not _money_matches(verified.get("amount"), expected_amount):
         log.error("YooKassa amount/currency mismatch for payment %s", payment_id)
         await adb_log("ERROR", "yookassa_amount_mismatch", f"payment={payment_id}; item={item_id}", uid)
         return False, False
@@ -6943,6 +7421,9 @@ async def create_yookassa_payment(r: YooKassaCreateReq, init_data: str = "", x_i
     terminal_states = {"canceled", "failed", "succeeded", "refunded", "refund_review", "partial_refund_review"}
     if str(order.get("status") or "").lower() in terminal_states:
         raise HTTPException(409, "Предыдущая попытка оплаты завершена. Создайте новый платёж и повторите попытку.")
+    # Use the amount persisted in the order, not today's catalogue price. A
+    # retry of a pre-price-change order must continue at its original amount.
+    amount_rub = float(order.get("amount_rub") or amount_rub)
     if order.get("payment_id") and order.get("confirmation_url"):
         return {
             "payment_id": order["payment_id"], "status": order["status"],
@@ -7046,31 +7527,38 @@ async def yookassa_webhook(request: Request):
             return {"ok": True, "ignored": True}
         original = await _fetch_yookassa_payment(payment_id)
         metadata = original.get("metadata") or {}
-        item = CATALOG.get(str(metadata.get("item_id") or ""))
+        item_id = str(metadata.get("item_id") or "")
+        item = CATALOG.get(item_id)
         try:
             refund_uid = int(metadata.get("user_id"))
         except (TypeError, ValueError):
             return {"ok": True, "ignored": True}
-        if (original.get("id") != payment_id or original.get("status") != "succeeded" or original.get("paid") is not True
-                or not item or refund_uid <= 0
-                or not _money_matches(original.get("amount"), float(item["price_rub"]))):
+        local_order = await arun(
+            "SELECT uid,item_id,amount_rub FROM payment_orders WHERE payment_id=? LIMIT 1", (payment_id,)
+        )
+        if not local_order or int(local_order[0].get("uid") or 0) != refund_uid or local_order[0].get("item_id") != item_id:
             return {"ok": True, "ignored": True}
-        if not _money_matches(refund.get("amount"), float(item["price_rub"])):
+        original_amount = float(local_order[0].get("amount_rub") or 0)
+        if (original.get("id") != payment_id or original.get("status") != "succeeded" or original.get("paid") is not True
+                or not item or refund_uid <= 0 or original_amount <= 0
+                or not _money_matches(original.get("amount"), original_amount)):
+            return {"ok": True, "ignored": True}
+        if not _money_matches(refund.get("amount"), original_amount):
             refund_amount = refund.get("amount") or {}
             try:
                 if str(refund_amount.get("currency") or "").upper() != "RUB":
                     return {"ok": True, "ignored": True}
                 refund_value = float(Decimal(str(refund_amount.get("value"))).quantize(Decimal("0.01")))
-                if refund_value <= 0 or refund_value > float(item["price_rub"]):
+                if refund_value <= 0 or refund_value > original_amount:
                     return {"ok": True, "ignored": True}
             except (InvalidOperation, TypeError, ValueError):
                 return {"ok": True, "ignored": True}
         else:
-            refund_value = float(item["price_rub"])
+            refund_value = original_amount
         refunded_total = await asyncio.to_thread(
             _record_yookassa_refund, refund_id, payment_id, refund_value
         )
-        if refunded_total + 0.001 < float(item["price_rub"]):
+        if refunded_total + 0.001 < original_amount:
             await adb_log(
                 "WARNING", "yookassa_partial_refund_review",
                 f"refund={refund_id}; payment={payment_id}; total={refunded_total:.2f}",
@@ -7088,7 +7576,7 @@ async def yookassa_webhook(request: Request):
             await asyncio.to_thread(get_user, refund_uid)
             await asyncio.to_thread(
                 credit_payment, refund_uid, str(metadata.get("item_id")), f"yk:{payment_id}",
-                0, float(item["price_rub"]), "yookassa", "succeeded", metadata
+                0, original_amount, "yookassa", "succeeded", metadata
             )
         finalized = await asyncio.to_thread(finalize_yookassa_refund, payment_id)
         return {"ok": True, "refunded": finalized, "payment_id": payment_id}
@@ -7236,6 +7724,17 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
         (now - 30 * 86400,)
     )
+    month_budget_rows = await arun(
+        "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
+        (_current_month_str(),),
+    )
+    credit_rows = await arun(
+        "SELECT COUNT(*) AS periods,COALESCE(SUM(credits_granted),0) AS credits_granted,"
+        "COALESCE(SUM(credits_used),0) AS credits_used,COALESCE(SUM(spend_reserved_usd),0) AS spend_reserved_usd,"
+        "COALESCE(SUM(spend_actual_usd),0) AS spend_actual_usd "
+        "FROM ai_periods WHERE ends_at>? AND starts_at<?",
+        (now, now),
+    )
     with _ai_cache_lock:
         cache_stats = dict(_ai_cache_counters)
     calls_30d = int(rows[0]["calls"] or 0)
@@ -7262,6 +7761,14 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "estimated_cost_today_usd": round(float(today[0]["estimated_cost_usd"] or 0), 6),
         "estimated_cost_30d_usd": round(float(rows[0]["estimated_cost_usd"] or 0), 6),
         "ai_users_30d": int(rows[0]["ai_users"] or 0),
+        "weighted_credit_periods": int(credit_rows[0]["periods"] or 0),
+        "weighted_credits_granted": int(credit_rows[0]["credits_granted"] or 0),
+        "weighted_credits_used": int(credit_rows[0]["credits_used"] or 0),
+        "weighted_spend_reserved_usd": round(float(credit_rows[0]["spend_reserved_usd"] or 0), 6),
+        "weighted_spend_charged_usd": round(float(credit_rows[0]["spend_actual_usd"] or 0), 6),
+        "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else float(GLOBAL_MONTHLY_SPEND_USD),
+        "global_budget_reserved_usd": round(float(month_budget_rows[0]["spend_reserved_usd"] or 0), 6) if month_budget_rows else 0.0,
+        "global_budget_charged_usd": round(float(month_budget_rows[0]["spend_actual_usd"] or 0), 6) if month_budget_rows else 0.0,
         "average_cost_per_user_usd": round(
             float(rows[0]["estimated_cost_usd"] or 0) /
             max(1, int(rows[0]["ai_users"] or 0)), 6
@@ -7354,20 +7861,23 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
     log_detail = ""
 
     if r.action == "grant_pro":
-        new_until = int(max(now_ts, int(u.get("pro_until") or 0)) + r.days * 86400)
-        await arun("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?", (new_until, uid))
+        current_until = int(u.get("pro_until") or 0)
+        current_start = int(u.get("pro_started_at") or 0)
+        new_start = current_start if current_until > now_ts and current_start > 0 else now_ts
+        new_until = int(max(now_ts, current_until) + r.days * 86400)
+        await arun("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?", (new_until, new_start, uid))
         dt_str = datetime.fromtimestamp(new_until, tz=timezone.utc).strftime("%d.%m.%Y")
         notify_msg = f"👑 Администратор активировал вам подписку <b>SnapEat Pro</b> на {r.days} дн. (до {dt_str})!"
         log_detail = f"grant_pro +{r.days}d -> {dt_str}"
     elif r.action == "revoke_pro":
-        await arun("UPDATE users SET pro_until=0 WHERE id=?", (uid,))
+        await arun("UPDATE users SET pro_until=0,pro_started_at=0 WHERE id=?", (uid,))
         notify_msg = "ℹ️ Ваша подписка SnapEat Pro была отключена администратором."
         log_detail = "revoke_pro"
     elif r.action == "add_credits":
         new_c = max(0, int(u.get("extra_ai_credits") or 0) + r.amount)
         await arun("UPDATE users SET extra_ai_credits=? WHERE id=?", (new_c, uid))
         if r.amount > 0:
-            notify_msg = f"🎁 Вам начислено +{r.amount} бонусных ИИ-запросов! Текущий баланс: {new_c}."
+            notify_msg = f"🎁 Вам начислено +{r.amount} бонусных AI-кредитов! Текущий баланс: {new_c}."
         log_detail = f"add_credits {r.amount:+d} (now {new_c})"
     elif r.action == "set_credits":
         new_c = max(0, r.amount)
@@ -7868,23 +8378,45 @@ async def admin_ai_health(init_data: str = "", x_init_data: str = Header(default
 
 @app.post("/api/admin/ai-test")
 async def admin_ai_test(init_data: str = "", x_init_data: str = Header(default="")):
-    require_admin(x_init_data or init_data)
+    admin = require_admin(x_init_data or init_data)
+    admin_uid = int(admin["id"])
+    text_request_id = uuid.uuid4().hex
+    text_billing = await asyncio.to_thread(_reserve_weighted_ai_credits, admin_uid, text_request_id, "food_text")
+    if not text_billing.get("ok"):
+        raise HTTPException(402, "Для тестирования AI нужны доступные кредиты администратора.")
     t0 = time.monotonic()
-    text_items = await ask_ai("1 варёное яйцо 55 г и огурец 100 г", "", label_mode=False)
+    try:
+        text_items = await _await_billed_ai(
+            text_request_id, "food_text", text_billing["tier"],
+            ask_ai("1 варёное яйцо 55 г и огурец 100 г", "", label_mode=False),
+        )
+    finally:
+        await asyncio.to_thread(_settle_weighted_ai_credits, admin_uid, text_request_id)
     elapsed_ms = round((time.monotonic() - t0) * 1000)
 
     tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     v0 = time.monotonic()
     vision_ok = True
     vision_err = ""
-    try:
-        v_items = await ask_ai("Распознай еду или продукты на фото", tiny_png, label_mode=False)
-        if not isinstance(v_items, list):
-            vision_ok = False
-            vision_err = "Некорректный ответ Vision"
-    except Exception as ve:
+    vision_request_id = uuid.uuid4().hex
+    vision_billing = await asyncio.to_thread(_reserve_weighted_ai_credits, admin_uid, vision_request_id, "food_photo")
+    if not vision_billing.get("ok"):
         vision_ok = False
-        vision_err = _err(ve)
+        vision_err = "Недостаточно кредитов администратора для Vision-теста"
+    else:
+        try:
+            v_items = await _await_billed_ai(
+                vision_request_id, "food_photo", vision_billing["tier"],
+                ask_ai("Распознай еду или продукты на фото", tiny_png, label_mode=False),
+            )
+            if not isinstance(v_items, list):
+                vision_ok = False
+                vision_err = "Некорректный ответ Vision"
+        except Exception as ve:
+            vision_ok = False
+            vision_err = _err(ve)
+        finally:
+            await asyncio.to_thread(_settle_weighted_ai_credits, admin_uid, vision_request_id)
     vision_ms = round((time.monotonic() - v0) * 1000)
 
     with _ai_health_lock:
@@ -8170,13 +8702,15 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
             rtype = promo.get("reward_type") or "pro_days"
             rval = max(1, int(promo.get("reward_value") or 1))
             if rtype == "pro_days":
-                cur.execute(_pg_sql("SELECT pro_until FROM users WHERE id=? FOR UPDATE"), (uid,))
+                cur.execute(_pg_sql("SELECT pro_until,pro_started_at FROM users WHERE id=? FOR UPDATE"), (uid,))
                 urow = cur.fetchone()
                 cur_until = int((urow["pro_until"] if urow else 0) or 0)
+                current_start = int((urow.get("pro_started_at") if urow else 0) or 0)
+                new_start = current_start if cur_until > now_ts and current_start > 0 else now_ts
                 new_until = int(max(now_ts, cur_until) + rval * 86400)
                 cur.execute(
-                    _pg_sql("UPDATE users SET pro_until=?, pro_exp_warn_3d=0, pro_exp_warn_0d=0 WHERE id=?"),
-                    (new_until, uid),
+                    _pg_sql("UPDATE users SET pro_until=?,pro_started_at=?,pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"),
+                    (new_until, new_start, uid),
                 )
                 return ("ok", {"reward_type": rtype, "reward_value": rval, "pro_until": new_until})
             elif rtype == "ai_credits":
@@ -8219,7 +8753,7 @@ async def redeem_promo(r: PromoRedeemReq, init_data: str = "", x_init_data: str 
         dt_str = datetime.fromtimestamp(info["pro_until"], tz=timezone.utc).strftime("%d.%m.%Y")
         msg = f"Промокод {clean_code} активирован! Подписка SnapEat Pro активна до {dt_str} (+{rval} дн.)."
     elif rtype == "ai_credits":
-        msg = f"Промокод {clean_code} активирован! Начислено +{rval} ИИ-запросов."
+        msg = f"Промокод {clean_code} активирован! Начислено +{rval} AI-кредитов."
     else:
         msg = f"Промокод {clean_code} активирован! Начислено +{rval} билетов на ИИ-рацион."
 

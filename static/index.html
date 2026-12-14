@@ -1559,6 +1559,9 @@
       try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { detail: text || ("HTTP " + res.status) }; }
 
       if (!res.ok) {
+        if (res.status === 402 && typeof openTariffsSheet === "function") {
+          try { openTariffsSheet(); } catch (_) {}
+        }
         const msg = (data && (data.detail || data.error || data.message)) || ("Ошибка сервера: HTTP " + res.status);
         const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
         err.status = res.status;
@@ -1957,7 +1960,7 @@
           <h3 class="title">🎟️ Промокоды</h3>
           <button class="chip" onclick="closeSheet()">✕</button>
         </div>
-        <p class="sub">Введите промокод, чтобы получить подписку SnapEat Pro, бонусные ИИ-запросы или билеты на рацион.</p>
+        <p class="sub">Введите промокод, чтобы получить подписку SnapEat Pro, бонусные AI-кредиты или билеты на рацион.</p>
         <label>Ваш промокод</label>
         <input id="promoCodeInput" type="text" maxlength="40" placeholder="Например: SNAPEAT2026" style="text-transform:uppercase;letter-spacing:0.6px;font-weight:750;" />
         <div class="row" style="margin-top:14px;gap:8px;">
@@ -2000,23 +2003,23 @@
       const ykReady = Boolean(S && S.yookassa_configured);
       const ai = (S && S.ai) || {};
       const proItem = items.find(item => item.id === "sub_30d") || {
-        id: "sub_30d", price_rub: 299, price_stars: 150, title: "SnapEat Pro · 1 мес"
+        id: "sub_30d", price_rub: 300, price_stars: 150, title: "SnapEat Pro · 1 мес"
       };
       const extraItems = items.filter(item => item.id !== "sub_30d");
-      const freeAiLimit = Math.max(0, num(ai.trial_monthly_limit, 5));
-      const proDailyLimit = Math.max(1, num(ai.pro_daily_limit, 40));
-      const proMonthlyLimit = Math.max(1, num(ai.pro_monthly_cap, 100));
+      const freeAiLimit = Math.max(0, num(ai.credits_granted, 5));
+      const proDailyLimit = 10;
+      const proMonthlyLimit = 100;
       const freeMealPlans = Math.max(0, num(ai.free_mealplan_limit, 1));
-      const monthlyPrice = Math.max(0, Math.round(num(proItem.price_rub, 299)));
+      const monthlyPrice = Math.max(0, Math.round(num(proItem.price_rub, 300)));
       const dailyPrice = (monthlyPrice / 30).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
       const priceLine = monthlyPrice.toLocaleString("ru-RU") + " ₽";
       const trialButton = ai.pro_trial_eligible
         ? '<button class="btn accent" onclick="startProTrial()">🎁 Попробовать Pro бесплатно · 3 дня</button>'
         : "";
       const proFeatures = [
-        ["AI-анализ еды", `${freeAiLimit} / месяц`, `до ${proDailyLimit} в день · ${proMonthlyLimit} / мес.`],
-        ["Персональные рационы", `${freeMealPlans} бесплатно`, "Без ограничений"],
-        ["Недельное меню", "По лимиту / билету", "Без ограничений"],
+        ["AI-анализ еды", `${freeAiLimit} кредитов / месяц · 1 операция в день`, `${proMonthlyLimit} кредитов / 30 дней · до ${proDailyLimit} в день`],
+        ["Персональные рационы", `${freeMealPlans} локальный рацион`, "AI-дневной рацион · 5 кредитов"],
+        ["Недельное меню", "Локальный вариант", "AI-недельное меню · 10 кредитов"],
         ["Расширенная аналитика", "—", "7, 30 и 90 дней"],
         ["Персональные AI-инсайты", "—", "Анализ за 90 дней"],
         ["Быстрый повтор еды", "1 раз в день", "Без ограничений"]
@@ -2059,7 +2062,7 @@
         <section class="premium-hero">
           <div class="premium-kicker">👑 ТВОЙ ПЕРСОНАЛЬНЫЙ ПЛАН НА РЕЗУЛЬТАТ</div>
           <h2 class="premium-title">Больше ясности. Больше контроля. Больше пользы.</h2>
-          <div class="premium-copy">Расширь возможности дневника: анализируй динамику, получай персональные AI-выводы и составляй рацион без лимита.</div>
+          <div class="premium-copy">Расширь возможности дневника: 100 взвешенных AI-кредитов на 30 дней, персональная аналитика, AI-рационы и умные замены блюд.</div>
           <div class="premium-price-line">
             <span class="premium-price">${priceLine}</span>
             <span class="premium-price-period">за 30 дней</span>
@@ -2336,7 +2339,7 @@
           <div class="row">
             <div class="row-tight">
               <div class="logo">Snap<span>Eat</span></div>
-              <span class="pill ${isPro ? "pro" : "accent"}" onclick="openTariffsSheet()">${isPro ? `👑 PRO · ${proDaysLeft} дн.` : ("ИИ: " + num(ai.trial_remaining) + "/" + num(ai.trial_monthly_limit || 5))}</span>
+              <span class="pill ${isPro ? "pro" : "accent"}" onclick="openTariffsSheet()">${isPro ? `👑 PRO · ${proDaysLeft} дн.` : ("AI: " + num(ai.credits_remaining, num(ai.trial_remaining)) + "/" + num(ai.credits_granted, num(ai.trial_monthly_limit || 5)) + " кредитов")}</span>
               ${num(ai.extra_ai_credits) > 0 ? `<span class="pill gold" onclick="openTariffsSheet()">⚡ +${num(ai.extra_ai_credits)}</span>` : ""}
             </div>
             <div class="row-tight">
@@ -2346,6 +2349,15 @@
             </div>
           </div>
           ${TAB === "today" ? buildWeekStripHtml() : ""}
+          ${!isPro && num(ai.credits_remaining, 5) > 0 && num(ai.credits_remaining, 5) <= 2 ? `
+            <div class="sub" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(255,184,77,.08);">
+              Осталось ${num(ai.credits_remaining, 0)} AI-кредита. В SnapEat Pro — 100 кредитов на 30 дней. Дневник, каталог и ручные записи останутся бесплатными.
+              <button class="chip" style="margin-top:8px;" onclick="openTariffsSheet()">Посмотреть Pro</button>
+            </div>` : (!isPro && num(S.streak) >= 3 ? `
+            <div class="sub" style="margin-top:10px;padding:10px 12px;border-radius:12px;background:rgba(255,184,77,.06);">
+              ${num(S.streak)} дня подряд в дневнике — отличный ритм. Pro добавляет 100 AI-кредитов на 30 дней, а базовый дневник остаётся бесплатным.
+              <button class="chip" style="margin-top:8px;" onclick="openTariffsSheet()">Узнать о Pro</button>
+            </div>` : "")}
         </div>
       `;
 
@@ -2946,7 +2958,7 @@
               <div class="profile-main-heading">
                 <span class="profile-eyebrow">ТВОЁ ПРОСТРАНСТВО</span>
                 <h2 class="title">Мой профиль</h2>
-                <p class="sub">${isPro ? `SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}` : "Базовый тариф · ИИ: " + num(ai.trial_remaining) + " из " + num(ai.trial_monthly_limit || 5)}</p>
+                <p class="sub">${isPro ? `SnapEat Pro · ещё <b>${proDaysLeft} дн.</b> · до ${new Date(proUntil * 1000).toLocaleDateString("ru-RU")}` : "Базовый тариф · AI-кредиты: " + num(ai.credits_remaining, num(ai.trial_remaining)) + " из " + num(ai.credits_granted, num(ai.trial_monthly_limit || 5))}</p>
               </div>
               <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "👑 PRO" : "Free"}</span>
             </div>
@@ -3006,7 +3018,7 @@
               <div class="row">
                 <div class="f1">
                   <h3 class="h3" style="margin:0;">🎁 Пригласить друга (+5 ИИ)</h3>
-                  <p class="sub">Приглашено друзей: <b>${num(S.ref_count)}</b>. Вы оба получите по +5 ИИ-запросов.</p>
+                  <p class="sub">Приглашено друзей: <b>${num(S.ref_count)}</b>. Вы оба получите по +5 AI-кредитов.</p>
                 </div>
                 <button class="btn sm secondary" onclick="copyRefLink()">Скопировать</button>
               </div>
@@ -3464,8 +3476,8 @@
       } catch (e) {
         haptic("error");
         if (Number(e && e.status) === 402) {
-          setStatus("Лимит ИИ-запросов закончился. Выберите пакет или SnapEat Pro.");
-          toast("Лимит запросов исчерпан");
+          setStatus("Лимит AI-кредитов закончился. Выберите пакет или SnapEat Pro.");
+          toast("Лимит AI-кредитов исчерпан");
           if (typeof openTariffsSheet === "function") openTariffsSheet();
         } else if (Number(e && e.status) === 409) {
           setStatus("Этот запрос уже обрабатывается. Подождите и обновите результат.");
