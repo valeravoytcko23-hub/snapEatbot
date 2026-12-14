@@ -3843,7 +3843,7 @@
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
                 if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && st.status === "canceled") { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
+                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
               })
               .catch(() => {});
           }, delay);
