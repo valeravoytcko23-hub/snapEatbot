@@ -4750,7 +4750,7 @@ async def on_voice_msg(m: Message):
         file_info = await bot.get_file(m.voice.file_id)
         buf = await bot.download_file(file_info.file_path)
         audio_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
-        transcript = await _await_billed_ai(request_id, "food_text", billing["tier"], transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg"))
+        transcript = await _await_billed_ai(request_id, "food_voice", billing["tier"], transcribe_voice_audio(audio_bytes, m.voice.mime_type or "audio/ogg"))
     except Exception as e:
         # The transcription provider may already have incurred a charge; keep the
         # conservative reservation rather than refunding spend that cannot be verified.
