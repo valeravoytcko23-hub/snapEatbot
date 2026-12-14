@@ -705,6 +705,20 @@ def init_db():
         """
     )
     run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
+    run(
+        """
+        CREATE TABLE IF NOT EXISTS request_rate_limits(
+            uid BIGINT NOT NULL,
+            bucket TEXT NOT NULL,
+            window_started_at BIGINT NOT NULL,
+            hits INT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL,
+            PRIMARY KEY(uid,bucket)
+        )
+        """
+    )
+    run("CREATE INDEX IF NOT EXISTS ix_request_rate_limits_updated ON request_rate_limits(updated_at)")
+
 
 
     run(
@@ -1030,26 +1044,52 @@ def _prune_broadcast_jobs():
 def check_flood(uid: int, bucket: str = "ai") -> bool:
     if not uid or uid in ADMIN_IDS:
         return True
-    now = time.monotonic()
-    k = (int(uid), str(bucket or "ai"))
-    with _ai_health_lock:
-        arr = [t for t in _user_flood_hits.get(k, []) if now - t <= FLOOD_WINDOW_SEC]
-        if arr:
+    now_ts = int(time.time())
+    clean_bucket = str(bucket or "ai")[:48]
+
+    # A single PostgreSQL upsert makes the limit atomic across workers/instances.
+    try:
+        def _op(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    _pg_sql(
+                        "INSERT INTO request_rate_limits(uid,bucket,window_started_at,hits,updated_at) "
+                        "VALUES(?,?,?,1,?) "
+                        "ON CONFLICT(uid,bucket) DO UPDATE SET "
+                        "hits=CASE WHEN request_rate_limits.window_started_at < ? THEN 1 "
+                        "ELSE request_rate_limits.hits+1 END, "
+                        "window_started_at=CASE WHEN request_rate_limits.window_started_at < ? "
+                        "THEN EXCLUDED.window_started_at ELSE request_rate_limits.window_started_at END, "
+                        "updated_at=EXCLUDED.updated_at RETURNING hits"
+                    ),
+                    (
+                        int(uid), clean_bucket, now_ts, now_ts,
+                        now_ts - FLOOD_WINDOW_SEC, now_ts - FLOOD_WINDOW_SEC,
+                    ),
+                )
+                row = cur.fetchone()
+                return int(row["hits"] or 0) if row else FLOOD_MAX_HITS + 1
+
+        hits = int(_run_in_conn(_op))
+        return hits <= FLOOD_MAX_HITS
+    except Exception as exc:
+        # If Neon is temporarily unavailable, retain a local emergency limiter.
+        log.warning("Persistent rate limiter unavailable; using process-local fallback: %s", _err(exc))
+        now = time.monotonic()
+        k = (int(uid), clean_bucket)
+        with _ai_health_lock:
+            arr = [t for t in _user_flood_hits.get(k, []) if now - t <= FLOOD_WINDOW_SEC]
+            if len(arr) >= FLOOD_MAX_HITS:
+                _user_flood_hits[k] = arr
+                return False
+            arr.append(now)
             _user_flood_hits[k] = arr
-        else:
-            _user_flood_hits.pop(k, None)
-        if len(arr) >= FLOOD_MAX_HITS:
-            return False
-        arr.append(now)
-        _user_flood_hits[k] = arr
-        if len(_user_flood_hits) > MAX_FLOOD_TRACKED_USERS:
-            stale_keys = [
-                key for key, ts_list in _user_flood_hits.items()
-                if not ts_list or (now - ts_list[-1]) > FLOOD_WINDOW_SEC
-            ]
-            for key in stale_keys[: len(_user_flood_hits) - MAX_FLOOD_TRACKED_USERS]:
-                _user_flood_hits.pop(key, None)
-        return True
+            if len(_user_flood_hits) > MAX_FLOOD_TRACKED_USERS:
+                stale = [key for key, values in _user_flood_hits.items()
+                         if not values or now - values[-1] > FLOOD_WINDOW_SEC]
+                for key in stale[:len(_user_flood_hits) - MAX_FLOOD_TRACKED_USERS]:
+                    _user_flood_hits.pop(key, None)
+            return True
 
 
 def _normalize_username(raw_username: str) -> str:
@@ -1151,7 +1191,8 @@ def auth(init: str) -> dict:
             raise ValueError
         auth_date = int(data["auth_date"])
         now_ts = int(time.time())
-        if now_ts - auth_date > 172800 or auth_date > now_ts + 60:
+        max_auth_age = max(60, int(os.getenv("TELEGRAM_INIT_DATA_MAX_AGE_SEC", "86400")))
+        if now_ts - auth_date > max_auth_age or auth_date > now_ts + 60:
             raise ValueError
         user_data = json.loads(data["user"])
         user_id = int(user_data.get("id") or 0)
