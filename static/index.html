@@ -1511,6 +1511,30 @@
       const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 60000;
       const fetchOpts = Object.assign({}, opts);
       delete fetchOpts.timeoutMs;
+      let entryIdempotencyStorageKey = "";
+      if (String(path || "").split("?")[0] === "/api/entry" && String(opts.method || "GET").toUpperCase() === "POST" && typeof opts.body === "string") {
+        try {
+          const entryPayload = JSON.parse(opts.body);
+          if (!entryPayload.request_id) {
+            const fingerprintSource = JSON.stringify(entryPayload);
+            let fingerprint = 2166136261;
+            for (let i = 0; i < fingerprintSource.length; i++) {
+              fingerprint ^= fingerprintSource.charCodeAt(i);
+              fingerprint = Math.imul(fingerprint, 16777619);
+            }
+            entryIdempotencyStorageKey = "snapeat_entry_request:" + (fingerprint >>> 0).toString(16);
+            let entryRequestId = "";
+            try { entryRequestId = localStorage.getItem(entryIdempotencyStorageKey) || ""; } catch (_) {}
+            if (!entryRequestId) {
+              entryRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+                ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+              try { localStorage.setItem(entryIdempotencyStorageKey, entryRequestId); } catch (_) {}
+            }
+            entryPayload.request_id = entryRequestId;
+            fetchOpts.body = JSON.stringify(entryPayload);
+          }
+        } catch (_) {}
+      }
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const tid = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
       let res;
@@ -1539,6 +1563,9 @@
         const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
         err.status = res.status;
         throw err;
+      }
+      if (entryIdempotencyStorageKey) {
+        try { localStorage.removeItem(entryIdempotencyStorageKey); } catch (_) {}
       }
       return data;
     }
