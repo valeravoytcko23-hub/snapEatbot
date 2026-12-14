@@ -2018,7 +2018,7 @@
         : "";
       const proFeatures = [
         ["AI-анализ еды", `${freeAiLimit} кредитов / месяц · 1 операция в день`, `${proMonthlyLimit} кредитов / 30 дней · до ${proDailyLimit} в день`],
-        ["Персональные рационы", `${freeMealPlans} локальный рацион`, "AI-дневной рацион · 5 кредитов"],
+        ["Персональные рационы", `${freeMealPlans} локальный рацион / неделю`, "AI-дневной рацион · 5 кредитов"],
         ["Недельное меню", "Локальный вариант", "AI-недельное меню · 10 кредитов"],
         ["Расширенная аналитика", "—", "7, 30 и 90 дней"],
         ["Персональные AI-инсайты", "—", "Анализ за 90 дней"],
@@ -2811,7 +2811,7 @@
           <div class="card-emerald">
             <div class="row">
               <h2 class="title">ИИ-рацион под КБЖУ</h2>
-              <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "Безлимит PRO" : `Доступно: ${num(ai.free_mealplan_remaining) + num(ai.mealplan_credits)}`}</span>
+              <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "PRO · AI-кредиты по тарифу" : `Доступно: ${num(ai.free_mealplan_remaining) + num(ai.mealplan_credits)}`}</span>
             </div>
             <p class="sub">Персональное меню из доступных продуктов строго под остаток калорий и макросов (в стиле Yazio и Lifesum).</p>
             <div class="mealplan-pref-head"><b>Каким сделать меню?</b><span class="sub">Можно выбрать несколько</span></div>

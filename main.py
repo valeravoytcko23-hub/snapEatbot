@@ -26,7 +26,7 @@ from ai_billing import (
     FREE_DAILY_OPERATIONS, FREE_MONTHLY_CREDITS, FREE_MONTHLY_PHOTO_OPERATIONS,
     FREE_MONTHLY_SPEND_USD, GLOBAL_MONTHLY_SPEND_USD, PRO_DAILY_CREDITS,
     PRO_PERIOD_CREDITS, PRO_PERIOD_SPEND_USD, food_feature, mealplan_uses_ai,
-    operation_credits, rolling_period,
+    operation_credits, rolling_period, weekly_period_key,
 )
 from gamification import ACHIEVEMENTS, build_daily_tasks, level_for_xp, longest_streak
 from analytics import build_analytics
@@ -602,6 +602,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_month TEXT DEFAULT ''")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_month_used INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_mealplan_used INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_mealplan_week TEXT NOT NULL DEFAULT ''")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workouts_per_week INT DEFAULT 2")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS workout_type TEXT DEFAULT 'mixed'")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS food_pref TEXT DEFAULT 'balanced'")
@@ -3508,7 +3509,7 @@ def ai_status(u):
     pro_month_used = (u.get("pro_month_used") or 0) if (u.get("pro_month") or "") == cur_month else 0
     pro_month_remaining = max(global_pro_month_cap - pro_month_used, 0) if pro else 0
 
-    free_mp_used = int(u.get("free_mealplan_used") or 0)
+    free_mp_used = int(u.get("free_mealplan_used") or 0) if str(u.get("free_mealplan_week") or "") == weekly_period_key(int(now_ts)) else 0
     free_mp_remaining = max(FREE_MEALPLAN_LIMIT - free_mp_used, 0)
 
     daily_limit = pro_daily_limit if pro else free_limit
@@ -3648,11 +3649,12 @@ def refund_ai_quota(uid: int, source: str, period_month: str):
 
 def consume_mealplan_quota(uid: int) -> str:
     now_ts = int(time.time())
+    week_key = weekly_period_key(now_ts)
 
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
-                _pg_sql("SELECT pro_until, mealplan_credits, free_mealplan_used, is_blocked FROM users WHERE id=? FOR UPDATE"),
+                _pg_sql("SELECT pro_until, mealplan_credits, free_mealplan_used, free_mealplan_week, is_blocked FROM users WHERE id=? FOR UPDATE"),
                 (uid,),
             )
             row = cur.fetchone()
@@ -3660,11 +3662,11 @@ def consume_mealplan_quota(uid: int) -> str:
                 return ""
             if (row.get("pro_until") or 0) > now_ts:
                 return "pro"
-            free_used = int(row.get("free_mealplan_used") or 0)
+            free_used = int(row.get("free_mealplan_used") or 0) if str(row.get("free_mealplan_week") or "") == week_key else 0
             if free_used < FREE_MEALPLAN_LIMIT:
                 cur.execute(
-                    _pg_sql("UPDATE users SET free_mealplan_used=? WHERE id=?"),
-                    (free_used + 1, uid),
+                    _pg_sql("UPDATE users SET free_mealplan_used=?,free_mealplan_week=? WHERE id=?"),
+                    (free_used + 1, week_key, uid),
                 )
                 return "free_trial"
             tickets = int(row.get("mealplan_credits") or 0)
@@ -3681,16 +3683,16 @@ def consume_mealplan_quota(uid: int) -> str:
 
 def refund_mealplan_quota(uid: int, source: str):
     if source == "free_trial":
+        week_key = weekly_period_key(int(time.time()))
         run(
-            "UPDATE users SET free_mealplan_used=GREATEST(COALESCE(free_mealplan_used,0)-1,0) WHERE id=?",
-            (uid,),
+            "UPDATE users SET free_mealplan_used=GREATEST(COALESCE(free_mealplan_used,0)-1,0) WHERE id=? AND free_mealplan_week=?",
+            (uid, week_key),
         )
     elif source == "ticket":
         run(
             "UPDATE users SET mealplan_credits=COALESCE(mealplan_credits,0)+1 WHERE id=?",
             (uid,),
         )
-
 
 async def transcribe_voice_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
     if not audio_bytes:

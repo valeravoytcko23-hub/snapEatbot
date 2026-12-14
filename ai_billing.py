@@ -1,6 +1,7 @@
 """SnapEat weighted AI credit policy. Monetary reservations are conservative budget units."""
 from __future__ import annotations
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 
 FREE_MONTHLY_CREDITS = 5
@@ -35,6 +36,12 @@ def estimate_cost_usd(prompt_tokens:int,completion_tokens:int,input_rate,output_
         if ir<=0 or orr<=0: raise ValueError("AI model pricing must be configured with positive rates")
         return ((Decimal(max(0,int(prompt_tokens)))*ir+Decimal(max(0,int(completion_tokens)))*orr)/Decimal(1_000_000)).quantize(Decimal("0.000001"))
     except (InvalidOperation,TypeError) as exc: raise ValueError("AI model pricing is missing or invalid") from exc
+
+def weekly_period_key(now_ts: int) -> str:
+    """Return the ISO week key in the app's Moscow business timezone."""
+    local = datetime.fromtimestamp(int(now_ts), tz=ZoneInfo("Europe/Moscow"))
+    iso = local.isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
 
 def mealplan_uses_ai(source:str|None)->bool:
     return str(source or "").strip().lower() in {"pro","ticket"}

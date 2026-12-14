@@ -35,3 +35,6 @@ ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS tier TEXT NOT NULL DEFAULT 'unknow
 ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS cost_source TEXT NOT NULL DEFAULT 'unpriced';
 ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS billable BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE INDEX IF NOT EXISTS ix_ai_usage_request_id ON ai_usage(request_id);
+
+-- Free local meal-plan entitlement is weekly; existing users receive a fresh week on first use.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS free_mealplan_week TEXT NOT NULL DEFAULT '';

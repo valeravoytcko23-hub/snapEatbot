@@ -1,7 +1,7 @@
 import unittest
 from decimal import Decimal
 from datetime import datetime, timezone
-from ai_billing import FREE_MONTHLY_CREDITS, PRO_PERIOD_CREDITS, PRO_DAILY_CREDITS, estimate_cost_usd, food_feature, mealplan_uses_ai, operation_credits, rolling_period
+from ai_billing import FREE_MONTHLY_CREDITS, PRO_PERIOD_CREDITS, PRO_DAILY_CREDITS, estimate_cost_usd, food_feature, mealplan_uses_ai, operation_credits, rolling_period, weekly_period_key
 
 class WeightedCreditPolicyTests(unittest.TestCase):
  def test_allowances(self):
@@ -21,6 +21,12 @@ class WeightedCreditPolicyTests(unittest.TestCase):
  def test_food_feature_selection(self):
   self.assertEqual(food_feature("hi"),"food_text"); self.assertEqual(food_feature("hi",voice=True),"food_voice"); self.assertEqual(food_feature("","b64"),"food_photo")
   self.assertEqual(food_feature("","b64",True),"food_label")
+ def test_weekly_mealplan_period_uses_moscow_iso_week(self):
+  # 2026-12-14 00:30 Moscow is still 2026-12-13 UTC.
+  ts=int(datetime(2026,12,13,21,30,tzinfo=timezone.utc).timestamp())
+  self.assertEqual(weekly_period_key(ts),"2026-W51")
+  next_week=int(datetime(2026,12,20,21,30,tzinfo=timezone.utc).timestamp())
+  self.assertEqual(weekly_period_key(next_week),"2026-W52")
  def test_free_mealplan_is_local_only(self):
   self.assertFalse(mealplan_uses_ai("free_trial")); self.assertFalse(mealplan_uses_ai("unknown")); self.assertTrue(mealplan_uses_ai("pro"))
 
