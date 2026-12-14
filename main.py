@@ -3768,6 +3768,64 @@ def credit_payment(
     return ok
 
 
+def finalize_yookassa_refund(payment_id: str) -> bool:
+    """Reverse remaining entitlement once a full YooKassa refund is verified."""
+    charge_id = f"yk:{payment_id}"
+    now_ts = int(time.time())
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                _pg_sql("SELECT uid,item_id,provider,status FROM payments WHERE charge_id=? FOR UPDATE"),
+                (charge_id,),
+            )
+            payment = cur.fetchone()
+            if not payment:
+                return False
+            if payment["status"] == "refunded":
+                return True
+            if payment["provider"] != "yookassa" or payment["status"] != "succeeded":
+                return False
+            uid = int(payment["uid"])
+            item = CATALOG.get(payment["item_id"])
+            if not item:
+                return False
+            cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
+            if cur.fetchone() is None:
+                raise RuntimeError(f"refund user {uid} does not exist")
+            if item["kind"] == "pack":
+                cur.execute(
+                    _pg_sql("UPDATE users SET extra_ai_credits=GREATEST(0,COALESCE(extra_ai_credits,0)-?) WHERE id=?"),
+                    (int(item["credits"]), uid),
+                )
+            elif item["kind"] == "mealplan":
+                cur.execute(
+                    _pg_sql("UPDATE users SET mealplan_credits=GREATEST(0,COALESCE(mealplan_credits,0)-?) WHERE id=?"),
+                    (int(item["credits"]), uid),
+                )
+            else:
+                cur.execute(
+                    _pg_sql("UPDATE users SET pro_until=GREATEST(0,COALESCE(pro_until,0)-?),pro_exp_warn_3d=0,pro_exp_warn_0d=0 WHERE id=?"),
+                    (int(item["days"]) * 86400, uid),
+                )
+            cur.execute(
+                _pg_sql("UPDATE payments SET status='refunded',refunded_at=? WHERE charge_id=? AND status='succeeded'"),
+                (now_ts, charge_id),
+            )
+            cur.execute(
+                _pg_sql("UPDATE payment_orders SET status='refunded',updated_at=? WHERE payment_id=?"),
+                (now_ts, payment_id),
+            )
+            return cur.rowcount == 1
+
+    ok = bool(_run_in_conn(_op))
+    if ok:
+        global _admin_stats_cache
+        _admin_stats_cache = None
+        db_log("INFO", "payment_refunded", f"YooKassa refund {payment_id}")
+    return ok
+
+
 def finalize_star_refund(charge_id: str) -> bool:
     """Atomically reverse the still-available entitlement after Telegram confirms a Stars refund."""
     now_ts = int(time.time())
@@ -6230,6 +6288,26 @@ async def _fetch_yookassa_payment(payment_id: str) -> dict:
         raise HTTPException(502, "ЮKassa вернула некорректный ответ")
 
 
+async def _fetch_yookassa_refund(refund_id: str) -> dict:
+    if not _yookassa_configured():
+        raise HTTPException(503, "ЮKassa не настроена")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+            response = await client.get(
+                f"{YOOKASSA_API_BASE}/refunds/{refund_id}",
+                auth=(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY),
+            )
+    except Exception as exc:
+        log.error("YooKassa refund lookup failed: %s", _err(exc))
+        raise HTTPException(502, "Не удалось проверить возврат в ЮKassa")
+    if response.status_code != 200:
+        raise HTTPException(502, "ЮKassa не подтвердила статус возврата")
+    try:
+        return response.json()
+    except Exception:
+        raise HTTPException(502, "ЮKassa вернула некорректный ответ по возврату")
+
+
 async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_uid: int | None = None) -> tuple[bool, bool]:
     """Returns (valid, newly_credited); all money/ownership checks happen against YooKassa API data."""
     if verified.get("id") != payment_id or verified.get("status") != "succeeded" or verified.get("paid") is not True:
@@ -6361,6 +6439,7 @@ async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_
     metadata = verified.get("metadata") or {}
     if str(metadata.get("user_id") or "") != str(user["id"]):
         raise HTTPException(403, "Этот платёж принадлежит другому пользователю")
+    await asyncio.to_thread(_update_yookassa_order_status, clean_id, str(verified.get("status") or "unknown"))
     valid, newly_credited = await _credit_verified_yookassa(clean_id, verified, int(user["id"]))
     already_credited = False
     if valid and not newly_credited:
@@ -6377,6 +6456,34 @@ async def yookassa_webhook(request: Request):
         raise HTTPException(400, "Некорректный JSON вебхука")
     event_type = event.get("event") if isinstance(event, dict) else None
     obj = event.get("object") if isinstance(event, dict) else None
+    if event_type == "refund.succeeded" and isinstance(obj, dict):
+        refund_id = str(obj.get("id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", refund_id):
+            return {"ok": True, "ignored": True}
+        refund = await _fetch_yookassa_refund(refund_id)
+        if refund.get("id") != refund_id or refund.get("status") != "succeeded":
+            return {"ok": True, "ignored": True}
+        payment_id = str(refund.get("payment_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", payment_id):
+            return {"ok": True, "ignored": True}
+        original = await _fetch_yookassa_payment(payment_id)
+        metadata = original.get("metadata") or {}
+        item = CATALOG.get(str(metadata.get("item_id") or ""))
+        try:
+            refund_uid = int(metadata.get("user_id"))
+        except (TypeError, ValueError):
+            return {"ok": True, "ignored": True}
+        if (original.get("id") != payment_id or original.get("paid") is not True
+                or not item or refund_uid <= 0
+                or not _money_matches(original.get("amount"), float(item["price_rub"]))):
+            return {"ok": True, "ignored": True}
+        if not _money_matches(refund.get("amount"), float(item["price_rub"])):
+            await adb_log("WARNING", "yookassa_partial_refund_review", f"refund={refund_id}; payment={payment_id}", refund_uid)
+            await asyncio.to_thread(_update_yookassa_order_status, payment_id, "partial_refund_review")
+            return {"ok": True, "partial_refund_review": True}
+        finalized = await asyncio.to_thread(finalize_yookassa_refund, payment_id)
+        return {"ok": True, "refunded": finalized, "payment_id": payment_id}
+
     payment_id = (obj or {}).get("id") if isinstance(obj, dict) else None
     if event_type != "payment.succeeded" or not isinstance(payment_id, str):
         return {"ok": True, "ignored": True}
