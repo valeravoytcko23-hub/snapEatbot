@@ -6534,6 +6534,18 @@ async def yookassa_webhook(request: Request):
             await adb_log("WARNING", "yookassa_partial_refund_review", f"refund={refund_id}; payment={payment_id}", refund_uid)
             await asyncio.to_thread(_update_yookassa_order_status, payment_id, "partial_refund_review")
             return {"ok": True, "partial_refund_review": True}
+        # A refund event can race ahead of the payment.succeeded webhook. In that
+        # case, persist the verified payment first, then reverse it in the same
+        # idempotent ledger flow without sending a misleading purchase notification.
+        existing_payment = await arun(
+            "SELECT charge_id FROM payments WHERE charge_id=? LIMIT 1", (f"yk:{payment_id}",)
+        )
+        if not existing_payment:
+            await asyncio.to_thread(get_user, refund_uid)
+            await asyncio.to_thread(
+                credit_payment, refund_uid, str(metadata.get("item_id")), f"yk:{payment_id}",
+                0, float(item["price_rub"]), "yookassa", "succeeded", metadata
+            )
         finalized = await asyncio.to_thread(finalize_yookassa_refund, payment_id)
         return {"ok": True, "refunded": finalized, "payment_id": payment_id}
 
