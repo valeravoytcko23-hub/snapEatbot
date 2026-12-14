@@ -3334,12 +3334,16 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
             if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= FREE_MONTHLY_PHOTO_OPERATIONS:
                 return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
-            remaining = int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0)
-            source = "period" if charge_credits else "ticket"
+            remaining = max(0, int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0))
+            source = "ticket" if not charge_credits else "period"
             extra = int(user.get("extra_ai_credits") or 0)
-            if charge_credits and remaining < credits:
-                if extra < credits:
-                    return {"ok": False, "reason": "credits_exhausted", "tier": tier, "period_key": period_key}
+            period_debit = min(remaining, credits) if charge_credits else 0
+            extra_debit = credits - period_debit if charge_credits else 0
+            if extra_debit > extra:
+                return {"ok": False, "reason": "credits_exhausted", "tier": tier, "period_key": period_key}
+            if extra_debit and period_debit:
+                source = "mixed"
+            elif extra_debit:
                 source = "extra"
             unit_budget = Decimal(str(period.get("spend_limit_usd") or spend_limit)) / Decimal(max(1, grant))
             reserve_cost = (unit_budget * Decimal(credits)).quantize(Decimal("0.000001"))
@@ -3357,21 +3361,14 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
             if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
-            if source == "extra":
-                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (credits, int(uid)))
-            if source == "period":
+            if extra_debit:
+                cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (extra_debit, int(uid)))
+            if charge_credits:
                 cur.execute(_pg_sql(
                     "UPDATE ai_periods SET credits_used=credits_used+?,spend_reserved_usd=spend_reserved_usd+?,"
                     "daily_credits_used=?,daily_key=?,daily_operations_used=?,"
                     "photo_operations_used=photo_operations_used+?,updated_at=? WHERE uid=? AND period_key=?"
-                ), (credits, str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
-                    1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
-            elif source == "extra":
-                cur.execute(_pg_sql(
-                    "UPDATE ai_periods SET spend_reserved_usd=spend_reserved_usd+?,daily_credits_used=?,"
-                    "daily_key=?,daily_operations_used=?,photo_operations_used=photo_operations_used+?,updated_at=? "
-                    "WHERE uid=? AND period_key=?"
-                ), (str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
+                ), (period_debit, str(reserve_cost), daily_used + credits, day_key, daily_ops + 1,
                     1 if feature in ("food_photo", "food_label") else 0, now_ts, int(uid), period_key))
             else:  # a separately purchased meal-plan ticket covers credits, not provider spend
                 cur.execute(_pg_sql(
@@ -3382,7 +3379,7 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserve_cost), now_ts, month_key))
             metadata = {"feature": feature, "tier": tier, "credits": credits,
-                        "credits_debited": credits if charge_credits else 0, "source": source,
+                        "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
                         "period_key": period_key, "month_key": month_key, "reserved_cost_usd": str(reserve_cost)}
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
