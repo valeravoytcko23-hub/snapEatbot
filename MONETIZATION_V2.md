@@ -18,10 +18,14 @@
 ## Implementation status
 - Weighted period ledger, credit reservation/settlement, purchased-credit top-up, per-user/global spend reservations and provider token attribution are implemented in the feature branch.
 - Mini App shows weighted credit balance and separately purchased credits; admin panel exposes weighted usage/spend totals and provider-rate settings.
-- Free meal-plan generation stays local; PRO/ticket AI plans are metered.
+- Free meal-plan generation stays local and is limited to one generation per ISO week in Europe/Moscow; PRO/ticket AI plans are metered.
 - YooKassa checkout persists each order amount and verifies webhook amount against that immutable order amount, so a new 300 RUB catalogue price does not rewrite pending 299 RUB orders.
 - SQL migration is included and has been applied to isolated Neon test branch `snap-eat-monetization-v2-test`. Production branch has not been migrated.
 - GitHub Actions compile, JavaScript syntax, import smoke test and unit-test checks passed on the current feature branch as of the last completed run.
 
 ## Release gate
 Do not merge or deploy until a human has verified the real provider token rates and saved them in the admin panel, reviewed the diff, and approved the production database migration/deploy. Production database and Render have not been changed by this work.
+
+
+## Follow-up hardening
+- The Free local meal-plan entitlement is now keyed by ISO week in Europe/Moscow. Existing lifetime counters remain compatible: the first request in a new week resets the effective usage without deleting historical data. Failed generation refunds only the same week's quota.
