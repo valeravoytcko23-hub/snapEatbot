@@ -3347,7 +3347,23 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
             if cur.fetchone():
                 return
             meta = json.loads(row.get("metadata_json") or "{}")
-            cost = Decimal(str(meta.get("reserved_cost_usd") or 0))
+            reserved_cost = Decimal(str(meta.get("reserved_cost_usd") or 0))
+            cur.execute(_pg_sql(
+                "SELECT COUNT(*) AS calls,COALESCE(SUM(estimated_cost_usd),0) AS actual_cost,"
+                "COUNT(*) FILTER (WHERE cost_source='unpriced') AS unpriced_calls "
+                "FROM ai_usage WHERE uid=? AND request_id=?"
+            ), (int(uid), request_id))
+            usage_row = cur.fetchone() or {}
+            calls = int(usage_row.get("calls") or 0)
+            # Use provider token pricing only when every recorded attempt is priced.
+            # Otherwise retain the conservative pre-call reservation; zero is never
+            # interpreted as evidence that a provider call was free.
+            if calls > 0 and int(usage_row.get("unpriced_calls") or 0) == 0:
+                cost = Decimal(str(usage_row.get("actual_cost") or 0))
+            else:
+                cost = reserved_cost
+            meta["actual_cost_usd"] = str(cost)
+            meta["cost_source"] = "provider_token_rates" if calls > 0 and int(usage_row.get("unpriced_calls") or 0) == 0 else "conservative_reservation"
             period_key = str(meta.get("period_key") or "")
             month_key = str(meta.get("month_key") or _current_month_str())
             cur.execute(_pg_sql(
