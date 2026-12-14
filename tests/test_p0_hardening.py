@@ -42,6 +42,8 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('event_type == "refund.succeeded"', source)
         self.assertIn("def finalize_yookassa_refund(", source)
         self.assertIn("status='refunded'", source)
+        self.assertIn("status='refund_review'", source)
+        self.assertIn("Never subtract from a newer entitlement grant", source)
 
     def test_frontend_reuses_ai_and_checkout_idempotency_keys(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
