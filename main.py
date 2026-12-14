@@ -231,7 +231,7 @@ CATALOG = {
         "monthly_cap": PRO_MONTHLY_REQUEST_CAP,
         "price_stars": 150,
         "price": 150,
-        "price_rub": 299,
+        "price_rub": 300,
         "badge": "Основной",
         "title": "SnapEat Pro · 1 мес",
         "desc": (
@@ -247,7 +247,7 @@ CATALOG = {
         "price": 35,
         "price_rub": 69,
         "title": "ИИ-рацион под остаток КБЖУ",
-        "desc": "Разовая генерация персонального меню под ваши цели, тренировки и пожелания. В Pro — безлимитно!",
+        "desc": "Разовая генерация персонального меню под ваши цели, тренировки и пожелания. В Pro — в рамках доступных AI-кредитов.",
     },
 }
 CATALOG_LIST = [{"id": k, **v} for k, v in CATALOG.items()]
