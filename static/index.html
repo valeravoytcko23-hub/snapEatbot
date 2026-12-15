@@ -3049,27 +3049,29 @@
                 <div class="f1">
                   <label>Пол</label>
                   <select id="pSex">
-                    <option value="m" ${p.sex === "m" ? "selected" : ""}>Мужской</option>
-                    <option value="f" ${p.sex === "f" ? "selected" : ""}>Женский</option>
+                    <option value="" ${!S.has_profile ? "selected disabled" : ""}>Выберите</option>
+                    <option value="m" ${S.has_profile && p.sex === "m" ? "selected" : ""}>Мужской</option>
+                    <option value="f" ${S.has_profile && p.sex === "f" ? "selected" : ""}>Женский</option>
                   </select>
                 </div>
                 <div class="f1">
                   <label>Цель</label>
                   <select id="pGoal">
-                    <option value="lose" ${p.goal === "lose" ? "selected" : ""}>Похудение</option>
-                    <option value="keep" ${!p.goal || p.goal === "keep" ? "selected" : ""}>Поддержание</option>
-                    <option value="gain" ${p.goal === "gain" ? "selected" : ""}>Набор массы</option>
+                    <option value="" ${!S.has_profile ? "selected disabled" : ""}>Выберите</option>
+                    <option value="lose" ${S.has_profile && p.goal === "lose" ? "selected" : ""}>Похудение</option>
+                    <option value="keep" ${S.has_profile && (!p.goal || p.goal === "keep") ? "selected" : ""}>Поддержание</option>
+                    <option value="gain" ${S.has_profile && p.goal === "gain" ? "selected" : ""}>Набор массы</option>
                   </select>
                 </div>
               </div>
               <div class="row">
-                <div class="f1"><label>Возраст</label><input id="pAge" type="number" value="${num(p.age, 28)}" /></div>
-                <div class="f1"><label>Рост (см)</label><input id="pHeight" type="number" value="${num(p.height, 175)}" /></div>
-                <div class="f1"><label>Вес (кг)</label><input id="pWeight" type="number" step="0.1" value="${num(p.weight, 72)}" /></div>
+                <div class="f1"><label>Возраст</label><input id="pAge" type="number" min="10" max="100" value="${S.has_profile ? num(p.age, 28) : ""}" placeholder="лет" /></div>
+                <div class="f1"><label>Рост (см)</label><input id="pHeight" type="number" min="100" max="250" value="${S.has_profile ? num(p.height, 175) : ""}" placeholder="см" /></div>
+                <div class="f1"><label>Вес (кг)</label><input id="pWeight" type="number" min="30" max="300" step="0.1" value="${S.has_profile ? num(p.weight, 72) : ""}" placeholder="кг" /></div>
               </div>
               <div class="row">
                 <div class="f1"><label>Цель по весу (кг)</label><input id="pTargetWeight" type="number" step="0.1" value="${p.target_weight != null ? num(p.target_weight, 68) : ""}" placeholder="Например: 68" /></div>
-                <div class="f1"><label>Тренировок / нед</label><input id="pWorkouts" type="number" min="0" max="14" value="${num(p.workouts_per_week, 2)}" /></div>
+                <div class="f1"><label>Тренировок / нед</label><input id="pWorkouts" type="number" min="0" max="14" value="${S.has_profile ? num(p.workouts_per_week, 2) : ""}" placeholder="раз в неделю" /></div>
               </div>
               <label>Предпочтения питания</label>
               <select id="profileFoodPref"><option value="balanced" ${(p.food_pref || "balanced")==="balanced"?"selected":""}>Сбалансированное</option><option value="high_protein" ${p.food_pref==="high_protein"?"selected":""}>Больше белка</option><option value="low_sweet" ${p.food_pref==="low_sweet"?"selected":""}>Меньше сладкого</option><option value="low_carb" ${p.food_pref==="low_carb"?"selected":""}>Меньше углеводов</option></select>
@@ -3079,10 +3081,11 @@
               <textarea id="profileAllergies" rows="2" maxlength="500" placeholder="Например: арахис, морепродукты, лактоза...">${esc(p.allergies || "")}</textarea>
               <label>Активность</label>
               <select id="pAct">
-                <option value="1.2" ${num(p.act, 1.375) === 1.2 ? "selected" : ""}>Минимальная (1.2)</option>
-                <option value="1.375" ${num(p.act, 1.375) === 1.375 ? "selected" : ""}>Лёгкая (1.375)</option>
-                <option value="1.55" ${num(p.act, 1.375) === 1.55 ? "selected" : ""}>Средняя (1.55)</option>
-                <option value="1.725" ${num(p.act, 1.375) === 1.725 ? "selected" : ""}>Высокая (1.725)</option>
+                <option value="" ${!S.has_profile ? "selected disabled" : ""}>Выберите</option>
+                <option value="1.2" ${S.has_profile && num(p.act, 1.375) === 1.2 ? "selected" : ""}>Минимальная (1.2)</option>
+                <option value="1.375" ${S.has_profile && num(p.act, 1.375) === 1.375 ? "selected" : ""}>Лёгкая (1.375)</option>
+                <option value="1.55" ${S.has_profile && num(p.act, 1.375) === 1.55 ? "selected" : ""}>Средняя (1.55)</option>
+                <option value="1.725" ${S.has_profile && num(p.act, 1.375) === 1.725 ? "selected" : ""}>Высокая (1.725)</option>
               </select>
               <label>Темп изменения веса</label>
               <select id="pPace"><option value="0.25" ${num(p.pace,0.5)===0.25?"selected":""}>Мягкий</option><option value="0.5" ${num(p.pace,0.5)===0.5?"selected":""}>Умеренный</option><option value="0.75" ${num(p.pace,0.5)===0.75?"selected":""}>Активный</option></select>
@@ -4196,6 +4199,22 @@
     }
 
     async function saveProfile() {
+      const sex = document.getElementById("pSex")?.value || "";
+      const goal = document.getElementById("pGoal")?.value || "";
+      const ageRaw = document.getElementById("pAge")?.value || "";
+      const heightRaw = document.getElementById("pHeight")?.value || "";
+      const weightRaw = document.getElementById("pWeight")?.value || "";
+      const actRaw = document.getElementById("pAct")?.value || "";
+      if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw) {
+        return toast("Заполните пол, цель, возраст, рост, вес и активность.");
+      }
+      const age = Number(ageRaw), height = Number(heightRaw), weight = Number(weightRaw), act = Number(actRaw);
+      if (!Number.isFinite(age) || age < 10 || age > 100 ||
+          !Number.isFinite(height) || height < 100 || height > 250 ||
+          !Number.isFinite(weight) || weight < 30 || weight > 300 ||
+          !Number.isFinite(act) || ![1.2, 1.375, 1.55, 1.725].includes(act)) {
+        return toast("Проверьте возраст, рост, вес и уровень активности.");
+      }
       try {
         const twRaw = document.getElementById("pTargetWeight").value;
         const twVal = twRaw !== "" ? num(twRaw, null) : null;
@@ -4203,14 +4222,9 @@
         await api("/api/profile", {
           method: "POST",
           body: JSON.stringify({
-            sex: document.getElementById("pSex").value,
-            goal: document.getElementById("pGoal").value,
-            age: num(document.getElementById("pAge").value, 28),
-            height: num(document.getElementById("pHeight").value, 175),
-            weight: num(document.getElementById("pWeight").value, 72),
-            target_weight: twVal,
-            act: num(document.getElementById("pAct").value, 1.375),
-            workouts_per_week: num(document.getElementById("pWorkouts").value, 2),
+            sex, goal, age, height, weight, target_weight: twVal, act,
+            workouts_per_week: document.getElementById("pWorkouts")?.value !== ""
+              ? num(document.getElementById("pWorkouts").value, 2) : 2,
             workout_type: document.getElementById("profileWorkoutType")?.value || "mixed",
             food_pref: document.getElementById("profileFoodPref")?.value || "balanced",
             allergies: (document.getElementById("profileAllergies")?.value || "").trim(),
@@ -4223,9 +4237,7 @@
         toast("Норма КБЖУ рассчитана и сохранена");
         SHOW_FULL_PROFILE_FORM = false;
         await load();
-        if (wasNew) {
-          setTimeout(() => maybeShowOneTimeChannelPopup(), 260);
-        }
+        if (wasNew) setTimeout(() => maybeShowOneTimeChannelPopup(), 260);
       } catch (e) {
         toast(e.message);
       }
