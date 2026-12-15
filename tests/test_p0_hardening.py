@@ -297,3 +297,17 @@ class P0HardeningContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_admin_ai_usage_exposes_privacy_safe_relay_error_monitoring(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("async def admin_ai_usage(")
+        end = source.index('@app.get("/api/admin/users")', start)
+        endpoint = source[start:end]
+        self.assertIn("relay_monitoring", endpoint)
+        self.assertIn("provider='AI Relay'", endpoint)
+        self.assertIn("success=0", endpoint)
+        self.assertIn('"degraded_errors_min": 3', endpoint)
+        self.assertIn('"degraded_error_rate_pct": 20', endpoint)
+        self.assertIn('"recent_errors"', endpoint)
+        self.assertNotIn('"uid":', endpoint)
+        self.assertIn('"pricing_configured"', source)
