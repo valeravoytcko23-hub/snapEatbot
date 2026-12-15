@@ -420,6 +420,7 @@ class P0HardeningContractTests(unittest.TestCase):
             start = source.index(marker)
             end = source.index("@dp.message(", start + len(marker))
             handler = source[start:end]
+            self.assertLess(handler.index('check_flood(uid, "ai")'), handler.index("get_user"))
             self.assertLess(handler.index("get_user"), handler.index("_reserve_weighted_ai_credits"))
             self.assertIn("m.from_user.full_name", handler)
 
