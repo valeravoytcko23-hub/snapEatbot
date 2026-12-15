@@ -5883,7 +5883,7 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 (uid, request_id, int(time.time())),
             )
             if cur.rowcount == 0:
-                return False, False
+                return False, False, False
             cur.executemany(
                 _pg_sql(
                     "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
@@ -5895,8 +5895,8 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 ],
             )
             cur.execute(_pg_sql("UPDATE users SET last_seen=? WHERE id=?"), (int(time.time()), uid))
-            return True, is_first_food_log
-    inserted, is_first_food_log = await asyncio.to_thread(_run_in_conn, _insert_batch)
+            return True, is_first_food_log, is_second_food_log
+    inserted, is_first_food_log, is_second_food_log = await asyncio.to_thread(_run_in_conn, _insert_batch)
     if inserted:
         try:
             await asyncio.to_thread(
