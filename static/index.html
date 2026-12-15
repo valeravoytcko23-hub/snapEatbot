@@ -1733,7 +1733,8 @@
     document.addEventListener("click", () => { if (TAB === "add") persistFoodDraft(); });
 
     function setTab(tab) {
-      if (TAB === "add" && tab !== "add") persistFoodDraft();
+      const leavingAdd = TAB === "add" && tab !== "add";
+      if (leavingAdd) persistFoodDraft();
       if (tab === "add") restoreFoodDraft();
       TAB = tab;
       if (tab !== "profile") SHOW_FULL_PROFILE_FORM = false;
@@ -1742,7 +1743,8 @@
       });
       haptic("light");
       render();
-      if (tab === "today" && !WEEK_DATA) loadWeek();
+      if (tab === "today" && leavingAdd) load();
+      else if (tab === "today" && !WEEK_DATA) loadWeek();
       if (tab === "analytics" && S && Boolean((S.ai || {}).is_pro || S.is_pro) && (!ANALYTICS_DATA || ANALYTICS_DATA.period_days !== ANALYTICS_PERIOD)) loadAnalytics(ANALYTICS_PERIOD);
     }
 
