@@ -303,6 +303,9 @@
     let AI_USAGE = null;
     let AI_SETTINGS = null;
     let AI_TEST_RES = null;
+    let RETENTION_DATA = null;
+    let RETENTION_DAYS = 30;
+    let RETENTION_ERROR = "";
     let BROADCAST_JOB = null;
     let BROADCAST_PREVIEW_CNT = null;
     let AUTH_ERROR = null;
@@ -433,7 +436,7 @@
       TAB = t;
       render();
       try {
-        if (t === "stats") await loadStats();
+        if (t === "stats") await Promise.all([loadStats(), loadRetention()]);
         else if (t === "users") await loadUsers();
         else if (t === "payments") await loadPayments();
         else if (t === "finance") await loadFinance();
@@ -449,6 +452,18 @@
 
     async function loadStats(force = 0) {
       STATS = await api(`/api/admin/stats?force=${force ? 1 : 0}`);
+      render();
+    }
+
+    async function loadRetention(days = RETENTION_DAYS) {
+      RETENTION_DAYS = [7, 30, 90].includes(Number(days)) ? Number(days) : 30;
+      try {
+        RETENTION_DATA = await api(`/api/admin/retention?days=${RETENTION_DAYS}`);
+        RETENTION_ERROR = "";
+      } catch (e) {
+        RETENTION_DATA = null;
+        RETENTION_ERROR = String(e.message || "Не удалось загрузить retention");
+      }
       render();
     }
 
@@ -759,6 +774,29 @@
               <div class="kpi-box"><div class="kpi-lbl">Записей еды (24ч)</div><div class="kpi-val">${num(s.entries_24h)}</div><div class="kpi-sub">Среднее: ${Math.round(num(s.avg_entry_kcal))} ккал</div></div>
               <div class="kpi-box"><div class="kpi-lbl">Ошибки / Запросы</div><div class="kpi-val" style="color:${num(s.errors_24h) ? "var(--danger)" : "var(--text)"};">${num(s.errors_24h)} / ${num(s.open_requests)}</div><div class="kpi-sub">Неактивны >7д: ${num(s.inactive_7d)}</div></div>
             </div>
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <h3 class="h3" style="margin:0;">Удержание и повторные записи</h3>
+              <div class="row-tight">
+                <button class="pill ${RETENTION_DAYS === 7 ? "accent" : ""}" onclick="loadRetention(7)">7 дн.</button>
+                <button class="pill ${RETENTION_DAYS === 30 ? "accent" : ""}" onclick="loadRetention(30)">30 дн.</button>
+                <button class="pill ${RETENTION_DAYS === 90 ? "accent" : ""}" onclick="loadRetention(90)">90 дн.</button>
+              </div>
+            </div>
+            ${RETENTION_DATA ? (
+              '<div class="sub" style="margin-top:6px;">Когорта — первый запуск Mini App. D1: возврат через 24–48 ч. D7: через 7–8 дней. Повторная запись: еда минимум в 2 разные UTC-даты за первую неделю.</div>' +
+              '<div class="kpi-grid" style="margin-top:10px;">' +
+                '<div class="kpi-box"><div class="kpi-lbl">D1 retention</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.d1 == null ? "—" : num(RETENTION_DATA.rates_percent.d1) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.d1_users) + ' / ' + num(RETENTION_DATA.totals?.d1_eligible) + ' зрелых пользователей</div></div>' +
+                '<div class="kpi-box"><div class="kpi-lbl">D7 retention</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.d7 == null ? "—" : num(RETENTION_DATA.rates_percent.d7) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.d7_users) + ' / ' + num(RETENTION_DATA.totals?.d7_eligible) + ' зрелых пользователей</div></div>' +
+                '<div class="kpi-box"><div class="kpi-lbl">Повторные записи</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.repeat_logging == null ? "—" : num(RETENTION_DATA.rates_percent.repeat_logging) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.repeat_loggers) + ' / ' + num(RETENTION_DATA.totals?.repeat_eligible) + ' зрелых пользователей</div></div>' +
+              '</div>' +
+              ((RETENTION_DATA.cohorts || []).length ? (RETENTION_DATA.cohorts || []).map(function(c) {
+                return '<div class="item-row"><div class="row"><b>' + esc(c.cohort_date) + '</b><span class="sub">' + num(c.app_open_users) + ' первых запусков</span></div><div class="sub">D1: ' + num(c.d1_users) + ' / ' + num(c.d1_eligible) + ' · D7: ' + num(c.d7_users) + ' / ' + num(c.d7_eligible) + ' · Повтор: ' + num(c.repeat_loggers) + ' / ' + num(c.repeat_eligible) + '</div></div>';
+              }).join("") : '<p class="sub">Когорт пока нет.</p>') +
+              '<div class="sub" style="margin-top:6px;">Незрелые когорты исключены из знаменателя. Для периода 7 дней D7 может быть недоступен — это нормально.</div>'
+            ) : (RETENTION_ERROR ? '<p class="sub">Не удалось загрузить retention: ' + esc(RETENTION_ERROR) + '</p>' : '<p class="sub">Загрузка когорт...</p>')}
           </div>
 
           <div class="card">
@@ -1102,6 +1140,7 @@
         const h = AI_HEALTH || {};
         const cfg = AI_SETTINGS || {};
         const t = AI_TEST_RES;
+        const relay = AI_USAGE?.relay_monitoring || null;
         app.innerHTML = topBar + `
           <div class="card-emerald">
             <div class="row">
@@ -1115,6 +1154,26 @@
             ` : ""}
             ${h.last_success ? `<div class="sub mono" style="margin-top:8px;">Последний успех: ${esc(h.last_success.provider)} (${esc(h.last_success.model)}, ${esc(h.last_success.mode)}) · ${fmtTs(h.last_success.ts)}</div>` : ""}
             ${h.last_error ? `<div class="sub mono" style="color:var(--danger);">Последняя ошибка: ${esc(h.last_error.provider)} · ${esc(h.last_error.error)} · ${fmtTs(h.last_error.ts)}</div>` : ""}
+          </div>
+
+          <div class="card">
+            <div class="row">
+              <h3 class="h3" style="margin:0;">AI Relay · последние 24 часа</h3>
+              <span class="pill ${relay?.status === "degraded" ? "danger" : (relay?.status === "watch" ? "gold" : "accent")}">${relay ? esc(relay.status) : "нет данных"}</span>
+            </div>
+            ${relay ? (
+              '<div class="kpi-grid" style="margin-top:10px;">' +
+                '<div class="kpi-box"><div class="kpi-lbl">Вызовов</div><div class="kpi-val">' + num(relay.calls) + '</div></div>' +
+                '<div class="kpi-box"><div class="kpi-lbl">Ошибок</div><div class="kpi-val" style="color:' + (num(relay.errors) ? "var(--danger)" : "var(--text)") + ';">' + num(relay.errors) + '</div></div>' +
+                '<div class="kpi-box"><div class="kpi-lbl">Доля ошибок</div><div class="kpi-val">' + num(relay.error_rate_pct) + '%</div></div>' +
+                '<div class="kpi-box"><div class="kpi-lbl">Среднее время</div><div class="kpi-val">' + num(relay.avg_ms) + ' мс</div></div>' +
+              '</div>' +
+              '<div class="sub" style="margin-top:8px;">Последняя ошибка: ' + fmtTs(relay.last_error_ts) + ' · Порог degraded: от ' + num(relay.threshold?.degraded_errors_min) + ' ошибок и ' + num(relay.threshold?.degraded_error_rate_pct) + '% ошибок.</div>' +
+              ((relay.recent_errors || []).map(function(e) {
+                return '<div class="item-row sub"><b>' + esc(e.task) + ' / ' + esc(e.model) + '</b><span> · ' + fmtTs(e.ts) + ' · ' + num(e.duration_ms) + ' мс</span></div>';
+              }).join("") || '<p class="sub">Ошибок Relay за последние 7 дней нет.</p>')
+            ) : '<p class="sub">Данные появятся после вызовов AI Relay.</p>'}
+            <div class="sub" style="margin-top:8px;">Расценки для расчёта AI: <b>${cfg.pricing_configured ? "настроены" : "не настроены — платные AI-вызовы заблокированы"}</b>.</div>
           </div>
 
           <div class="card">
@@ -1227,7 +1286,7 @@
     async function boot() {
       try {
         AUTH_ERROR = null;
-        await loadStats(0);
+        await Promise.all([loadStats(0), loadRetention()]);
       } catch (e) {
         AUTH_ERROR = e;
         render();

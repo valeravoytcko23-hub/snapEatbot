@@ -418,6 +418,19 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("def _release_weighted_ai_credits(", source)
         self.assertIn('"day_key": day_key', source)
 
+
+    def test_admin_dashboard_exposes_retention_and_relay_monitoring(self):
+        source = (ROOT / "static" / "admin.html").read_text(encoding="utf-8")
+        self.assertIn("/api/admin/retention?days=", source)
+        self.assertIn("RETENTION_ERROR = String(e.message", source)
+        self.assertIn("Удержание и повторные записи", source)
+        self.assertIn("D1 retention", source)
+        self.assertIn("D7 retention", source)
+        self.assertIn("AI Relay · последние 24 часа", source)
+        self.assertIn("relay.recent_errors", source)
+        self.assertIn("cfg.pricing_configured", source)
+        self.assertIn("Promise.all([loadStats(0), loadRetention()])", source)
+
     def test_pro_copy_and_readme_match_backend_catalog(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
