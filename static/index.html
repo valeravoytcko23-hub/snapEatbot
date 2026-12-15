@@ -1392,6 +1392,9 @@
     let PANTRY_ITEMS = [];
     let PREP_PLAN_DATA = null;
     let LAST_ERROR = null;
+    let LAST_APP_OPEN_TRACKED_AT = 0;
+    let ONBOARDING_VIEW_TRACKED = false;
+    let CONVERSION_SESSION_ID = "";
     let SHOW_FULL_PROFILE_FORM = false;
     let WEEK_DATA = null;
     let SUGGEST_ITEMS = null;
@@ -1585,26 +1588,45 @@
       return data;
     }
 
-    function trackConversion(eventName, itemId = "", source = "miniapp") {
-      const eventId = (window.crypto && typeof window.crypto.randomUUID === "function")
+    function makeAnalyticsId() {
+      return (window.crypto && typeof window.crypto.randomUUID === "function")
         ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
-      const sessionId = (() => {
-        try {
-          let id = sessionStorage.getItem("snapeat_conversion_session");
-          if (!id) {
-            id = (window.crypto && typeof window.crypto.randomUUID === "function")
-              ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
-            sessionStorage.setItem("snapeat_conversion_session", id);
-          }
-          return id;
-        } catch (_) { return ""; }
-      })();
+    }
+
+    function trackConversion(eventName, itemId = "", source = "miniapp") {
+      const eventId = makeAnalyticsId();
+      if (!CONVERSION_SESSION_ID) CONVERSION_SESSION_ID = makeAnalyticsId();
       api("/api/analytics/events", {
         method: "POST",
-        body: JSON.stringify({ event_id: eventId, event_name: eventName, item_id: itemId, source, session_id: sessionId }),
+        body: JSON.stringify({ event_id: eventId, event_name: eventName, item_id: itemId, source, session_id: CONVERSION_SESSION_ID }),
         timeoutMs: 8000
       }).catch(() => {});
     }
+
+    const ANALYTICS_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+
+    function trackAppOpenIfNeeded() {
+      const now = Date.now();
+      if (LAST_APP_OPEN_TRACKED_AT && now - LAST_APP_OPEN_TRACKED_AT < ANALYTICS_SESSION_TIMEOUT_MS) return;
+      LAST_APP_OPEN_TRACKED_AT = now;
+      CONVERSION_SESSION_ID = makeAnalyticsId();
+      ONBOARDING_VIEW_TRACKED = false;
+      trackConversion("app_open", "", "miniapp");
+    }
+
+    function trackOnboardingViewIfNeeded() {
+      if (S && !S.has_profile && !ONBOARDING_VIEW_TRACKED) {
+        ONBOARDING_VIEW_TRACKED = true;
+        trackConversion("onboarding_view", "", "miniapp");
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && S) {
+        trackAppOpenIfNeeded();
+        trackOnboardingViewIfNeeded();
+      }
+    });
 
     function renderFallback(err) {
       const app = document.getElementById("app");
@@ -3201,16 +3223,8 @@
         LAST_ERROR = null;
         const tz = -new Date().getTimezoneOffset();
         S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`);
-        try {
-          if (!sessionStorage.getItem("snapeat_app_open_tracked")) {
-            sessionStorage.setItem("snapeat_app_open_tracked", "1");
-            trackConversion("app_open", "", "miniapp");
-          }
-          if (!S.has_profile && !sessionStorage.getItem("snapeat_onboarding_view_tracked")) {
-            sessionStorage.setItem("snapeat_onboarding_view_tracked", "1");
-            trackConversion("onboarding_view", "", "miniapp");
-          }
-        } catch (_) {}
+        trackAppOpenIfNeeded();
+        trackOnboardingViewIfNeeded();
         render();
         renderPendingYkCheckoutNotice();
         if (TAB === "today") loadWeek();

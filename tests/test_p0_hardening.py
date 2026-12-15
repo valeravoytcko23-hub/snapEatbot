@@ -441,6 +441,18 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("cfg.pricing_configured", source)
         self.assertIn("Promise.all([loadStats(0), loadRetention()])", source)
 
+
+    def test_app_open_analytics_tracks_each_miniapp_page_launch(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("let LAST_APP_OPEN_TRACKED_AT = 0;", source)
+        self.assertIn("let CONVERSION_SESSION_ID = \"\";", source)
+        self.assertIn("const ANALYTICS_SESSION_TIMEOUT_MS = 30 * 60 * 1000;", source)
+        self.assertIn("function trackAppOpenIfNeeded()", source)
+        self.assertIn('trackConversion("app_open", "", "miniapp")', source)
+        self.assertIn('document.addEventListener("visibilitychange"', source)
+        self.assertNotIn("snapeat_app_open_tracked", source)
+        self.assertNotIn("snapeat_conversion_session", source)
+
     def test_pro_copy_and_readme_match_backend_catalog(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
