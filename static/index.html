@@ -2325,6 +2325,7 @@
       const proUntil = num(ai.pro_until || S.pro_until, 0);
       const proDaysLeft = isPro ? Math.max(1, num(ai.pro_days_left, Math.ceil((proUntil - Date.now() / 1000) / 86400))) : 0;
       const entries = Array.isArray(S.entries) ? S.entries : [];
+      const hasProfile = Boolean(S.has_profile);
       const kcalNorm = Math.max(1, num(norm.kcal, 2000));
       const kcalDone = Math.round(num(tot.kcal));
       const kcalLeft = Math.round(kcalNorm - num(tot.kcal));
@@ -2395,11 +2396,12 @@
               <h3 class="title" style="font-size:16px;">🎯 Короткая анкета</h3>
               <span class="pill accent">20 сек</span>
             </div>
-            <p class="sub">Заполните базовые параметры, чтобы рассчитать вашу дневную норму калорий и БЖУ.</p>
+            <p class="sub">Анкета необязательна — сначала можно записать еду. Заполните параметры, чтобы рассчитать персональную норму КБЖУ.</p>
             <div class="row">
               <div class="f1">
                 <label>Пол</label>
                 <select id="qSex">
+                  <option value="" selected disabled>Выберите</option>
                   <option value="m">Мужской</option>
                   <option value="f">Женский</option>
                 </select>
@@ -2407,23 +2409,25 @@
               <div class="f1">
                 <label>Цель</label>
                 <select id="qGoal">
+                  <option value="" selected disabled>Выберите</option>
                   <option value="lose">Похудение</option>
-                  <option value="keep" selected>Поддержание</option>
+                  <option value="keep">Поддержание</option>
                   <option value="gain">Набор массы</option>
                 </select>
               </div>
             </div>
             <div class="row">
-              <div class="f1"><label>Возраст</label><input id="qAge" type="number" min="10" max="100" value="28" /></div>
-              <div class="f1"><label>Рост (см)</label><input id="qHeight" type="number" min="100" max="250" value="175" /></div>
-              <div class="f1"><label>Вес (кг)</label><input id="qWeight" type="number" step="0.1" min="30" max="300" value="72" /></div>
+              <div class="f1"><label>Возраст</label><input id="qAge" type="number" min="10" max="100" placeholder="лет" /></div>
+              <div class="f1"><label>Рост (см)</label><input id="qHeight" type="number" min="100" max="250" placeholder="см" /></div>
+              <div class="f1"><label>Вес (кг)</label><input id="qWeight" type="number" step="0.1" min="30" max="300" placeholder="кг" /></div>
             </div>
             <div class="row">
               <div class="f1">
                 <label>Активность</label>
                 <select id="qAct">
+                  <option value="" selected disabled>Выберите</option>
                   <option value="1.2">Минимальная</option>
-                  <option value="1.375" selected>Лёгкая (1–3 трен.)</option>
+                  <option value="1.375">Лёгкая (1–3 трен.)</option>
                   <option value="1.55">Средняя (3–5 трен.)</option>
                   <option value="1.725">Высокая</option>
                 </select>
@@ -2452,7 +2456,7 @@
                       ${mEntries.length ? `<span class="pill accent" style="padding:2px 8px;font-size:11px;">${mKcal} ккал</span>` : ""}
                     </div>
                     <div class="sub" style="margin-top:1px;">
-                      ${mEntries.length ? `${mEntries.length} поз. · рек. ~${recKcal} ккал` : `Рекомендуем ~${recKcal} ккал`}
+                      ${mEntries.length ? `${mEntries.length} поз. · ${hasProfile ? "рек." : "ориентир"} ~${recKcal} ккал` : `${hasProfile ? "Рекомендуем" : "Ориентир"} ~${recKcal} ккал`}
                     </div>
                   </div>
                 </div>
@@ -2533,13 +2537,13 @@
                 </svg>
                 <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;">
                   <div style="font-size:18px;font-weight:900;letter-spacing:-0.4px;color:${overKcal ? "var(--danger)" : "var(--text)"};">${Math.abs(kcalLeft)}</div>
-                  <div style="font-size:10.5px;color:var(--muted);font-weight:600;">${overKcal ? "сверх нормы" : "осталось"}</div>
+                  <div style="font-size:10.5px;color:var(--muted);font-weight:600;">${hasProfile ? (overKcal ? "сверх нормы" : "осталось") : (overKcal ? "сверх ориентира" : "до ориентира")}</div>
                 </div>
               </div>
 
               <div class="hero-side">
                 <div class="v">${kcalNorm}</div>
-                <div class="l">Цель ккал</div>
+                <div class="l">${hasProfile ? "Цель ккал" : "Ориентир*"}</div>
               </div>
 
               <div class="hero-side" style="position:relative;cursor:pointer;" onclick="openBurnedSheet(${burnedKcal})">
@@ -2566,7 +2570,8 @@
               </div>
             </div>
             <div class="daily-goal-track"><div class="daily-goal-fill" style="width:${pct}%;"></div></div>
-            <div class="daily-goal-caption"><span>Выполнение дневной цели</span><b style="color:var(--accent);">${pct}%</b></div>
+            <div class="daily-goal-caption"><span>${hasProfile ? "Выполнение дневной цели" : "От примерного ориентира"}</span><b style="color:var(--accent);">${pct}%</b></div>
+            ${!hasProfile ? `<div class="sub" style="margin-top:8px;font-size:11px;">* Это примерные нормы, не персональная рекомендация. Заполните необязательную анкету ниже, чтобы рассчитать КБЖУ под себя.</div>` : ""}
           </div>
 
           ${mealCardsHtml}
@@ -2820,7 +2825,7 @@
           <div class="card-emerald">
             <div class="row">
               <h2 class="title">ИИ-рацион под КБЖУ</h2>
-              <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "Безлимит PRO" : `Доступно: ${num(ai.free_mealplan_remaining) + num(ai.mealplan_credits)}`}</span>
+              <span class="pill ${isPro ? "pro" : "accent"}">${isPro ? "Расширенные AI-лимиты PRO" : `Доступно: ${num(ai.free_mealplan_remaining) + num(ai.mealplan_credits)}`}</span>
             </div>
             <p class="sub">Персональное меню из доступных продуктов строго под остаток калорий и макросов (в стиле Yazio и Lifesum).</p>
             <div class="mealplan-pref-head"><b>Каким сделать меню?</b><span class="sub">Можно выбрать несколько</span></div>
@@ -3044,27 +3049,29 @@
                 <div class="f1">
                   <label>Пол</label>
                   <select id="pSex">
-                    <option value="m" ${p.sex === "m" ? "selected" : ""}>Мужской</option>
-                    <option value="f" ${p.sex === "f" ? "selected" : ""}>Женский</option>
+                    <option value="" ${!S.has_profile ? "selected disabled" : ""}>Выберите</option>
+                    <option value="m" ${S.has_profile && p.sex === "m" ? "selected" : ""}>Мужской</option>
+                    <option value="f" ${S.has_profile && p.sex === "f" ? "selected" : ""}>Женский</option>
                   </select>
                 </div>
                 <div class="f1">
                   <label>Цель</label>
                   <select id="pGoal">
-                    <option value="lose" ${p.goal === "lose" ? "selected" : ""}>Похудение</option>
-                    <option value="keep" ${!p.goal || p.goal === "keep" ? "selected" : ""}>Поддержание</option>
-                    <option value="gain" ${p.goal === "gain" ? "selected" : ""}>Набор массы</option>
+                    <option value="" ${!S.has_profile ? "selected disabled" : ""}>Выберите</option>
+                    <option value="lose" ${S.has_profile && p.goal === "lose" ? "selected" : ""}>Похудение</option>
+                    <option value="keep" ${S.has_profile && (!p.goal || p.goal === "keep") ? "selected" : ""}>Поддержание</option>
+                    <option value="gain" ${S.has_profile && p.goal === "gain" ? "selected" : ""}>Набор массы</option>
                   </select>
                 </div>
               </div>
               <div class="row">
-                <div class="f1"><label>Возраст</label><input id="pAge" type="number" value="${num(p.age, 28)}" /></div>
-                <div class="f1"><label>Рост (см)</label><input id="pHeight" type="number" value="${num(p.height, 175)}" /></div>
-                <div class="f1"><label>Вес (кг)</label><input id="pWeight" type="number" step="0.1" value="${num(p.weight, 72)}" /></div>
+                <div class="f1"><label>Возраст</label><input id="pAge" type="number" min="10" max="100" value="${S.has_profile ? num(p.age, 28) : ""}" placeholder="лет" /></div>
+                <div class="f1"><label>Рост (см)</label><input id="pHeight" type="number" min="100" max="250" value="${S.has_profile ? num(p.height, 175) : ""}" placeholder="см" /></div>
+                <div class="f1"><label>Вес (кг)</label><input id="pWeight" type="number" min="30" max="300" step="0.1" value="${S.has_profile ? num(p.weight, 72) : ""}" placeholder="кг" /></div>
               </div>
               <div class="row">
                 <div class="f1"><label>Цель по весу (кг)</label><input id="pTargetWeight" type="number" step="0.1" value="${p.target_weight != null ? num(p.target_weight, 68) : ""}" placeholder="Например: 68" /></div>
-                <div class="f1"><label>Тренировок / нед</label><input id="pWorkouts" type="number" min="0" max="14" value="${num(p.workouts_per_week, 2)}" /></div>
+                <div class="f1"><label>Тренировок / нед</label><input id="pWorkouts" type="number" min="0" max="14" value="${S.has_profile ? num(p.workouts_per_week, 2) : ""}" placeholder="раз в неделю" /></div>
               </div>
               <label>Предпочтения питания</label>
               <select id="profileFoodPref"><option value="balanced" ${(p.food_pref || "balanced")==="balanced"?"selected":""}>Сбалансированное</option><option value="high_protein" ${p.food_pref==="high_protein"?"selected":""}>Больше белка</option><option value="low_sweet" ${p.food_pref==="low_sweet"?"selected":""}>Меньше сладкого</option><option value="low_carb" ${p.food_pref==="low_carb"?"selected":""}>Меньше углеводов</option></select>
@@ -3074,10 +3081,11 @@
               <textarea id="profileAllergies" rows="2" maxlength="500" placeholder="Например: арахис, морепродукты, лактоза...">${esc(p.allergies || "")}</textarea>
               <label>Активность</label>
               <select id="pAct">
-                <option value="1.2" ${num(p.act, 1.375) === 1.2 ? "selected" : ""}>Минимальная (1.2)</option>
-                <option value="1.375" ${num(p.act, 1.375) === 1.375 ? "selected" : ""}>Лёгкая (1.375)</option>
-                <option value="1.55" ${num(p.act, 1.375) === 1.55 ? "selected" : ""}>Средняя (1.55)</option>
-                <option value="1.725" ${num(p.act, 1.375) === 1.725 ? "selected" : ""}>Высокая (1.725)</option>
+                <option value="" ${!S.has_profile ? "selected disabled" : ""}>Выберите</option>
+                <option value="1.2" ${S.has_profile && num(p.act, 1.375) === 1.2 ? "selected" : ""}>Минимальная (1.2)</option>
+                <option value="1.375" ${S.has_profile && num(p.act, 1.375) === 1.375 ? "selected" : ""}>Лёгкая (1.375)</option>
+                <option value="1.55" ${S.has_profile && num(p.act, 1.375) === 1.55 ? "selected" : ""}>Средняя (1.55)</option>
+                <option value="1.725" ${S.has_profile && num(p.act, 1.375) === 1.725 ? "selected" : ""}>Высокая (1.725)</option>
               </select>
               <label>Темп изменения веса</label>
               <select id="pPace"><option value="0.25" ${num(p.pace,0.5)===0.25?"selected":""}>Мягкий</option><option value="0.5" ${num(p.pace,0.5)===0.5?"selected":""}>Умеренный</option><option value="0.75" ${num(p.pace,0.5)===0.75?"selected":""}>Активный</option></select>
@@ -4149,6 +4157,22 @@
     }
 
     async function saveQuickSurvey() {
+      const sex = document.getElementById("qSex")?.value || "";
+      const goal = document.getElementById("qGoal")?.value || "";
+      const ageRaw = document.getElementById("qAge")?.value || "";
+      const heightRaw = document.getElementById("qHeight")?.value || "";
+      const weightRaw = document.getElementById("qWeight")?.value || "";
+      const actRaw = document.getElementById("qAct")?.value || "";
+      if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw) {
+        return toast("Заполните пол, цель, возраст, рост, вес и активность. Анкета необязательна.");
+      }
+      const age = Number(ageRaw), height = Number(heightRaw), weight = Number(weightRaw), act = Number(actRaw);
+      if (!Number.isFinite(age) || age < 10 || age > 100 ||
+          !Number.isFinite(height) || height < 100 || height > 250 ||
+          !Number.isFinite(weight) || weight < 30 || weight > 300 ||
+          !Number.isFinite(act) || ![1.2, 1.375, 1.55, 1.725].includes(act)) {
+        return toast("Проверьте возраст, рост, вес и уровень активности.");
+      }
       const btn = document.getElementById("btnQuickSurvey");
       if (btn) btn.disabled = true;
       try {
@@ -4158,14 +4182,8 @@
         await api("/api/profile", {
           method: "POST",
           body: JSON.stringify({
-            sex: document.getElementById("qSex")?.value || "m",
-            goal: document.getElementById("qGoal")?.value || "keep",
-            age: num(document.getElementById("qAge")?.value, 28),
-            height: num(document.getElementById("qHeight")?.value, 175),
-            weight: num(document.getElementById("qWeight")?.value, 72),
-            target_weight: twVal,
-            act: num(document.getElementById("qAct")?.value, 1.375),
-            workouts_per_week: 2,
+            sex, goal, age, height, weight, target_weight: twVal, act,
+            workouts_per_week: 0,
             use_ai_tuning: false
           })
         });
@@ -4181,6 +4199,22 @@
     }
 
     async function saveProfile() {
+      const sex = document.getElementById("pSex")?.value || "";
+      const goal = document.getElementById("pGoal")?.value || "";
+      const ageRaw = document.getElementById("pAge")?.value || "";
+      const heightRaw = document.getElementById("pHeight")?.value || "";
+      const weightRaw = document.getElementById("pWeight")?.value || "";
+      const actRaw = document.getElementById("pAct")?.value || "";
+      if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw) {
+        return toast("Заполните пол, цель, возраст, рост, вес и активность.");
+      }
+      const age = Number(ageRaw), height = Number(heightRaw), weight = Number(weightRaw), act = Number(actRaw);
+      if (!Number.isFinite(age) || age < 10 || age > 100 ||
+          !Number.isFinite(height) || height < 100 || height > 250 ||
+          !Number.isFinite(weight) || weight < 30 || weight > 300 ||
+          !Number.isFinite(act) || ![1.2, 1.375, 1.55, 1.725].includes(act)) {
+        return toast("Проверьте возраст, рост, вес и уровень активности.");
+      }
       try {
         const twRaw = document.getElementById("pTargetWeight").value;
         const twVal = twRaw !== "" ? num(twRaw, null) : null;
@@ -4188,14 +4222,9 @@
         await api("/api/profile", {
           method: "POST",
           body: JSON.stringify({
-            sex: document.getElementById("pSex").value,
-            goal: document.getElementById("pGoal").value,
-            age: num(document.getElementById("pAge").value, 28),
-            height: num(document.getElementById("pHeight").value, 175),
-            weight: num(document.getElementById("pWeight").value, 72),
-            target_weight: twVal,
-            act: num(document.getElementById("pAct").value, 1.375),
-            workouts_per_week: num(document.getElementById("pWorkouts").value, 2),
+            sex, goal, age, height, weight, target_weight: twVal, act,
+            workouts_per_week: document.getElementById("pWorkouts")?.value !== ""
+              ? num(document.getElementById("pWorkouts").value, 0) : 0,
             workout_type: document.getElementById("profileWorkoutType")?.value || "mixed",
             food_pref: document.getElementById("profileFoodPref")?.value || "balanced",
             allergies: (document.getElementById("profileAllergies")?.value || "").trim(),
@@ -4208,9 +4237,7 @@
         toast("Норма КБЖУ рассчитана и сохранена");
         SHOW_FULL_PROFILE_FORM = false;
         await load();
-        if (wasNew) {
-          setTimeout(() => maybeShowOneTimeChannelPopup(), 260);
-        }
+        if (wasNew) setTimeout(() => maybeShowOneTimeChannelPopup(), 260);
       } catch (e) {
         toast(e.message);
       }

@@ -12,7 +12,7 @@ Payment options include Telegram Stars (`XTR`) and YooKassa bank card / SBP when
 
 ## Current prices
 
-- SnapEat Pro, 30 days: 150 Stars / 299 RUB
+- SnapEat Pro, 30 days: 150 Stars / 300 RUB
 - Package 30 requests: 115 Stars / 229 RUB
 - Package 10 requests: 50 Stars / 99 RUB
 - One AI meal plan: 35 Stars / 69 RUB
