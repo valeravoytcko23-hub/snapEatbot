@@ -295,9 +295,6 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertNotIn('openTariffsSheet()', source[ai_start:ai_end])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
     def test_admin_ai_usage_exposes_privacy_safe_relay_error_monitoring(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("async def admin_ai_usage(")
@@ -311,3 +308,8 @@ if __name__ == "__main__":
         self.assertIn('"recent_errors"', endpoint)
         self.assertNotIn('"uid":', endpoint)
         self.assertIn('"pricing_configured"', source)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
