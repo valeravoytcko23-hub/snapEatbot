@@ -385,6 +385,39 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('if (tab === "today" && leavingAdd) load();', source)
         self.assertNotIn("image_base64", source[source.index("function persistFoodDraft()"):source.index("function restoreFoodDraft()")])
 
+
+    def test_public_health_probe_does_not_disclose_ai_configuration(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index('@app.get("/health")')
+        end = source.index("def _resolve_static_file", start)
+        endpoint = source[start:end]
+        self.assertIn('JSONResponse(status_code=503, content={"ok": False, "database": "error"})', endpoint)
+        self.assertIn('return {"ok": True, "database": "postgresql"}', endpoint)
+        for secret_detail in ("ai_relay_url", "ai_relay_models", "proxyapi_models", "free_fallback_models", '"models"'):
+            self.assertNotIn(secret_detail, endpoint)
+
+    def test_csv_exports_use_formula_safe_cells_for_text_fields(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        users = source[source.index('@app.get("/api/admin/export/users.csv")'):source.index('@app.get("/api/admin/export/payments.csv")')]
+        payments = source[source.index('@app.get("/api/admin/export/payments.csv")'):source.index("class ConversionEventReq")]
+        self.assertIn("csv_safe_cell(r.get(\"username\"))", users)
+        self.assertIn("csv_safe_cell(r.get(\"goal\"))", users)
+        for field in ("charge_id", "username", "item_id", "provider", "status"):
+            self.assertIn(f'csv_safe_cell(r.get("{field}"))', payments)
+
+    def test_telegram_photo_quota_is_reserved_before_download(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("@dp.message(F.photo)")
+        end = source.index("@dp.message(F.text & ~F.text.startswith", start)
+        handler = source[start:end]
+        self.assertLess(handler.index('_reserve_weighted_ai_credits'), handler.index('bot.get_file'))
+        self.assertIn('"food_photo"', handler)
+        self.assertIn('"billing": billing', handler)
+        self.assertIn('"request_id": request_id', handler)
+        self.assertIn("_release_weighted_ai_credits", handler)
+        self.assertIn("def _release_weighted_ai_credits(", source)
+        self.assertIn('"day_key": day_key', source)
+
     def test_pro_copy_and_readme_match_backend_catalog(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

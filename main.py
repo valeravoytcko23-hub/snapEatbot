@@ -21,7 +21,7 @@ from urllib.parse import parse_qsl
 import uuid
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
-from safe_logging import install_access_log_redaction, redact_request_target
+from safe_logging import csv_safe_cell, install_access_log_redaction, redact_request_target
 from ai_billing import (
     FREE_DAILY_OPERATIONS, FREE_MONTHLY_CREDITS, FREE_MONTHLY_PHOTO_OPERATIONS,
     FREE_MONTHLY_SPEND_USD, GLOBAL_MONTHLY_SPEND_USD, PRO_DAILY_CREDITS,
@@ -3380,7 +3380,8 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             ), (str(reserve_cost), now_ts, month_key))
             metadata = {"feature": feature, "tier": tier, "credits": credits,
                         "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
-                        "period_key": period_key, "month_key": month_key, "reserved_cost_usd": str(reserve_cost)}
+                        "period_key": period_key, "month_key": month_key, "day_key": day_key,
+                        "reserved_cost_usd": str(reserve_cost)}
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3392,6 +3393,61 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             ), (feature, tier, credits, str(reserve_cost), int(uid), request_id))
             return {"ok": True, **metadata}
     return _run_in_conn(_op)
+
+
+def _release_weighted_ai_credits(uid: int, request_id: str) -> None:
+    """Release a reservation only when no provider attempt has been recorded."""
+    now_ts = int(time.time())
+    reserve_event = f"reserve:{int(uid)}:{request_id}"[:180]
+    release_event = f"release:{int(uid)}:{request_id}"[:180]
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql(
+                "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=? FOR UPDATE"
+            ), (reserve_event,))
+            row = cur.fetchone()
+            if not row:
+                return
+            cur.execute(_pg_sql("SELECT id FROM ai_credit_ledger WHERE event_id=?"), (release_event,))
+            if cur.fetchone():
+                return
+            cur.execute(_pg_sql("SELECT id FROM ai_credit_ledger WHERE event_id=?"),
+                        (f"settle:{int(uid)}:{request_id}"[:180],))
+            if cur.fetchone():
+                return
+            meta = json.loads(row.get("metadata_json") or "{}")
+            period_key = str(meta.get("period_key") or row.get("period_key") or "")
+            month_key = str(meta.get("month_key") or "")
+            day_key = str(meta.get("day_key") or _today_moscow_str())
+            period_debit = int(meta.get("period_credits_debited") or 0)
+            extra_debit = int(meta.get("extra_credits_debited") or 0)
+            credits = int(meta.get("credits") or 0)
+            reserved_cost = str(meta.get("reserved_cost_usd") or "0")
+            feature = str(meta.get("feature") or "")
+            if extra_debit:
+                cur.execute(_pg_sql(
+                    "UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+? WHERE id=?"
+                ), (extra_debit, int(uid)))
+            cur.execute(_pg_sql(
+                "UPDATE ai_periods SET credits_used=GREATEST(0,credits_used-?),"
+                "spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "daily_credits_used=CASE WHEN daily_key=? THEN GREATEST(0,daily_credits_used-?) ELSE daily_credits_used END,"
+                "daily_operations_used=CASE WHEN daily_key=? THEN GREATEST(0,daily_operations_used-1) ELSE daily_operations_used END,"
+                "photo_operations_used=CASE WHEN ? IN ('food_photo','food_label') THEN GREATEST(0,photo_operations_used-1) ELSE photo_operations_used END,"
+                "updated_at=? WHERE uid=? AND period_key=?"
+            ), (period_debit, reserved_cost, day_key, credits, day_key, feature, now_ts, int(uid), period_key))
+            if month_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE month_key=?"
+                ), (reserved_cost, now_ts, month_key))
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
+            ), (int(uid), release_event, period_key, "release:" + feature, credits,
+                json.dumps({"reason": "pre_provider_failure"}, separators=(",", ":")), now_ts))
+
+    _run_in_conn(_op)
 
 
 def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
@@ -4866,24 +4922,41 @@ async def on_voice_msg(m: Message):
 
 @dp.message(F.photo)
 async def on_photo_msg(m: Message):
-    ph = m.photo[-1]
+    uid = int(m.from_user.id)
+    if not check_flood(uid, "ai"):
+        await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
+        return
+    legacy_source, legacy_period = "weighted", ""
+    request_id = uuid.uuid4().hex
+    billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_photo")
+    if not billing.get("ok"):
+        await m.answer(_weighted_billing_message(billing, "Лимит AI-кредитов исчерпан. Откройте SnapEat, чтобы посмотреть PRO."))
+        return
     try:
+        ph = m.photo[-1]
         file_info = await bot.get_file(ph.file_id)
         buf = await bot.download_file(file_info.file_path)
+        img_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
+        if not img_bytes:
+            raise ValueError("Фото повреждено или пустое.")
+        b64_str, mime_str = await asyncio.to_thread(compress_food_image_bytes, img_bytes)
+        if len(base64.b64decode(b64_str)) > MAX_IMAGE_BYTES:
+            raise ValueError("Фото слишком большое после сжатия (максимум 3 МБ).")
+        b64_url = f"data:{mime_str};base64,{b64_str}"
+    except ValueError as e:
+        await asyncio.to_thread(_release_weighted_ai_credits, uid, request_id)
+        await m.answer(str(e))
+        return
     except Exception as e:
-        log.warning("Failed to download photo from Telegram: %s", _err(e))
-        await m.answer("⚠️ Не удалось скачать фото. Попробуйте отправить его ещё раз.")
+        await asyncio.to_thread(_release_weighted_ai_credits, uid, request_id)
+        log.warning("Failed to download/process photo from Telegram: %s", _err(e))
+        await m.answer("⚠️ Не удалось обработать фото. Попробуйте отправить его ещё раз.")
         return
-    img_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
-    if not img_bytes:
-        await m.answer("⚠️ Фото повреждено или пустое.")
-        return
-    b64_str, mime_str = await asyncio.to_thread(compress_food_image_bytes, img_bytes)
-    if len(base64.b64decode(b64_str)) > MAX_IMAGE_BYTES:
-        await m.answer("⚠️ Фото слишком большое после сжатия (максимум 3 МБ).")
-        return
-    b64_url = f"data:{mime_str};base64,{b64_str}"
-    await _handle_chat_food_query(m, text_query=(m.caption or "").strip(), image_data_url=b64_url)
+    await _handle_chat_food_query(
+        m, text_query=(m.caption or "").strip(), image_data_url=b64_url,
+        prepaid={"legacy_source": legacy_source, "legacy_period": legacy_period,
+                 "billing": billing, "request_id": request_id},
+    )
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
@@ -8659,9 +8732,9 @@ async def admin_export_users_csv(init_data: str = "", x_init_data: str = Header(
     for r in rows:
         vals = [
             str(r.get("id") or ""),
-            '"' + str(r.get("username") or "").replace('"', '""') + '"',
-            '"' + str(r.get("name") or "").replace('"', '""') + '"',
-            str(r.get("goal") or ""),
+            csv_safe_cell(r.get("username")),
+            csv_safe_cell(r.get("name")),
+            csv_safe_cell(r.get("goal")),
             str(r.get("weight") or ""),
             str(r.get("target_weight") or ""),
             str(r.get("kcal") or ""),
@@ -8690,14 +8763,14 @@ async def admin_export_payments_csv(init_data: str = "", x_init_data: str = Head
     lines = ["charge_id,uid,username,item_id,stars,amount_rub,provider,status,ts"]
     for r in rows:
         vals = [
-            '"' + str(r.get("charge_id") or "").replace('"', '""') + '"',
+            csv_safe_cell(r.get("charge_id")),
             str(r.get("uid") or ""),
-            '"' + str(r.get("username") or "").replace('"', '""') + '"',
-            str(r.get("item_id") or ""),
+            csv_safe_cell(r.get("username")),
+            csv_safe_cell(r.get("item_id")),
             str(r.get("stars") or 0),
             str(r.get("amount_rub") or 0),
-            str(r.get("provider") or ""),
-            str(r.get("status") or ""),
+            csv_safe_cell(r.get("provider")),
+            csv_safe_cell(r.get("status")),
             str(r.get("ts") or 0),
         ]
         lines.append(",".join(vals))
@@ -9099,33 +9172,12 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 @app.get("/health")
 @app.head("/health")
 async def health():
-    db_ok = True
+    # Public readiness probe: do not disclose internal providers, models or URLs.
     try:
         await arun("SELECT 1")
     except Exception:
-        db_ok = False
-    free_targets = _free_fallback_targets()
-    return {
-        "ok": db_ok,
-        "database": "postgresql" if db_ok else "error",
-        "webhook": bool(BASE_URL),
-        "gemini": bool(AI_KEY),
-        "ai_relay": bool(AI_RELAY_URL),
-        "ai_relay_url": _normalize_relay_ask_url(AI_RELAY_URL) if AI_RELAY_URL else "",
-        "ai_relay_models": (
-            {"text": AI_RELAY_TEXT_MODEL, "vision": AI_RELAY_VISION_MODEL}
-            if AI_RELAY_URL else {}
-        ),
-        "proxyapi": bool(PROXYAPI_API_KEY),
-        "proxyapi_priority": PROXYAPI_PRIORITY,
-        "proxyapi_models": PROXYAPI_MODELS if PROXYAPI_API_KEY else [],
-        "free_fallback": bool(free_targets),
-        "free_fallback_count": len(free_targets),
-        "free_fallback_models": [t[3] for t in free_targets],
-        "openai_fallback": bool(OPENAI_API_KEY),
-        "keepalive": (os.getenv("KEEPALIVE_ENABLED", "1") or "1").strip().lower() not in ("0", "false", "no", "off"),
-        "models": _model_candidates(),
-    }
+        return JSONResponse(status_code=503, content={"ok": False, "database": "error"})
+    return {"ok": True, "database": "postgresql"}
 
 
 def _resolve_static_file(*candidates: str) -> Path:
