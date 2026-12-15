@@ -5872,6 +5872,9 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
             cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
             cur.execute(_pg_sql("SELECT 1 FROM entries WHERE uid=? LIMIT 1"), (uid,))
             is_first_food_log = cur.fetchone() is None
+            cur.execute(_pg_sql("SELECT COUNT(*) AS c FROM entry_batches WHERE uid=?"), (uid,))
+            previous_food_logs = int((cur.fetchone() or {}).get("c") or 0)
+            is_second_food_log = previous_food_logs == 1
             cur.execute(
                 _pg_sql(
                     "INSERT INTO entry_batches(uid,request_id,created_at) VALUES(?,?,?) "
@@ -5904,6 +5907,11 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 await asyncio.to_thread(
                     _record_server_conversion, uid, "first_food_log", "", r.src,
                     f"first_food_log:{uid}",
+                )
+            if is_second_food_log:
+                await asyncio.to_thread(
+                    _record_server_conversion, uid, "second_food_log", "", r.src,
+                    f"second_food_log:{uid}",
                 )
         except Exception as analytics_exc:
             # Analytics must never turn a successfully saved food log into an API error.
@@ -8622,7 +8630,7 @@ class ConversionEventReq(BaseModel):
     event_name: Literal[
         "app_open", "onboarding_view", "profile_completed",
         "ai_started", "ai_succeeded", "ai_failed", "ai_limit_reached",
-        "food_log_saved", "first_food_log",
+        "food_log_saved", "first_food_log", "second_food_log",
         "paywall_impression", "tariff_click", "checkout_started",
         "payment_succeeded", "payment_canceled", "trial_started"
     ]
