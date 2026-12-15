@@ -5895,15 +5895,19 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
             return True, is_first_food_log
     inserted, is_first_food_log = await asyncio.to_thread(_run_in_conn, _insert_batch)
     if inserted:
-        await asyncio.to_thread(
-            _record_server_conversion, uid, "food_log_saved", "", r.src,
-            f"food_log_saved:{uid}:{request_id}",
-        )
-        if is_first_food_log:
+        try:
             await asyncio.to_thread(
-                _record_server_conversion, uid, "first_food_log", "", r.src,
-                f"first_food_log:{uid}",
+                _record_server_conversion, uid, "food_log_saved", "", r.src,
+                f"food_log_saved:{uid}:{request_id}",
             )
+            if is_first_food_log:
+                await asyncio.to_thread(
+                    _record_server_conversion, uid, "first_food_log", "", r.src,
+                    f"first_food_log:{uid}",
+                )
+        except Exception as analytics_exc:
+            # Analytics must never turn a successfully saved food log into an API error.
+            log.warning("Food-log analytics write failed: %s", _err(analytics_exc))
     _invalidate_gamification_cache(uid)
     return {"ok": True, "duplicate": not inserted}
 
@@ -8617,7 +8621,7 @@ class ConversionEventReq(BaseModel):
     event_id: str = Field(min_length=16, max_length=64)
     event_name: Literal[
         "app_open", "onboarding_view", "profile_completed",
-        "ai_started", "ai_succeeded", "ai_failed",
+        "ai_started", "ai_succeeded", "ai_failed", "ai_limit_reached",
         "food_log_saved", "first_food_log",
         "paywall_impression", "tariff_click", "checkout_started",
         "payment_succeeded", "payment_canceled", "trial_started"
