@@ -1159,9 +1159,9 @@
           <div class="card">
             <div class="row">
               <h3 class="h3" style="margin:0;">AI Relay · последние 24 часа</h3>
-              <span class="pill ${relay?.status === "degraded" ? "danger" : (relay?.status === "watch" ? "gold" : "accent")}">${relay ? esc(relay.status) : "нет данных"}</span>
+              <span class="pill ${!relay || num(relay.calls) === 0 ? "" : (relay.status === "degraded" ? "danger" : (relay.status === "watch" ? "gold" : "accent"))}">${!relay || num(relay.calls) === 0 ? "нет вызовов" : esc(relay.status)}</span>
             </div>
-            ${relay ? (
+            ${relay && num(relay.calls) > 0 ? (
               '<div class="kpi-grid" style="margin-top:10px;">' +
                 '<div class="kpi-box"><div class="kpi-lbl">Вызовов</div><div class="kpi-val">' + num(relay.calls) + '</div></div>' +
                 '<div class="kpi-box"><div class="kpi-lbl">Ошибок</div><div class="kpi-val" style="color:' + (num(relay.errors) ? "var(--danger)" : "var(--text)") + ';">' + num(relay.errors) + '</div></div>' +
@@ -1172,7 +1172,7 @@
               ((relay.recent_errors || []).map(function(e) {
                 return '<div class="item-row sub"><b>' + esc(e.task) + ' / ' + esc(e.model) + '</b><span> · ' + fmtTs(e.ts) + ' · ' + num(e.duration_ms) + ' мс</span></div>';
               }).join("") || '<p class="sub">Ошибок Relay за последние 7 дней нет.</p>')
-            ) : '<p class="sub">Данные появятся после вызовов AI Relay.</p>'}
+            ) : '<p class="sub">За последние 24 часа нет вызовов AI Relay.</p>'}
             <div class="sub" style="margin-top:8px;">Расценки для расчёта AI: <b>${cfg.pricing_configured ? "настроены" : "не настроены — платные AI-вызовы заблокированы"}</b>.</div>
           </div>
 
