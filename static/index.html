@@ -3492,14 +3492,16 @@
         render();
       } catch (e) {
         haptic("error");
-        trackConversion("ai_failed", String(Number(e && e.status) || "network"), "food_log");
         if (Number(e && e.status) === 402) {
+          trackConversion("ai_limit_reached", "credits", "food_log");
           setStatus("Лимит AI-кредитов закончился. Выберите пакет или SnapEat Pro.");
           toast("Лимит AI-кредитов исчерпан");
         } else if (Number(e && e.status) === 409) {
+          trackConversion("ai_failed", "409", "food_log");
           setStatus("Этот запрос уже обрабатывается. Подождите и обновите результат.");
           toast("Запрос уже обрабатывается");
         } else {
+          trackConversion("ai_failed", String(Number(e && e.status) || "network"), "food_log");
           setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
           toast("ИИ временно недоступен. Попробуйте ещё раз.");
         }
