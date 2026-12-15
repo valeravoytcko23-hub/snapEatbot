@@ -405,6 +405,15 @@ class P0HardeningContractTests(unittest.TestCase):
         for field in ("charge_id", "username", "item_id", "provider", "status"):
             self.assertIn(f'csv_safe_cell(r.get("{field}"))', payments)
 
+    def test_cached_telegram_photo_releases_weighted_ai_reservation(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("async def _handle_chat_food_query(")
+        end = source.index('@dp.callback_query(F.data.startswith("addfood:"))', start)
+        handler = source[start:end]
+        self.assertIn('cache_hit and prepaid and str(billing.get("feature") or "") == "food_photo"', handler)
+        self.assertIn("_release_weighted_ai_credits, uid, billing_request_id", handler)
+        self.assertIn("_settle_weighted_ai_credits, uid, billing_request_id", handler)
+
     def test_telegram_photo_quota_is_reserved_before_download(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("@dp.message(F.photo)")
@@ -427,6 +436,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("D1 retention", source)
         self.assertIn("D7 retention", source)
         self.assertIn("AI Relay · последние 24 часа", source)
+        self.assertIn('num(relay.calls) === 0 ? "нет вызовов"', source)
         self.assertIn("relay.recent_errors", source)
         self.assertIn("cfg.pricing_configured", source)
         self.assertIn("Promise.all([loadStats(0), loadRetention()])", source)
