@@ -4827,7 +4827,13 @@ async def _handle_chat_food_query(
         await m.answer("⚠️ ИИ временно недоступен. Попробуйте ещё раз.")
         return
     if billing_request_id:
-        await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
+        if cache_hit and prepaid and str(billing.get("feature") or "") == "food_photo":
+            # A cached photo result made no provider call; return the reservation.
+            await asyncio.to_thread(_release_weighted_ai_credits, uid, billing_request_id)
+        else:
+            # Voice transcription may already have incurred provider cost, even if
+            # the subsequent food interpretation was served from cache.
+            await asyncio.to_thread(_settle_weighted_ai_credits, uid, billing_request_id)
 
     if not items:
         await asyncio.to_thread(refund_ai_quota, uid, source, period_month)
