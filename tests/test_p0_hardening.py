@@ -362,6 +362,11 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('placeholder="кг"', source)
         self.assertIn('if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw)', source)
         self.assertNotIn('value="28"', source[source.index('id="qAge"')-80:source.index('id="qWeight"')+180])
+        self.assertIn('value="${S.has_profile ? num(p.age, 28) : ""}"', source)
+        self.assertIn('value="${S.has_profile ? num(p.height, 175) : ""}"', source)
+        self.assertIn('value="${S.has_profile ? num(p.weight, 72) : ""}"', source)
+        self.assertIn('if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw)', source)
+
 
     def test_pro_copy_and_readme_match_backend_catalog(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
