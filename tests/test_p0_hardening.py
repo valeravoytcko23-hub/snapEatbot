@@ -253,12 +253,13 @@ class P0HardeningContractTests(unittest.TestCase):
         frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         for event in ("app_open", "onboarding_view", "profile_completed", "ai_started",
                       "ai_succeeded", "ai_failed", "ai_limit_reached",
-                      "food_log_saved", "first_food_log"):
+                      "food_log_saved", "first_food_log", "second_food_log"):
             self.assertIn(f'"{event}"', source)
         self.assertIn('trackConversion("app_open"', frontend)
         self.assertIn('trackConversion("onboarding_view"', frontend)
         self.assertIn('f"food_log_saved:{uid}:{request_id}"', source)
         self.assertIn('f"first_food_log:{uid}"', source)
+        self.assertIn('f"second_food_log:{uid}"', source)
 
     def test_reminders_include_unprofiled_users_but_exclude_blocked_users(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
