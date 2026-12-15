@@ -3380,7 +3380,8 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             ), (str(reserve_cost), now_ts, month_key))
             metadata = {"feature": feature, "tier": tier, "credits": credits,
                         "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
-                        "period_key": period_key, "month_key": month_key, "reserved_cost_usd": str(reserve_cost)}
+                        "period_key": period_key, "month_key": month_key, "day_key": day_key,
+                        "reserved_cost_usd": str(reserve_cost)}
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3392,6 +3393,61 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             ), (feature, tier, credits, str(reserve_cost), int(uid), request_id))
             return {"ok": True, **metadata}
     return _run_in_conn(_op)
+
+
+def _release_weighted_ai_credits(uid: int, request_id: str) -> None:
+    """Release a reservation only when no provider attempt has been recorded."""
+    now_ts = int(time.time())
+    reserve_event = f"reserve:{int(uid)}:{request_id}"[:180]
+    release_event = f"release:{int(uid)}:{request_id}"[:180]
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql(
+                "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=? FOR UPDATE"
+            ), (reserve_event,))
+            row = cur.fetchone()
+            if not row:
+                return
+            cur.execute(_pg_sql("SELECT id FROM ai_credit_ledger WHERE event_id=?"), (release_event,))
+            if cur.fetchone():
+                return
+            cur.execute(_pg_sql("SELECT id FROM ai_credit_ledger WHERE event_id=?"),
+                        (f"settle:{int(uid)}:{request_id}"[:180],))
+            if cur.fetchone():
+                return
+            meta = json.loads(row.get("metadata_json") or "{}")
+            period_key = str(meta.get("period_key") or row.get("period_key") or "")
+            month_key = str(meta.get("month_key") or "")
+            day_key = str(meta.get("day_key") or _today_moscow_str())
+            period_debit = int(meta.get("period_credits_debited") or 0)
+            extra_debit = int(meta.get("extra_credits_debited") or 0)
+            credits = int(meta.get("credits") or 0)
+            reserved_cost = str(meta.get("reserved_cost_usd") or "0")
+            feature = str(meta.get("feature") or "")
+            if extra_debit:
+                cur.execute(_pg_sql(
+                    "UPDATE users SET extra_ai_credits=COALESCE(extra_ai_credits,0)+? WHERE id=?"
+                ), (extra_debit, int(uid)))
+            cur.execute(_pg_sql(
+                "UPDATE ai_periods SET credits_used=GREATEST(0,credits_used-?),"
+                "spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "daily_credits_used=CASE WHEN daily_key=? THEN GREATEST(0,daily_credits_used-?) ELSE daily_credits_used END,"
+                "daily_operations_used=CASE WHEN daily_key=? THEN GREATEST(0,daily_operations_used-1) ELSE daily_operations_used END,"
+                "photo_operations_used=CASE WHEN ? IN ('food_photo','food_label') THEN GREATEST(0,photo_operations_used-1) ELSE photo_operations_used END,"
+                "updated_at=? WHERE uid=? AND period_key=?"
+            ), (period_debit, reserved_cost, day_key, credits, day_key, feature, now_ts, int(uid), period_key))
+            if month_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE month_key=?"
+                ), (reserved_cost, now_ts, month_key))
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
+            ), (int(uid), release_event, period_key, "release:" + feature, credits,
+                json.dumps({"reason": "pre_provider_failure"}, separators=(",", ":")), now_ts))
+
+    _run_in_conn(_op)
 
 
 def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
@@ -4888,13 +4944,11 @@ async def on_photo_msg(m: Message):
             raise ValueError("Фото слишком большое после сжатия (максимум 3 МБ).")
         b64_url = f"data:{mime_str};base64,{b64_str}"
     except ValueError as e:
-        # Keep the weighted reservation conservative; provider work may have started
-        # in helpers on some failures, and settlement is idempotent.
-        await asyncio.to_thread(_settle_weighted_ai_credits, uid, request_id)
+        await asyncio.to_thread(_release_weighted_ai_credits, uid, request_id)
         await m.answer(str(e))
         return
     except Exception as e:
-        await asyncio.to_thread(_settle_weighted_ai_credits, uid, request_id)
+        await asyncio.to_thread(_release_weighted_ai_credits, uid, request_id)
         log.warning("Failed to download/process photo from Telegram: %s", _err(e))
         await m.answer("⚠️ Не удалось обработать фото. Попробуйте отправить его ещё раз.")
         return
