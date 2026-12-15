@@ -3213,6 +3213,10 @@
           method: "POST",
           body: JSON.stringify({ from_day: fromDay, to_day: SELECTED_DAY, meal: mealKey })
         });
+        if (res.duplicate) {
+          toast("Эта операция копирования уже выполнена");
+          return;
+        }
         haptic("success");
         toast(`Скопировано позиций: ${res.count || 1}`);
         await load();
@@ -3606,6 +3610,10 @@
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, meal: SELECTED_MEAL })
         });
+        if (res.duplicate) {
+          toast("Этот набор уже добавлен в дневник");
+          return;
+        }
         haptic("success");
         toast(`Блюдо добавлено в дневник (${num(res.added)} поз.)`);
         setTab("today");
