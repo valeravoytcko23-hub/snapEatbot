@@ -422,6 +422,7 @@ class P0HardeningContractTests(unittest.TestCase):
     def test_admin_dashboard_exposes_retention_and_relay_monitoring(self):
         source = (ROOT / "static" / "admin.html").read_text(encoding="utf-8")
         self.assertIn("/api/admin/retention?days=", source)
+        self.assertIn("RETENTION_ERROR = String(e.message", source)
         self.assertIn("Удержание и повторные записи", source)
         self.assertIn("D1 retention", source)
         self.assertIn("D7 retention", source)
