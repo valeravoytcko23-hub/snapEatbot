@@ -349,7 +349,7 @@ class P0HardeningContractTests(unittest.TestCase):
         api_end = source.index("function trackConversion(", api_start)
         api = source[api_start:api_end]
         self.assertIn('requestPath === "/api/copy-meal"', api)
-        self.assertIn('^/api/combos/', api)
+        self.assertIn(r"^\\/api\\/combos\\/\\d+\\/apply$", api)
         self.assertIn("snapeat_batch_request:", api)
         self.assertIn("localStorage.setItem(entryIdempotencyStorageKey, requestId)", api)
 
