@@ -4220,6 +4220,15 @@ def _record_yookassa_refund(refund_id: str, payment_id: str, amount_rub: float) 
     now_ts = int(time.time())
     def _op(conn):
         with conn.cursor() as cur:
+            # Serialize refund events for one payment. Without this lock, two
+            # concurrent partial-refund webhooks can each observe an incomplete
+            # SUM, both return HTTP 200, and neither later event may retry.
+            cur.execute(
+                _pg_sql("SELECT payment_id FROM payment_orders WHERE payment_id=? FOR UPDATE"),
+                (payment_id,),
+            )
+            if cur.fetchone() is None:
+                raise RuntimeError("cannot record YooKassa refund without a local payment order")
             cur.execute(
                 _pg_sql(
                     "INSERT INTO payment_refunds(refund_id,payment_id,amount_rub,currency,status,created_at) "
@@ -7558,6 +7567,16 @@ async def yookassa_webhook(request: Request):
         refunded_total = await asyncio.to_thread(
             _record_yookassa_refund, refund_id, payment_id, refund_value
         )
+        if refunded_total > original_amount + 0.001:
+            # Never automatically reverse an entitlement when the provider's
+            # cumulative refund ledger exceeds the captured payment amount.
+            await adb_log(
+                "ERROR", "yookassa_refund_total_exceeds_payment",
+                f"payment={payment_id}; total={refunded_total:.2f}; original={original_amount:.2f}",
+                refund_uid,
+            )
+            await asyncio.to_thread(_update_yookassa_order_status, payment_id, "refund_review")
+            return {"ok": True, "refund_review": True, "refunded_total": refunded_total}
         if refunded_total + 0.001 < original_amount:
             await adb_log(
                 "WARNING", "yookassa_partial_refund_review",
