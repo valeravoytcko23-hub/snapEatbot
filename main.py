@@ -4993,6 +4993,8 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
             "FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day",
             (uid, start_d.isoformat(), end_d.isoformat()),
         )
+        if not w_rows:
+            await arun("UPDATE users SET last_weekly_digest=? WHERE id=?", (local_day, uid))
         if w_rows:
             active_days = len(w_rows)
             avg_kcal = round(sum(float(r.get("k") or 0) for r in w_rows) / max(1, active_days))
@@ -5085,8 +5087,7 @@ async def reminder_loop():
                 "SELECT id, name, kcal, pro_until, pro_exp_warn_3d, pro_exp_warn_0d, "
                 "last_weekly_digest, last_nudge_ts, last_seen, created_at, "
                 "remind_hour, remind_on, last_reminded, tz_offset "
-                "FROM users WHERE kcal IS NOT NULL OR pro_until > ?",
-                (now_s,),
+                "FROM users WHERE last_seen > 0 AND COALESCE(is_blocked,0)=0",
             )
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text="🥗 Открыть дневник", web_app=WebAppInfo(url=BASE_URL))]]
@@ -5867,6 +5868,13 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
     now_ms = int(time.time() * 1000)
     def _insert_batch(conn):
         with conn.cursor() as cur:
+            # Serialize writes per user so the first-food-log event is emitted once.
+            cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
+            cur.execute(_pg_sql("SELECT 1 FROM entries WHERE uid=? LIMIT 1"), (uid,))
+            is_first_food_log = cur.fetchone() is None
+            cur.execute(_pg_sql("SELECT COUNT(*) AS c FROM entry_batches WHERE uid=?"), (uid,))
+            previous_food_logs = int((cur.fetchone() or {}).get("c") or 0)
+            is_second_food_log = previous_food_logs == 1
             cur.execute(
                 _pg_sql(
                     "INSERT INTO entry_batches(uid,request_id,created_at) VALUES(?,?,?) "
@@ -5875,7 +5883,7 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 (uid, request_id, int(time.time())),
             )
             if cur.rowcount == 0:
-                return False
+                return False, False, False
             cur.executemany(
                 _pg_sql(
                     "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
@@ -5887,8 +5895,27 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 ],
             )
             cur.execute(_pg_sql("UPDATE users SET last_seen=? WHERE id=?"), (int(time.time()), uid))
-            return True
-    inserted = await asyncio.to_thread(_run_in_conn, _insert_batch)
+            return True, is_first_food_log, is_second_food_log
+    inserted, is_first_food_log, is_second_food_log = await asyncio.to_thread(_run_in_conn, _insert_batch)
+    if inserted:
+        try:
+            await asyncio.to_thread(
+                _record_server_conversion, uid, "food_log_saved", "", r.src,
+                f"food_log_saved:{uid}:{request_id}",
+            )
+            if is_first_food_log:
+                await asyncio.to_thread(
+                    _record_server_conversion, uid, "first_food_log", "", r.src,
+                    f"first_food_log:{uid}",
+                )
+            if is_second_food_log:
+                await asyncio.to_thread(
+                    _record_server_conversion, uid, "second_food_log", "", r.src,
+                    f"second_food_log:{uid}",
+                )
+        except Exception as analytics_exc:
+            # Analytics must never turn a successfully saved food log into an API error.
+            log.warning("Food-log analytics write failed: %s", _err(analytics_exc))
     _invalidate_gamification_cache(uid)
     return {"ok": True, "duplicate": not inserted}
 
@@ -8601,6 +8628,9 @@ async def admin_export_payments_csv(init_data: str = "", x_init_data: str = Head
 class ConversionEventReq(BaseModel):
     event_id: str = Field(min_length=16, max_length=64)
     event_name: Literal[
+        "app_open", "onboarding_view", "profile_completed",
+        "ai_started", "ai_succeeded", "ai_failed", "ai_limit_reached",
+        "food_log_saved", "first_food_log", "second_food_log",
         "paywall_impression", "tariff_click", "checkout_started",
         "payment_succeeded", "payment_canceled", "trial_started"
     ]
