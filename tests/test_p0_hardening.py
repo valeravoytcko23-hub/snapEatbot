@@ -414,6 +414,9 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('"food_photo"', handler)
         self.assertIn('"billing": billing', handler)
         self.assertIn('"request_id": request_id', handler)
+        self.assertIn("_release_weighted_ai_credits", handler)
+        self.assertIn("def _release_weighted_ai_credits(", source)
+        self.assertIn('"day_key": day_key', source)
 
     def test_pro_copy_and_readme_match_backend_catalog(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
