@@ -5880,7 +5880,7 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
                 (uid, request_id, int(time.time())),
             )
             if cur.rowcount == 0:
-                return False
+                return False, False
             cur.executemany(
                 _pg_sql(
                     "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
