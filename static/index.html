@@ -3924,7 +3924,7 @@
         if (!Array.isArray(items)) return;
         for (const item of items.slice(-8)) {
           if (!item || !/^[A-Za-z0-9_-]{8,64}$/.test(String(item.payment_id || "")) ||
-              typeof item.confirmation_url !== "string" || !/^https:\/\//i.test(item.confirmation_url) ||
+              typeof item.confirmation_url !== "string" || !/^https:\/\/(?:yoomoney\\.ru|yookassa\\.ru)(?:[/:?#]|$)/i.test(item.confirmation_url) ||
               typeof item.item_id !== "string" || typeof item.payment_method !== "string") continue;
           const key = item.item_id + ":" + item.payment_method;
           YK_PENDING_CHECKOUTS.set(key, item);
@@ -3963,6 +3963,7 @@
     function renderPendingYkCheckoutNotice() {
       const app = document.getElementById("app");
       if (!app) return;
+      try { if (sessionStorage.getItem("snapeat_pending_checkout_dismissed") === "1") return; } catch (_) {}
       const existing = document.getElementById("pendingYkCheckoutNotice");
       if (existing) existing.remove();
       const first = YK_PENDING_CHECKOUTS.entries().next();
@@ -3988,7 +3989,10 @@
       dismiss.className = "btn secondary";
       dismiss.type = "button";
       dismiss.textContent = "Скрыть";
-      dismiss.addEventListener("click", () => notice.remove());
+      dismiss.addEventListener("click", () => {
+        try { sessionStorage.setItem("snapeat_pending_checkout_dismissed", "1"); } catch (_) {}
+        notice.remove();
+      });
       actions.append(resume, dismiss);
       notice.append(title, description, actions);
       app.prepend(notice);
