@@ -1512,26 +1512,34 @@
       const fetchOpts = Object.assign({}, opts);
       delete fetchOpts.timeoutMs;
       let entryIdempotencyStorageKey = "";
-      if (String(path || "").split("?")[0] === "/api/entry" && String(opts.method || "GET").toUpperCase() === "POST" && typeof opts.body === "string") {
+      const requestMethod = String(opts.method || "GET").toUpperCase();
+      const requestPath = String(path || "").split("?")[0];
+      const isDiaryBatchRequest = requestMethod === "POST" && (
+        requestPath === "/api/entry" ||
+        requestPath === "/api/copy-meal" ||
+        /^\/api\/combos\/\d+\/apply$/.test(requestPath)
+      );
+      if (isDiaryBatchRequest && typeof opts.body === "string") {
         try {
-          const entryPayload = JSON.parse(opts.body);
-          if (!entryPayload.request_id) {
-            const fingerprintSource = JSON.stringify(entryPayload);
+          const payload = JSON.parse(opts.body);
+          if (!payload.request_id) {
+            const fingerprintSource = requestPath + "|" + JSON.stringify(payload);
             let fingerprint = 2166136261;
             for (let i = 0; i < fingerprintSource.length; i++) {
               fingerprint ^= fingerprintSource.charCodeAt(i);
               fingerprint = Math.imul(fingerprint, 16777619);
             }
-            entryIdempotencyStorageKey = "snapeat_entry_request:" + (fingerprint >>> 0).toString(16);
-            let entryRequestId = "";
-            try { entryRequestId = localStorage.getItem(entryIdempotencyStorageKey) || ""; } catch (_) {}
-            if (!entryRequestId) {
-              entryRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+            const prefix = requestPath === "/api/entry" ? "snapeat_entry_request:" : "snapeat_batch_request:";
+            entryIdempotencyStorageKey = prefix + (fingerprint >>> 0).toString(16);
+            let requestId = "";
+            try { requestId = localStorage.getItem(entryIdempotencyStorageKey) || ""; } catch (_) {}
+            if (!requestId) {
+              requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
                 ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
-              try { localStorage.setItem(entryIdempotencyStorageKey, entryRequestId); } catch (_) {}
+              try { localStorage.setItem(entryIdempotencyStorageKey, requestId); } catch (_) {}
             }
-            entryPayload.request_id = entryRequestId;
-            fetchOpts.body = JSON.stringify(entryPayload);
+            payload.request_id = requestId;
+            fetchOpts.body = JSON.stringify(payload);
           }
         } catch (_) {}
       }
@@ -3205,6 +3213,10 @@
           method: "POST",
           body: JSON.stringify({ from_day: fromDay, to_day: SELECTED_DAY, meal: mealKey })
         });
+        if (res.duplicate) {
+          toast("Эта операция копирования уже выполнена");
+          return;
+        }
         haptic("success");
         toast(`Скопировано позиций: ${res.count || 1}`);
         await load();
@@ -3598,6 +3610,10 @@
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, meal: SELECTED_MEAL })
         });
+        if (res.duplicate) {
+          toast("Этот набор уже добавлен в дневник");
+          return;
+        }
         haptic("success");
         toast(`Блюдо добавлено в дневник (${num(res.added)} поз.)`);
         setTab("today");

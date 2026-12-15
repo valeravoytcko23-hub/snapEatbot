@@ -5854,6 +5854,21 @@ class AddReq(BaseModel):
     request_id: str = Field("", max_length=64)
 
 
+async def _record_food_batch_events(uid: int, request_id: str, source: str, is_first: bool, is_second: bool) -> None:
+    """Record one successful diary batch and its one-time activation milestones."""
+    try:
+        await asyncio.to_thread(_record_server_conversion, uid, "food_log_saved", "", source,
+                                f"food_log_saved:{uid}:{request_id}")
+        if is_first:
+            await asyncio.to_thread(_record_server_conversion, uid, "first_food_log", "", source,
+                                    f"first_food_log:{uid}")
+        if is_second:
+            await asyncio.to_thread(_record_server_conversion, uid, "second_food_log", "", source,
+                                    f"second_food_log:{uid}")
+    except Exception as analytics_exc:
+        log.warning("Food-log analytics write failed: %s", _err(analytics_exc))
+
+
 @app.post("/api/entry")
 async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
@@ -5898,24 +5913,7 @@ async def add_entry(r: AddReq, init_data: str = "", x_init_data: str = Header(de
             return True, is_first_food_log, is_second_food_log
     inserted, is_first_food_log, is_second_food_log = await asyncio.to_thread(_run_in_conn, _insert_batch)
     if inserted:
-        try:
-            await asyncio.to_thread(
-                _record_server_conversion, uid, "food_log_saved", "", r.src,
-                f"food_log_saved:{uid}:{request_id}",
-            )
-            if is_first_food_log:
-                await asyncio.to_thread(
-                    _record_server_conversion, uid, "first_food_log", "", r.src,
-                    f"first_food_log:{uid}",
-                )
-            if is_second_food_log:
-                await asyncio.to_thread(
-                    _record_server_conversion, uid, "second_food_log", "", r.src,
-                    f"second_food_log:{uid}",
-                )
-        except Exception as analytics_exc:
-            # Analytics must never turn a successfully saved food log into an API error.
-            log.warning("Food-log analytics write failed: %s", _err(analytics_exc))
+        await _record_food_batch_events(uid, request_id, r.src, is_first_food_log, is_second_food_log)
     _invalidate_gamification_cache(uid)
     return {"ok": True, "duplicate": not inserted}
 
@@ -5924,6 +5922,7 @@ class CopyMealReq(BaseModel):
     from_day: str
     to_day: str
     meal: Literal["breakfast", "lunch", "dinner", "snack"]
+    request_id: str = Field("", max_length=64)
 
 
 @app.post("/api/copy-meal")
@@ -5933,51 +5932,60 @@ async def copy_meal(r: CopyMealReq, init_data: str = "", x_init_data: str = Head
     is_pro = bool(ai_status(u)["is_pro"])
     fd, td = norm_day(r.from_day), norm_day(r.to_day)
     uid = int(tu["id"])
+    request_id = (r.request_id or "").strip() or uuid.uuid4().hex
+    if len(request_id) < 16:
+        raise HTTPException(400, "Некорректный идентификатор копирования еды")
     today_key = _today_moscow_str()
     now_ms = int(time.time() * 1000)
+
     def _copy_meal_transaction(conn):
         with conn.cursor() as cur:
-            cur.execute(
-                _pg_sql("SELECT free_meal_copy_day FROM users WHERE id=? FOR UPDATE"),
-                (uid,),
-            )
+            cur.execute(_pg_sql("SELECT free_meal_copy_day FROM users WHERE id=? FOR UPDATE"), (uid,))
             user_row = cur.fetchone()
             if not user_row:
-                return "missing_user", 0
+                return "missing_user", 0, False, False
+            cur.execute(_pg_sql("SELECT 1 FROM entry_batches WHERE uid=? AND request_id=?"), (uid, request_id))
+            if cur.fetchone():
+                return "duplicate", 0, False, False
             if not is_pro and str(user_row.get("free_meal_copy_day") or "") == today_key:
-                return "daily_limit", 0
+                return "daily_limit", 0, False, False
             cur.execute(
                 _pg_sql("SELECT name,grams,kcal,p,f,c FROM entries WHERE uid=? AND day=? AND meal=? ORDER BY ts"),
                 (uid, fd, r.meal),
             )
             rows = cur.fetchall()
             if not rows:
-                return "no_items", 0
+                return "no_items", 0, False, False
+            cur.execute(_pg_sql("SELECT 1 FROM entries WHERE uid=? LIMIT 1"), (uid,))
+            is_first_food_log = cur.fetchone() is None
+            cur.execute(_pg_sql("SELECT COUNT(*) AS c FROM entry_batches WHERE uid=?"), (uid,))
+            is_second_food_log = int((cur.fetchone() or {}).get("c") or 0) == 1
+            cur.execute(
+                _pg_sql("INSERT INTO entry_batches(uid,request_id,created_at) VALUES(?,?,?) ON CONFLICT(uid,request_id) DO NOTHING"),
+                (uid, request_id, int(time.time())),
+            )
+            if cur.rowcount == 0:
+                return "duplicate", 0, False, False
             cur.executemany(
-                _pg_sql(
-                    "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)"
-                ),
-                [
-                    (uid, td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", now_ms + i, r.meal)
-                    for i, e in enumerate(rows)
-                ],
+                _pg_sql("INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)"),
+                [(uid, td, e["name"], e["grams"], e["kcal"], e["p"], e["f"], e["c"], "copy", now_ms + i, r.meal)
+                 for i, e in enumerate(rows)],
             )
             if not is_pro:
-                cur.execute(
-                    _pg_sql("UPDATE users SET free_meal_copy_day=? WHERE id=?"),
-                    (today_key, uid),
-                )
-            return "ok", len(rows)
-    status, count = await asyncio.to_thread(_run_in_conn, _copy_meal_transaction)
+                cur.execute(_pg_sql("UPDATE users SET free_meal_copy_day=? WHERE id=?"), (today_key, uid))
+            return "ok", len(rows), is_first_food_log, is_second_food_log
+
+    status, count, is_first_food_log, is_second_food_log = await asyncio.to_thread(_run_in_conn, _copy_meal_transaction)
     if status == "daily_limit":
         raise HTTPException(403, "Бесплатный повтор уже использован сегодня. В SnapEat Pro повторяйте приёмы пищи без ограничений.")
     if status == "no_items":
         raise HTTPException(404, "В выбранном приёме пищи ничего нет")
-    if status != "ok":
+    if status == "missing_user":
         raise HTTPException(404, "Не удалось найти пользователя")
-    _invalidate_gamification_cache(uid)
-    return {"ok": True, "count": count, "free_daily": not is_pro}
+    if status == "ok":
+        await _record_food_batch_events(uid, request_id, "copy", is_first_food_log, is_second_food_log)
+        _invalidate_gamification_cache(uid)
+    return {"ok": True, "count": count, "duplicate": status == "duplicate", "free_daily": not is_pro}
 
 
 class EditReq(BaseModel):
@@ -7126,32 +7134,70 @@ async def create_combo(r: ComboCreateReq, init_data: str = "", x_init_data: str 
 class ComboApplyReq(BaseModel):
     day: str = ""
     meal: Literal["breakfast", "lunch", "dinner", "snack"] | None = None
+    request_id: str = Field("", max_length=64)
 
 
 @app.post("/api/combos/{cid}/apply")
 async def apply_combo(cid: int, r: ComboApplyReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
-    rows = await arun("SELECT * FROM user_combos WHERE id=? AND uid=?", (cid, tu["id"]))
-    if not rows:
-        raise HTTPException(404, "Набор не найден")
-    c_row = rows[0]
-    try:
-        it_list = json.loads(c_row.get("items_json") or "[]")
-    except Exception:
-        it_list = []
-    if not it_list:
-        raise HTTPException(400, "Набор пуст")
+    uid = int(tu["id"])
     day_str = norm_day(r.day)
-    target_meal = r.meal if r.meal in MEALS else (c_row.get("meal") if c_row.get("meal") in MEALS else "snack")
-    for idx, it in enumerate(it_list):
-        parsed_it = Item(**it).model_dump()
-        await arun(
-            "INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (tu["id"], day_str, parsed_it["name"], parsed_it["grams"], parsed_it["kcal"], parsed_it["p"], parsed_it["f"], parsed_it["c"], "combo", int(time.time() * 1000) + idx, target_meal),
-        )
-    await arun("UPDATE user_combos SET uses_count=COALESCE(uses_count,0)+1 WHERE id=? AND uid=?", (cid, tu["id"]))
-    _invalidate_gamification_cache(int(tu["id"]))
-    return {"ok": True, "added": len(it_list)}
+    request_id = (r.request_id or "").strip() or uuid.uuid4().hex
+    if len(request_id) < 16:
+        raise HTTPException(400, "Некорректный идентификатор набора еды")
+    now_ms = int(time.time() * 1000)
+
+    def _apply_combo_transaction(conn):
+        with conn.cursor() as cur:
+            cur.execute(_pg_sql("SELECT id FROM users WHERE id=? FOR UPDATE"), (uid,))
+            if not cur.fetchone():
+                return "missing_user", 0, False, False
+            cur.execute(_pg_sql("SELECT items_json,meal FROM user_combos WHERE id=? AND uid=? FOR UPDATE"), (cid, uid))
+            combo = cur.fetchone()
+            if not combo:
+                return "missing_combo", 0, False, False
+            try:
+                parsed_items = [Item(**it).model_dump() for it in json.loads(combo.get("items_json") or "[]")]
+            except Exception:
+                parsed_items = []
+            if not parsed_items:
+                return "empty", 0, False, False
+            cur.execute(_pg_sql("SELECT 1 FROM entry_batches WHERE uid=? AND request_id=?"), (uid, request_id))
+            if cur.fetchone():
+                return "duplicate", 0, False, False
+            cur.execute(_pg_sql("SELECT 1 FROM entries WHERE uid=? LIMIT 1"), (uid,))
+            is_first_food_log = cur.fetchone() is None
+            cur.execute(_pg_sql("SELECT COUNT(*) AS c FROM entry_batches WHERE uid=?"), (uid,))
+            is_second_food_log = int((cur.fetchone() or {}).get("c") or 0) == 1
+            cur.execute(
+                _pg_sql("INSERT INTO entry_batches(uid,request_id,created_at) VALUES(?,?,?) ON CONFLICT(uid,request_id) DO NOTHING"),
+                (uid, request_id, int(time.time())),
+            )
+            if cur.rowcount == 0:
+                return "duplicate", 0, False, False
+            target_meal = r.meal if r.meal in MEALS else (combo.get("meal") if combo.get("meal") in MEALS else "snack")
+            cur.executemany(
+                _pg_sql("INSERT INTO entries(uid,day,name,grams,kcal,p,f,c,src,ts,meal) VALUES(?,?,?,?,?,?,?,?,?,?,?)"),
+                [(uid, day_str, it["name"], it["grams"], it["kcal"], it["p"], it["f"], it["c"], "combo", now_ms + i, target_meal)
+                 for i, it in enumerate(parsed_items)],
+            )
+            cur.execute(
+                _pg_sql("UPDATE user_combos SET uses_count=COALESCE(uses_count,0)+1 WHERE id=? AND uid=?"),
+                (cid, uid),
+            )
+            return "ok", len(parsed_items), is_first_food_log, is_second_food_log
+
+    status, count, is_first_food_log, is_second_food_log = await asyncio.to_thread(_run_in_conn, _apply_combo_transaction)
+    if status == "missing_user":
+        raise HTTPException(404, "Пользователь не найден")
+    if status == "missing_combo":
+        raise HTTPException(404, "Набор не найден")
+    if status == "empty":
+        raise HTTPException(400, "Набор пуст или содержит некорректные данные")
+    if status == "ok":
+        await _record_food_batch_events(uid, request_id, "combo", is_first_food_log, is_second_food_log)
+        _invalidate_gamification_cache(uid)
+    return {"ok": True, "added": count, "duplicate": status == "duplicate"}
 
 
 @app.delete("/api/combos/{cid}")

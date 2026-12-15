@@ -325,6 +325,34 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('"pricing_configured"', source)
 
 
+    def test_copy_and_combo_diary_batches_are_transactional_idempotent_and_tracked(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        copy_start = source.index('@app.post("/api/copy-meal")')
+        copy_end = source.index("class EditReq", copy_start)
+        copy_handler = source[copy_start:copy_end]
+        self.assertIn("entry_batches", copy_handler)
+        self.assertIn("FOR UPDATE", copy_handler)
+        self.assertIn("cur.executemany(", copy_handler)
+        self.assertIn('_record_food_batch_events(uid, request_id, "copy"', copy_handler)
+
+        combo_start = source.index('@app.post("/api/combos/{cid}/apply")')
+        combo_end = source.index('@app.delete("/api/combos/{cid}")', combo_start)
+        combo_handler = source[combo_start:combo_end]
+        self.assertIn("entry_batches", combo_handler)
+        self.assertIn("FOR UPDATE", combo_handler)
+        self.assertIn("cur.executemany(", combo_handler)
+        self.assertIn('_record_food_batch_events(uid, request_id, "combo"', combo_handler)
+
+    def test_frontend_generates_persistent_idempotency_keys_for_diary_batches(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        api_start = source.index("async function api(path, opts = {})")
+        api_end = source.index("function trackConversion(", api_start)
+        api = source[api_start:api_end]
+        self.assertIn('requestPath === "/api/copy-meal"', api)
+        self.assertIn(r"^\/api\/combos\/\d+\/apply$", api)
+        self.assertIn("snapeat_batch_request:", api)
+        self.assertIn("localStorage.setItem(entryIdempotencyStorageKey, requestId)", api)
+
 if __name__ == "__main__":
     unittest.main()
 
