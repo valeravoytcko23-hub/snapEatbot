@@ -1375,6 +1375,10 @@
     let ADD_SUBTAB = "ai";
     let AI_PREVIEW = [];
     let AI_PREVIEW_SRC = "text";
+    let FOOD_DRAFT_TEXT = "";
+    let FOOD_DRAFT_RESTORED = false;
+    const FOOD_DRAFT_STORAGE_KEY = "snapeat_food_draft_v1";
+
     let SAVED_COMBOS = [];
     let SAVED_COMBOS_LOADING = false;
     let SAVED_COMBOS_LOADED = false;
@@ -1641,7 +1645,96 @@
       `;
     }
 
+    function persistFoodDraft() {
+      try {
+        const textEl = document.getElementById("aiText");
+        if (textEl) FOOD_DRAFT_TEXT = String(textEl.value || "").slice(0, 4000);
+        const manualRows = (Array.isArray(window._MANUAL_ROWS) ? window._MANUAL_ROWS : []).slice(0, 12).map(row => ({
+          name: String(row.name || "").slice(0, 160),
+          grams: num(row.grams, 150),
+          kcal: String(row.kcal ?? "").slice(0, 20),
+          p: String(row.p ?? "").slice(0, 20),
+          f: String(row.f ?? "").slice(0, 20),
+          c: String(row.c ?? "").slice(0, 20)
+        }));
+        const preview = (Array.isArray(AI_PREVIEW) ? AI_PREVIEW : []).slice(0, 20).map(item => ({
+          name: String(item.name || "Блюдо").slice(0, 160),
+          grams: num(item.grams, 100), kcal: num(item.kcal), p: num(item.p), f: num(item.f), c: num(item.c),
+          _selected: item._selected !== false,
+          _confidence: num(item._confidence, 0.5),
+          _needs_clarification: Boolean(item._needs_clarification)
+        }));
+        const hasManual = manualRows.some(row => row.name || row.kcal || row.p || row.f || row.c);
+        if (!FOOD_DRAFT_TEXT && !hasManual && !preview.length) {
+          localStorage.removeItem(FOOD_DRAFT_STORAGE_KEY);
+          return;
+        }
+        const draft = {
+          version: 1, saved_at: Date.now(), day: SELECTED_DAY, meal: SELECTED_MEAL,
+          subtab: ADD_SUBTAB, label_mode: Boolean(LABEL_MODE), ai_text: FOOD_DRAFT_TEXT,
+          ai_preview_src: AI_PREVIEW_SRC === "photo" ? "photo" : "text",
+          ai_preview: preview, manual_rows: manualRows
+        };
+        localStorage.setItem(FOOD_DRAFT_STORAGE_KEY, JSON.stringify(draft));
+      } catch (_) {}
+    }
+
+    function restoreFoodDraft() {
+      if (FOOD_DRAFT_RESTORED) return;
+      FOOD_DRAFT_RESTORED = true;
+      try {
+        const draft = JSON.parse(localStorage.getItem(FOOD_DRAFT_STORAGE_KEY) || "null");
+        if (!draft || draft.version !== 1 || Date.now() - Number(draft.saved_at || 0) > 86400000) {
+          localStorage.removeItem(FOOD_DRAFT_STORAGE_KEY);
+          return;
+        }
+        if (typeof draft.day === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(draft.day)) SELECTED_DAY = draft.day;
+        if (["breakfast", "lunch", "dinner", "snack"].includes(draft.meal)) SELECTED_MEAL = draft.meal;
+        FOOD_DRAFT_TEXT = typeof draft.ai_text === "string" ? draft.ai_text.slice(0, 4000) : "";
+        LABEL_MODE = Boolean(draft.label_mode);
+        AI_PREVIEW_SRC = draft.ai_preview_src === "photo" ? "photo" : "text";
+        const rows = Array.isArray(draft.manual_rows) ? draft.manual_rows.slice(0, 12) : [];
+        window._MANUAL_ROWS = rows.map(row => ({
+          name: String(row.name || "").slice(0, 160), grams: Math.max(1, Math.min(5000, num(row.grams, 150))),
+          kcal: String(row.kcal ?? "").slice(0, 20), p: String(row.p ?? "").slice(0, 20),
+          f: String(row.f ?? "").slice(0, 20), c: String(row.c ?? "").slice(0, 20)
+        }));
+        if (!window._MANUAL_ROWS.length) window._MANUAL_ROWS = [{ name: "", grams: 150, kcal: "", p: "", f: "", c: "" }];
+        const preview = Array.isArray(draft.ai_preview) ? draft.ai_preview.slice(0, 20) : [];
+        AI_PREVIEW = preview.map(item => {
+          const grams = Math.max(1, Math.min(5000, num(item.grams, 100)));
+          const base100 = {
+            kcal: num(item.kcal) * 100 / grams, p: num(item.p) * 100 / grams,
+            f: num(item.f) * 100 / grams, c: num(item.c) * 100 / grams
+          };
+          return {
+            name: String(item.name || "Блюдо").slice(0, 160), grams,
+            kcal: num(item.kcal), p: num(item.p), f: num(item.f), c: num(item.c),
+            _selected: item._selected !== false, _confidence: num(item._confidence, 0.5),
+            _needs_clarification: Boolean(item._needs_clarification), _base100: base100
+          };
+        });
+        ADD_SUBTAB = AI_PREVIEW.length ? "ai" : (draft.subtab === "manual" ? "manual" : "ai");
+      } catch (_) {
+        try { localStorage.removeItem(FOOD_DRAFT_STORAGE_KEY); } catch (_) {}
+      }
+    }
+
+    function clearFoodDraft() {
+      try { localStorage.removeItem(FOOD_DRAFT_STORAGE_KEY); } catch (_) {}
+      FOOD_DRAFT_TEXT = "";
+      AI_PREVIEW = [];
+      AI_PREVIEW_SRC = "text";
+      window._MANUAL_ROWS = [{ name: "", grams: 150, kcal: "", p: "", f: "", c: "" }];
+    }
+
+    document.addEventListener("input", () => { if (TAB === "add") persistFoodDraft(); });
+    document.addEventListener("change", () => { if (TAB === "add") persistFoodDraft(); });
+    document.addEventListener("click", () => { if (TAB === "add") persistFoodDraft(); });
+
     function setTab(tab) {
+      if (TAB === "add" && tab !== "add") persistFoodDraft();
+      if (tab === "add") restoreFoodDraft();
       TAB = tab;
       if (tab !== "profile") SHOW_FULL_PROFILE_FORM = false;
       document.querySelectorAll("#nav button").forEach(b => {
@@ -2636,7 +2729,7 @@
                 </div>
 
                 <label>${LABEL_MODE ? "Уточните вес съеденного (необязательно)" : "Что вы съели? (текст или голос в диктовку)"}</label>
-                <textarea id="aiText" rows="2" placeholder="${LABEL_MODE ? "Например: съел половину упаковки (65 г)" : "Например: овсянка 200 г на молоке, 2 варёных яйца и банан"}"></textarea>
+                <textarea id="aiText" rows="2" placeholder="${LABEL_MODE ? "Например: съел половину упаковки (65 г)" : "Например: овсянка 200 г на молоке, 2 варёных яйца и банан"}">${esc(FOOD_DRAFT_TEXT)}</textarea>
 
                 <label>${LABEL_MODE ? "Фото таблицы КБЖУ на этикетке" : "Фото блюда или упаковки"}</label>
                 <div class="row" style="gap:8px;margin-top:4px;">
@@ -2707,7 +2800,7 @@
 
             ${ADD_SUBTAB === "manual" ? (() => {
               if (!Array.isArray(window._MANUAL_ROWS) || !window._MANUAL_ROWS.length) {
-                window._MANUAL_ROWS = [{ name: "", grams: 150, kcal: "", p: "", f: "", c: "" }];
+                clearFoodDraft();
               }
               return `
               <div style="margin-top:6px;">
@@ -3404,6 +3497,7 @@
         row.f = Math.round((row._base100.f * newG) / 10) / 10;
         row.c = Math.round((row._base100.c * newG) / 10) / 10;
       }
+      persistFoodDraft();
       render();
     }
 
@@ -3503,6 +3597,7 @@
       it.p = Math.round((it._base100.p * g) / 10) / 10;
       it.f = Math.round((it._base100.f * g) / 10) / 10;
       it.c = Math.round((it._base100.c * g) / 10) / 10;
+      persistFoodDraft();
       render();
     }
 
@@ -3566,6 +3661,7 @@
         });
         window._AI_SELECTED_FILE = null;
         trackConversion("ai_succeeded", file ? "photo" : "text", "food_log");
+        persistFoodDraft();
         setStatus("");
         if (!AI_PREVIEW.length) toast("ИИ не распознал позиции");
         else haptic("success");
@@ -3608,8 +3704,7 @@
             items: selected
           })
         });
-        AI_PREVIEW = [];
-        AI_PREVIEW_SRC = "text";
+        clearFoodDraft();
         window._AI_SELECTED_FILE = null;
         haptic("success");
         toast(`Добавлено блюд: ${selected.length}`);
