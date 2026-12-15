@@ -8681,6 +8681,101 @@ async def admin_acquisition(init_data: str = "", x_init_data: str = Header(defau
     }
 
 
+@app.get("/api/admin/retention")
+async def admin_retention(days: int = 30, init_data: str = "", x_init_data: str = Header(default="")):
+    """Cohort retention based on the first Mini App open and subsequent activity."""
+    require_admin(x_init_data or init_data)
+    if days not in (7, 30, 90):
+        raise HTTPException(422, "Период должен быть 7, 30 или 90 дней")
+
+    now_ts = int(time.time())
+    cohort_since = now_ts - days * 86400
+    rows = await arun(
+        """
+        WITH first_opens AS (
+            SELECT uid, MIN(created_at) AS first_open_at
+            FROM conversion_events
+            WHERE event_name='app_open'
+            GROUP BY uid
+        ),
+        cohorts AS (
+            SELECT u.id AS uid, f.first_open_at AS joined_at,
+                   to_char(to_timestamp(f.first_open_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS cohort_date
+            FROM users u
+            JOIN first_opens f ON f.uid=u.id
+            WHERE f.first_open_at >= ? AND f.first_open_at <= ?
+        ),
+        opens AS (
+            SELECT uid, created_at
+            FROM conversion_events
+            WHERE event_name='app_open' AND created_at >= ? AND created_at <= ?
+        ),
+        diary_days AS (
+            SELECT uid, (ts / 86400000) AS diary_day
+            FROM entries
+            WHERE ts >= ? * 1000 AND ts < ? * 1000
+            GROUP BY uid, (ts / 86400000)
+        ),
+        activity AS (
+            SELECT c.uid,
+                MAX(CASE WHEN o.created_at >= c.joined_at + 86400
+                          AND o.created_at < c.joined_at + 172800 THEN 1 ELSE 0 END) AS d1,
+                MAX(CASE WHEN o.created_at >= c.joined_at + 604800
+                          AND o.created_at < c.joined_at + 691200 THEN 1 ELSE 0 END) AS d7,
+                COUNT(DISTINCT CASE WHEN d.diary_day >= (c.joined_at / 86400)
+                                     AND d.diary_day < ((c.joined_at + 604800) / 86400)
+                                    THEN d.diary_day END) AS diary_days_7d
+            FROM cohorts c
+            LEFT JOIN opens o ON o.uid=c.uid
+            LEFT JOIN diary_days d ON d.uid=c.uid
+            GROUP BY c.uid, c.joined_at
+        )
+        SELECT c.cohort_date,
+               COUNT(*) AS app_open_users,
+               SUM(CASE WHEN c.joined_at + 172800 <= ? THEN a.d1 ELSE 0 END) AS d1_users,
+               SUM(CASE WHEN c.joined_at + 691200 <= ? THEN a.d7 ELSE 0 END) AS d7_users,
+               SUM(CASE WHEN c.joined_at + 604800 <= ? AND a.diary_days_7d >= 2 THEN 1 ELSE 0 END) AS repeat_loggers,
+               SUM(CASE WHEN c.joined_at + 172800 <= ? THEN 1 ELSE 0 END) AS d1_eligible,
+               SUM(CASE WHEN c.joined_at + 691200 <= ? THEN 1 ELSE 0 END) AS d7_eligible,
+               SUM(CASE WHEN c.joined_at + 604800 <= ? THEN 1 ELSE 0 END) AS repeat_eligible
+        FROM cohorts c
+        JOIN activity a ON a.uid=c.uid
+        GROUP BY c.cohort_date
+        ORDER BY c.cohort_date DESC
+        """,
+        (
+            cohort_since, now_ts,
+            cohort_since, now_ts,
+            cohort_since, now_ts,
+            now_ts, now_ts, now_ts, now_ts, now_ts, now_ts,
+        ),
+    )
+    totals = {key: sum(int(row.get(key) or 0) for row in rows) for key in (
+        "app_open_users", "d1_users", "d7_users", "repeat_loggers",
+        "d1_eligible", "d7_eligible", "repeat_eligible",
+    )}
+    def rate(numerator: str, denominator: str):
+        base = totals[denominator]
+        return round(totals[numerator] * 100.0 / base, 1) if base else None
+    return {
+        "days": days,
+        "timezone": "UTC",
+        "definition": {
+            "cohort": "First recorded Mini App app_open event",
+            "d1": "At least one app_open event 24–48 hours after first app_open",
+            "d7": "At least one app_open event 7–8 days after first app_open",
+            "repeat_logging": "Diary entries on at least 2 distinct UTC dates during the first 7 days after first app_open",
+        },
+        "totals": totals,
+        "rates_percent": {
+            "d1": rate("d1_users", "d1_eligible"),
+            "d7": rate("d7_users", "d7_eligible"),
+            "repeat_logging": rate("repeat_loggers", "repeat_eligible"),
+        },
+        "cohorts": rows,
+    }
+
+
 @app.get("/api/admin/conversion-funnel")
 async def admin_conversion_funnel(days: int = 30, init_data: str = "", x_init_data: str = Header(default="")):
     require_admin(x_init_data or init_data)
