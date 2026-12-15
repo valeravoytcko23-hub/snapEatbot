@@ -1688,7 +1688,7 @@
           localStorage.removeItem(FOOD_DRAFT_STORAGE_KEY);
           return;
         }
-        if (typeof draft.day === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(draft.day)) SELECTED_DAY = draft.day;
+        if (typeof draft.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(draft.day)) SELECTED_DAY = draft.day;
         if (["breakfast", "lunch", "dinner", "snack"].includes(draft.meal)) SELECTED_MEAL = draft.meal;
         FOOD_DRAFT_TEXT = typeof draft.ai_text === "string" ? draft.ai_text.slice(0, 4000) : "";
         LABEL_MODE = Boolean(draft.label_mode);
