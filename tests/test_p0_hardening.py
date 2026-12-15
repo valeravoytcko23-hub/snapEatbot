@@ -414,6 +414,16 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("_release_weighted_ai_credits, uid, billing_request_id", handler)
         self.assertIn("_settle_weighted_ai_credits, uid, billing_request_id", handler)
 
+    def test_chat_media_creates_user_before_weighted_ai_reservation(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        for handler_name, marker in (("voice", "@dp.message(F.voice)"), ("photo", "@dp.message(F.photo)")):
+            start = source.index(marker)
+            end = source.index("@dp.message(", start + len(marker))
+            handler = source[start:end]
+            self.assertLess(handler.index('check_flood(uid, "ai")'), handler.index("get_user"))
+            self.assertLess(handler.index("get_user"), handler.index("_reserve_weighted_ai_credits"))
+            self.assertIn("m.from_user.full_name", handler)
+
     def test_telegram_photo_quota_is_reserved_before_download(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("@dp.message(F.photo)")
