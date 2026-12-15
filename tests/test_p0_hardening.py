@@ -148,6 +148,23 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("def _record_yookassa_refund(", source)
         self.assertIn("SUM(amount_rub)", source)
 
+    def test_yookassa_refund_events_are_serialized_per_payment(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _record_yookassa_refund(")
+        end = source.index("def finalize_yookassa_refund(", start)
+        helper = source[start:end]
+        self.assertIn("SELECT payment_id FROM payment_orders WHERE payment_id=? FOR UPDATE", helper)
+        self.assertIn("cannot record YooKassa refund without a local payment order", helper)
+
+    def test_yookassa_over_refund_requires_manual_review(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index('@app.post("/api/billing/yookassa/webhook")')
+        end = source.index('@app.get("/api/admin/stats")', start)
+        handler = source[start:end]
+        self.assertIn("refunded_total > original_amount + 0.001", handler)
+        self.assertIn('"yookassa_refund_total_exceeds_payment"', handler)
+        self.assertIn('"refund_review"', handler)
+
     def test_diary_saves_use_persistent_idempotency_keys(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
