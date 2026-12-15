@@ -3924,7 +3924,7 @@
         if (!Array.isArray(items)) return;
         for (const item of items.slice(-8)) {
           if (!item || !/^[A-Za-z0-9_-]{8,64}$/.test(String(item.payment_id || "")) ||
-              typeof item.confirmation_url !== "string" || !/^https:\/\/(?:yoomoney\\.ru|yookassa\\.ru)(?:[/:?#]|$)/i.test(item.confirmation_url) ||
+              typeof item.confirmation_url !== "string" || !/^https:\/\/(?:yoomoney\.ru|yookassa\.ru)(?:[/:?#]|$)/i.test(item.confirmation_url) ||
               typeof item.item_id !== "string" || typeof item.payment_method !== "string") continue;
           const key = item.item_id + ":" + item.payment_method;
           YK_PENDING_CHECKOUTS.set(key, item);
