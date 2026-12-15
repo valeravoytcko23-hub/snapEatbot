@@ -361,6 +361,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('placeholder="см"', source)
         self.assertIn('placeholder="кг"', source)
         self.assertIn('if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw)', source)
+        self.assertIn("workouts_per_week: 0", source)
         self.assertNotIn('value="28"', source[source.index('id="qAge"')-80:source.index('id="qWeight"')+180])
         self.assertIn('value="${S.has_profile ? num(p.age, 28) : ""}"', source)
         self.assertIn('value="${S.has_profile ? num(p.height, 175) : ""}"', source)
