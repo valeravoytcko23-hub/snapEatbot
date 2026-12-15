@@ -2706,6 +2706,7 @@
                     </div>
                     <label>Название продукта или блюда</label>
                     <input type="text" value="${esc(row.name)}" oninput="window._MANUAL_ROWS[${idx}].name=this.value" placeholder="Например: Творог 5% с ягодами" />
+                    <div id="historySearchResults_${idx}" aria-live="polite"></div>
                     <div class="row">
                       <div class="f1"><label>Граммы</label><input type="number" min="1" max="5000" step="1" value="${esc(String(row.grams))}" onchange="onManualGramsChange(${idx}, this.value)" /></div>
                       <div class="f1"><label>Ккал</label><input type="number" value="${esc(String(row.kcal))}" oninput="window._MANUAL_ROWS[${idx}].kcal=this.value;syncManualBase100(${idx})" placeholder="180" /></div>
@@ -3291,6 +3292,64 @@
       } catch (e) {
         toast(e.message);
       }
+    }
+
+    const HISTORY_SEARCH_TIMERS = new Map();
+    const HISTORY_SEARCH_REQUESTS = new Map();
+    const HISTORY_SEARCH_RESULTS = new Map();
+
+    function searchHistoryProducts(idx, rawQuery) {
+      const query = String(rawQuery || "").trim().replace(/\\s+/g, " ").slice(0, 80);
+      const oldTimer = HISTORY_SEARCH_TIMERS.get(idx);
+      if (oldTimer) clearTimeout(oldTimer);
+      HISTORY_SEARCH_RESULTS.delete(idx);
+      const box = document.getElementById("historySearchResults_" + idx);
+      if (!box) return;
+      if (query.length < 2) { box.innerHTML = ""; return; }
+      box.innerHTML = '<div class="sub" style="padding:6px 2px;">Ищем в вашей истории…</div>';
+      const requestToken = (HISTORY_SEARCH_REQUESTS.get(idx) || 0) + 1;
+      HISTORY_SEARCH_REQUESTS.set(idx, requestToken);
+      const timer = setTimeout(async () => {
+        try {
+          const res = await api("/api/products/search?q=" + encodeURIComponent(query), { timeoutMs: 12000 });
+          if (HISTORY_SEARCH_REQUESTS.get(idx) !== requestToken) return;
+          const items = Array.isArray(res.items) ? res.items : [];
+          HISTORY_SEARCH_RESULTS.set(idx, items);
+          const target = document.getElementById("historySearchResults_" + idx);
+          if (!target) return;
+          target.innerHTML = items.length ? items.map((item, itemIdx) =>
+            '<button type="button" class="item-row" style="display:block;width:100%;text-align:left;margin-top:6px;" onclick="selectHistoryProduct(' + idx + ',' + itemIdx + ')">' +
+            '<b>' + esc(item.name) + '</b><div class="sub">' + num(item.kcal_100).toFixed(1) + ' ккал / 100 г · Б ' +
+            num(item.p_100).toFixed(1) + ' · Ж ' + num(item.f_100).toFixed(1) + ' · У ' + num(item.c_100).toFixed(1) +
+            ' · добавляли ' + num(item.uses) + ' раз</div></button>'
+          ).join("") : '<div class="sub" style="padding:6px 2px;">В истории такого продукта пока нет. Можно заполнить КБЖУ вручную.</div>';
+        } catch (_) {
+          if (HISTORY_SEARCH_REQUESTS.get(idx) !== requestToken) return;
+          const target = document.getElementById("historySearchResults_" + idx);
+          if (target) target.innerHTML = '<div class="sub" style="padding:6px 2px;">Поиск по истории временно недоступен. Продолжайте ручной ввод.</div>';
+        }
+      }, 280);
+      HISTORY_SEARCH_TIMERS.set(idx, timer);
+    }
+
+    function selectHistoryProduct(idx, itemIdx) {
+      const item = (HISTORY_SEARCH_RESULTS.get(idx) || [])[itemIdx];
+      const row = window._MANUAL_ROWS && window._MANUAL_ROWS[idx];
+      if (!item || !row) return toast("Результат поиска устарел. Повторите поиск.");
+      const grams = Math.max(1, Math.min(5000, num(row.grams, 100)));
+      row.name = String(item.name || "Продукт");
+      row._base100 = {
+        kcal: num(item.kcal_100), p: num(item.p_100), f: num(item.f_100), c: num(item.c_100)
+      };
+      row.grams = grams;
+      row.kcal = Math.round(row._base100.kcal * grams / 10) / 10;
+      row.p = Math.round(row._base100.p * grams / 10) / 10;
+      row.f = Math.round(row._base100.f * grams / 10) / 10;
+      row.c = Math.round(row._base100.c * grams / 10) / 10;
+      HISTORY_SEARCH_RESULTS.delete(idx);
+      haptic("success");
+      toast("КБЖУ заполнены из вашей истории. Проверьте порцию.");
+      render();
     }
 
     function syncManualBase100(idx) {
