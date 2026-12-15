@@ -7770,6 +7770,17 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
         (now - 30 * 86400,)
     )
+    relay_window_rows = await arun(
+        "SELECT COUNT(*) AS calls, COUNT(*) FILTER (WHERE success=0) AS errors, "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, MAX(ts) FILTER (WHERE success=0) AS last_error_ts "
+        "FROM ai_usage WHERE provider='AI Relay' AND ts>=?",
+        (now - 86400,)
+    )
+    relay_recent_errors = await arun(
+        "SELECT ts,task,model,duration_ms FROM ai_usage "
+        "WHERE provider='AI Relay' AND success=0 AND ts>=? ORDER BY ts DESC LIMIT 10",
+        (now - 7 * 86400,)
+    )
     month_budget_rows = await arun(
         "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
         (_current_month_str(),),
@@ -7787,7 +7798,30 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
     total_tokens_30d = int(rows[0]["total_tokens"] or 0)
     errors_30d = int(rows[0]["errors"] or 0)
     cache_total = int(cache_stats["hits"]) + int(cache_stats["misses"])
+    relay_window = relay_window_rows[0] if relay_window_rows else {}
+    relay_calls_24h = int(relay_window.get("calls") or 0)
+    relay_errors_24h = int(relay_window.get("errors") or 0)
+    relay_error_rate_24h = round(relay_errors_24h / relay_calls_24h * 100, 1) if relay_calls_24h else 0.0
+    relay_status = (
+        "degraded" if relay_errors_24h >= 3 and relay_error_rate_24h >= 20
+        else "watch" if relay_errors_24h > 0
+        else "ok"
+    )
     result = {
+        "relay_monitoring": {
+            "window_hours": 24,
+            "status": relay_status,
+            "calls": relay_calls_24h,
+            "errors": relay_errors_24h,
+            "error_rate_pct": relay_error_rate_24h,
+            "avg_ms": round(float(relay_window.get("avg_ms") or 0)),
+            "last_error_ts": int(relay_window.get("last_error_ts") or 0),
+            "recent_errors": [
+                {"ts": int(x.get("ts") or 0), "task": str(x.get("task") or ""), "model": str(x.get("model") or ""), "duration_ms": int(x.get("duration_ms") or 0)}
+                for x in relay_recent_errors
+            ],
+            "threshold": {"degraded_errors_min": 3, "degraded_error_rate_pct": 20},
+        },
         "cache_hits_since_restart": int(cache_stats["hits"]),
         "cache_misses_since_restart": int(cache_stats["misses"]),
         "cache_hit_rate_pct": round(int(cache_stats["hits"]) / cache_total * 100, 1) if cache_total else 0.0,
@@ -8373,6 +8407,10 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
         "input_cost_usd_per_1m": _get_admin_float_setting("input_cost_usd_per_1m", 0.0),
         "output_cost_usd_per_1m": _get_admin_float_setting("output_cost_usd_per_1m", 0.0),
+        "pricing_configured": (
+            _get_admin_float_setting("input_cost_usd_per_1m", 0.0) > 0
+            and _get_admin_float_setting("output_cost_usd_per_1m", 0.0) > 0
+        ),
         "text_model": _get_admin_setting("text_model", AI_RELAY_TEXT_MODEL),
         "vision_model": _get_admin_setting("vision_model", AI_RELAY_VISION_MODEL),
     }
