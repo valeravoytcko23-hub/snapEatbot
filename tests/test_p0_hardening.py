@@ -260,6 +260,12 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('f"food_log_saved:{uid}:{request_id}"', source)
         self.assertIn('f"first_food_log:{uid}"', source)
         self.assertIn('f"second_food_log:{uid}"', source)
+        entry_start = source.index('@app.post("/api/entry")')
+        entry_end = source.index("class CopyMealReq", entry_start)
+        entry_handler = source[entry_start:entry_end]
+        self.assertIn("return False, False, False", entry_handler)
+        self.assertIn("return True, is_first_food_log, is_second_food_log", entry_handler)
+        self.assertIn("inserted, is_first_food_log, is_second_food_log =", entry_handler)
 
     def test_reminders_include_unprofiled_users_but_exclude_blocked_users(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
