@@ -305,6 +305,7 @@
     let AI_TEST_RES = null;
     let RETENTION_DATA = null;
     let RETENTION_DAYS = 30;
+    let RETENTION_ERROR = "";
     let BROADCAST_JOB = null;
     let BROADCAST_PREVIEW_CNT = null;
     let AUTH_ERROR = null;
@@ -456,7 +457,13 @@
 
     async function loadRetention(days = RETENTION_DAYS) {
       RETENTION_DAYS = [7, 30, 90].includes(Number(days)) ? Number(days) : 30;
-      RETENTION_DATA = await api(`/api/admin/retention?days=${RETENTION_DAYS}`);
+      try {
+        RETENTION_DATA = await api(`/api/admin/retention?days=${RETENTION_DAYS}`);
+        RETENTION_ERROR = "";
+      } catch (e) {
+        RETENTION_DATA = null;
+        RETENTION_ERROR = String(e.message || "Не удалось загрузить retention");
+      }
       render();
     }
 
@@ -789,7 +796,7 @@
                 return '<div class="item-row"><div class="row"><b>' + esc(c.cohort_date) + '</b><span class="sub">' + num(c.app_open_users) + ' первых запусков</span></div><div class="sub">D1: ' + num(c.d1_users) + ' / ' + num(c.d1_eligible) + ' · D7: ' + num(c.d7_users) + ' / ' + num(c.d7_eligible) + ' · Повтор: ' + num(c.repeat_loggers) + ' / ' + num(c.repeat_eligible) + '</div></div>';
               }).join("") : '<p class="sub">Когорт пока нет.</p>') +
               '<div class="sub" style="margin-top:6px;">Незрелые когорты исключены из знаменателя. Для периода 7 дней D7 может быть недоступен — это нормально.</div>'
-            ) : '<p class="sub">Загрузка когорт...</p>'}
+            ) : (RETENTION_ERROR ? '<p class="sub">Не удалось загрузить retention: ' + esc(RETENTION_ERROR) + '</p>' : '<p class="sub">Загрузка когорт...</p>')}
           </div>
 
           <div class="card">
