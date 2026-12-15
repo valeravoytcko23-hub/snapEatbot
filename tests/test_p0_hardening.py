@@ -444,11 +444,12 @@ class P0HardeningContractTests(unittest.TestCase):
 
     def test_app_open_analytics_tracks_each_miniapp_page_launch(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("let APP_OPEN_TRACKED = false;", source)
+        self.assertIn("let LAST_APP_OPEN_TRACKED_AT = 0;", source)
         self.assertIn("let CONVERSION_SESSION_ID = \"\";", source)
-        self.assertIn("if (!APP_OPEN_TRACKED)", source)
+        self.assertIn("const ANALYTICS_SESSION_TIMEOUT_MS = 30 * 60 * 1000;", source)
+        self.assertIn("function trackAppOpenIfNeeded()", source)
         self.assertIn('trackConversion("app_open", "", "miniapp")', source)
-        self.assertIn("if (!CONVERSION_SESSION_ID) CONVERSION_SESSION_ID = makeId();", source)
+        self.assertIn('document.addEventListener("visibilitychange"', source)
         self.assertNotIn("snapeat_app_open_tracked", source)
         self.assertNotIn("snapeat_conversion_session", source)
 
