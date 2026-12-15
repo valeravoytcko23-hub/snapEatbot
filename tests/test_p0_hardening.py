@@ -6,16 +6,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class P0HardeningContractTests(unittest.TestCase):
-    def test_retention_endpoint_uses_matured_cohorts_and_timestamped_activity(self):
+    def test_retention_endpoint_uses_first_app_open_and_matured_cohorts(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index('@app.get("/api/admin/retention")')
         end = source.index('@app.get("/api/admin/conversion-funnel")', start)
         endpoint = source[start:end]
         self.assertIn("require_admin(x_init_data or init_data)", endpoint)
-        self.assertIn("event_name='app_open'", endpoint)
+        self.assertIn("MIN(created_at) AS first_open_at", endpoint)
+        self.assertIn("f.first_open_at >= ? AND f.first_open_at <= ?", endpoint)
         self.assertIn("c.joined_at + 86400", endpoint)
         self.assertIn("c.joined_at + 604800", endpoint)
         self.assertIn("a.diary_days_7d >= 2", endpoint)
+        self.assertIn('"app_open_users"', endpoint)
         self.assertIn('"d7": rate("d7_users", "d7_eligible")', endpoint)
         self.assertIn('"repeat_logging": rate("repeat_loggers", "repeat_eligible")', endpoint)
 
