@@ -100,6 +100,18 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("def _save_yookassa_order_result(", source)
         self.assertIn("Слишком много попыток оплаты", source)
 
+
+    def test_pending_yookassa_checkout_survives_miniapp_restart(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('const YK_PENDING_STORAGE_KEY = "snapeat_yk_pending_checkouts"', source)
+        self.assertIn("function persistPendingYkCheckouts()", source)
+        self.assertIn("function restorePendingYkCheckouts()", source)
+        self.assertIn("function reconcilePendingYkCheckouts()", source)
+        self.assertIn("function resumePendingYkCheckout(itemId, paymentMethod)", source)
+        self.assertIn('textContent = "Продолжить оплату"', source)
+        self.assertIn("restorePendingYkCheckouts();", source)
+        self.assertIn("persistPendingYkCheckouts();", source)
+
     def test_full_yookassa_refunds_are_reconciled_once(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn('event_type == "refund.succeeded"', source)
