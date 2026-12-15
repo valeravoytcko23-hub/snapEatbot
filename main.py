@@ -4896,10 +4896,10 @@ async def on_addfood_cb(cb: CallbackQuery):
 @dp.message(F.voice)
 async def on_voice_msg(m: Message):
     uid = int(m.from_user.id)
-    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
     if not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
+    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
     legacy_source, legacy_period = "weighted", ""
     request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_voice")
@@ -4930,10 +4930,10 @@ async def on_voice_msg(m: Message):
 @dp.message(F.photo)
 async def on_photo_msg(m: Message):
     uid = int(m.from_user.id)
-    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
     if not check_flood(uid, "ai"):
         await m.answer("⏳ Слишком много запросов подряд. Подождите пару секунд.")
         return
+    await asyncio.to_thread(get_user, uid, m.from_user.full_name, None, m.from_user.username or "")
     legacy_source, legacy_period = "weighted", ""
     request_id = uuid.uuid4().hex
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, uid, request_id, "food_photo")
