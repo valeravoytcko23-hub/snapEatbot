@@ -236,6 +236,45 @@ class P0HardeningContractTests(unittest.TestCase):
             self.skipTest("Relay repository is checked out separately")
         self.assertIn('_clean_env("RELAY_REQUIRE_SIGNATURE", "1")', relay_source.read_text(encoding="utf-8"))
 
+    def test_free_yesterday_copy_is_available_and_backend_enforces_daily_limit(self):
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        backend = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = frontend.index("async function copyFromYesterday(")
+        end = frontend.index("const QUICK_REGISTRY", start)
+        handler = frontend[start:end]
+        self.assertIn("if (!S) return;", handler)
+        self.assertNotIn("openTariffsSheet", handler)
+        self.assertIn("from_day: fromDay", handler)
+        self.assertIn("free_meal_copy_day", backend)
+        self.assertIn("daily_limit", backend)
+
+    def test_activation_analytics_events_are_supported_and_idempotent(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        frontend = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        for event in ("app_open", "onboarding_view", "profile_completed", "ai_started",
+                      "ai_succeeded", "ai_failed", "ai_limit_reached",
+                      "food_log_saved", "first_food_log"):
+            self.assertIn(f'"{event}"', source)
+        self.assertIn('trackConversion("app_open"', frontend)
+        self.assertIn('trackConversion("onboarding_view"', frontend)
+        self.assertIn('f"food_log_saved:{uid}:{request_id}"', source)
+        self.assertIn('f"first_food_log:{uid}"', source)
+
+    def test_reminders_include_unprofiled_users_but_exclude_blocked_users(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("FROM users WHERE last_seen > 0 AND COALESCE(is_blocked,0)=0", source)
+        self.assertIn('if int(u.get("remind_on") or 0) == 1 and u.get("kcal") is not None:', source)
+
+    def test_onboarding_is_below_food_logging_and_402_paywall_is_not_duplicated(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('app.innerHTML = headerCard + onboardingBanner', source)
+        meal_pos = source.index("$" + "{mealCardsHtml}")
+        onboarding_pos = source.index("$" + "{onboardingBanner}", meal_pos)
+        self.assertGreater(onboarding_pos, meal_pos)
+        ai_start = source.index("async function runAiAnalyze()")
+        ai_end = source.index("async function saveAiPreview()", ai_start)
+        self.assertNotIn('openTariffsSheet()', source[ai_start:ai_end])
+
 
 if __name__ == "__main__":
     unittest.main()
