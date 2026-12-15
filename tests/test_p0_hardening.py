@@ -353,6 +353,24 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("snapeat_batch_request:", api)
         self.assertIn("localStorage.setItem(entryIdempotencyStorageKey, requestId)", api)
 
+    def test_unprofiled_user_sees_example_norms_and_no_prefilled_personal_data(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('hasProfile ? "Цель ккал" : "Ориентир*"', source)
+        self.assertIn("Это примерные нормы, не персональная рекомендация", source)
+        self.assertIn('placeholder="лет"', source)
+        self.assertIn('placeholder="см"', source)
+        self.assertIn('placeholder="кг"', source)
+        self.assertIn('if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw)', source)
+        self.assertNotIn('value="28"', source[source.index('id="qAge"')-80:source.index('id="qWeight"')+180])
+
+    def test_pro_copy_and_readme_match_backend_catalog(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Расширенные AI-лимиты PRO", source)
+        self.assertNotIn("Безлимит PRO", source)
+        self.assertIn('"price_rub": 300', (ROOT / "main.py").read_text(encoding="utf-8"))
+        self.assertIn("150 Stars / 300 RUB", readme)
+
 if __name__ == "__main__":
     unittest.main()
 
