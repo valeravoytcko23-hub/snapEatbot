@@ -370,6 +370,18 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('if (!sex || !goal || !ageRaw || !heightRaw || !weightRaw || !actRaw)', source)
 
 
+    def test_food_drafts_are_persisted_and_restored_without_storing_photo_data(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('snapeat_food_draft_v1', source)
+        self.assertIn("function persistFoodDraft()", source)
+        self.assertIn("function restoreFoodDraft()", source)
+        self.assertIn("function clearFoodDraft()", source)
+        self.assertIn("Date.now() - Number(draft.saved_at || 0) > 86400000", source)
+        self.assertIn("ai_preview: preview, manual_rows: manualRows", source)
+        self.assertIn("if (TAB === \"add\" && tab !== \"add\") persistFoodDraft()", source)
+        self.assertIn("if (tab === \"add\") restoreFoodDraft()", source)
+        self.assertNotIn("image_base64", source[source.index("function persistFoodDraft()"):source.index("function restoreFoodDraft()")])
+
     def test_pro_copy_and_readme_match_backend_catalog(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
