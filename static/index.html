@@ -1392,6 +1392,9 @@
     let PANTRY_ITEMS = [];
     let PREP_PLAN_DATA = null;
     let LAST_ERROR = null;
+    let APP_OPEN_TRACKED = false;
+    let ONBOARDING_VIEW_TRACKED = false;
+    let CONVERSION_SESSION_ID = "";
     let SHOW_FULL_PROFILE_FORM = false;
     let WEEK_DATA = null;
     let SUGGEST_ITEMS = null;
@@ -1586,22 +1589,15 @@
     }
 
     function trackConversion(eventName, itemId = "", source = "miniapp") {
-      const eventId = (window.crypto && typeof window.crypto.randomUUID === "function")
+      const makeId = () => (window.crypto && typeof window.crypto.randomUUID === "function")
         ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
-      const sessionId = (() => {
-        try {
-          let id = sessionStorage.getItem("snapeat_conversion_session");
-          if (!id) {
-            id = (window.crypto && typeof window.crypto.randomUUID === "function")
-              ? window.crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
-            sessionStorage.setItem("snapeat_conversion_session", id);
-          }
-          return id;
-        } catch (_) { return ""; }
-      })();
+      const eventId = makeId();
+      // One in-memory session per Mini App page launch; sessionStorage can survive
+      // Telegram WebView reloads and would collapse separate visits into one session.
+      if (!CONVERSION_SESSION_ID) CONVERSION_SESSION_ID = makeId();
       api("/api/analytics/events", {
         method: "POST",
-        body: JSON.stringify({ event_id: eventId, event_name: eventName, item_id: itemId, source, session_id: sessionId }),
+        body: JSON.stringify({ event_id: eventId, event_name: eventName, item_id: itemId, source, session_id: CONVERSION_SESSION_ID }),
         timeoutMs: 8000
       }).catch(() => {});
     }
@@ -3201,16 +3197,14 @@
         LAST_ERROR = null;
         const tz = -new Date().getTimezoneOffset();
         S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`);
-        try {
-          if (!sessionStorage.getItem("snapeat_app_open_tracked")) {
-            sessionStorage.setItem("snapeat_app_open_tracked", "1");
-            trackConversion("app_open", "", "miniapp");
-          }
-          if (!S.has_profile && !sessionStorage.getItem("snapeat_onboarding_view_tracked")) {
-            sessionStorage.setItem("snapeat_onboarding_view_tracked", "1");
-            trackConversion("onboarding_view", "", "miniapp");
-          }
-        } catch (_) {}
+        if (!APP_OPEN_TRACKED) {
+          APP_OPEN_TRACKED = true;
+          trackConversion("app_open", "", "miniapp");
+        }
+        if (!S.has_profile && !ONBOARDING_VIEW_TRACKED) {
+          ONBOARDING_VIEW_TRACKED = true;
+          trackConversion("onboarding_view", "", "miniapp");
+        }
         render();
         renderPendingYkCheckoutNotice();
         if (TAB === "today") loadWeek();
