@@ -4183,7 +4183,7 @@
           method: "POST",
           body: JSON.stringify({
             sex, goal, age, height, weight, target_weight: twVal, act,
-            workouts_per_week: 2,
+            workouts_per_week: 0,
             use_ai_tuning: false
           })
         });
@@ -4224,7 +4224,7 @@
           body: JSON.stringify({
             sex, goal, age, height, weight, target_weight: twVal, act,
             workouts_per_week: document.getElementById("pWorkouts")?.value !== ""
-              ? num(document.getElementById("pWorkouts").value, 2) : 2,
+              ? num(document.getElementById("pWorkouts").value, 0) : 0,
             workout_type: document.getElementById("profileWorkoutType")?.value || "mixed",
             food_pref: document.getElementById("profileFoodPref")?.value || "balanced",
             allergies: (document.getElementById("profileAllergies")?.value || "").trim(),
