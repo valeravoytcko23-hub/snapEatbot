@@ -375,7 +375,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('snapeat_food_draft_v1', source)
         self.assertIn("function persistFoodDraft()", source)
         self.assertIn("function restoreFoodDraft()", source)
-        self.assertIn(r"/^\\d{4}-\\d{2}-\\d{2}$/", source)
+        self.assertIn(r"/^\d{4}-\d{2}-\d{2}$/", source)
         self.assertIn("function clearFoodDraft()", source)
         self.assertIn("Date.now() - Number(draft.saved_at || 0) > 86400000", source)
         self.assertIn("ai_preview: preview, manual_rows: manualRows", source)
