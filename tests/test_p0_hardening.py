@@ -357,6 +357,7 @@ class P0HardeningContractTests(unittest.TestCase):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn('hasProfile ? "Цель ккал" : "Ориентир*"', source)
         self.assertIn("Это примерные нормы, не персональная рекомендация", source)
+        self.assertIn("Анкета необязательна — сначала можно записать еду", source)
         self.assertIn('placeholder="лет"', source)
         self.assertIn('placeholder="см"', source)
         self.assertIn('placeholder="кг"', source)
