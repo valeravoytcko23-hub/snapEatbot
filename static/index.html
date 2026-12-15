@@ -3100,6 +3100,7 @@
           }
         } catch (_) {}
         render();
+        renderPendingYkCheckoutNotice();
         if (TAB === "today") loadWeek();
         if (TAB === "plan") { loadMealPlans(); loadPantry(); }
       } catch (e) {
@@ -3907,6 +3908,92 @@
     const YK_CHECKOUT_LOCKS = new Set();
     const YK_PENDING_CHECKOUTS = new Map();
 
+    const YK_PENDING_STORAGE_KEY = "snapeat_yk_pending_checkouts";
+    function persistPendingYkCheckouts() {
+      try {
+        const items = Array.from(YK_PENDING_CHECKOUTS.entries()).map(([key, value]) => ({
+          key, payment_id: value.payment_id, confirmation_url: value.confirmation_url,
+          item_id: value.item_id, payment_method: value.payment_method, created_at: value.created_at || Date.now()
+        }));
+        localStorage.setItem(YK_PENDING_STORAGE_KEY, JSON.stringify(items.slice(-8)));
+      } catch (_) {}
+    }
+    function restorePendingYkCheckouts() {
+      try {
+        const items = JSON.parse(localStorage.getItem(YK_PENDING_STORAGE_KEY) || "[]");
+        if (!Array.isArray(items)) return;
+        for (const item of items.slice(-8)) {
+          if (!item || !/^[A-Za-z0-9_-]{8,64}$/.test(String(item.payment_id || "")) ||
+              typeof item.confirmation_url !== "string" || !/^https:\/\//i.test(item.confirmation_url) ||
+              typeof item.item_id !== "string" || typeof item.payment_method !== "string") continue;
+          const key = item.item_id + ":" + item.payment_method;
+          YK_PENDING_CHECKOUTS.set(key, item);
+        }
+      } catch (_) {}
+    }
+    function clearPendingYkCheckout(lockKey, item) {
+      YK_PENDING_CHECKOUTS.delete(lockKey);
+      persistPendingYkCheckouts();
+      const requestStorageKey = "snapeat_yk_request:" + item.item_id + ":" + item.payment_method;
+      try { localStorage.removeItem(requestStorageKey); } catch (_) {}
+    }
+    function resumePendingYkCheckout(itemId, paymentMethod) {
+      const item = YK_PENDING_CHECKOUTS.get(itemId + ":" + paymentMethod);
+      if (!item || !item.confirmation_url) return toast("Ссылка на оплату больше недоступна");
+      const tg = window.Telegram && window.Telegram.WebApp;
+      if (tg && typeof tg.openLink === "function") tg.openLink(item.confirmation_url);
+      else window.open(item.confirmation_url, "_blank", "noopener");
+    }
+    async function reconcilePendingYkCheckouts() {
+      for (const [lockKey, item] of Array.from(YK_PENDING_CHECKOUTS.entries())) {
+        try {
+          const status = await api("/api/billing/yookassa/status/" + encodeURIComponent(item.payment_id));
+          const state = String(status && status.status || "").toLowerCase();
+          if (status && status.credited) {
+            clearPendingYkCheckout(lockKey, item);
+            toast("Оплата зачислена! Обновляем баланс…");
+            load().catch(() => {});
+          } else if (["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(state)) {
+            clearPendingYkCheckout(lockKey, item);
+          }
+        } catch (_) {}
+      }
+      renderPendingYkCheckoutNotice();
+    }
+    function renderPendingYkCheckoutNotice() {
+      const app = document.getElementById("app");
+      if (!app) return;
+      const existing = document.getElementById("pendingYkCheckoutNotice");
+      if (existing) existing.remove();
+      const first = YK_PENDING_CHECKOUTS.entries().next();
+      if (first.done) return;
+      const [lockKey, item] = first.value;
+      const notice = document.createElement("section");
+      notice.id = "pendingYkCheckoutNotice";
+      notice.className = "card";
+      notice.style.cssText = "margin:10px 12px;border:1px solid var(--gold,#c99b42);";
+      const title = document.createElement("b");
+      title.textContent = "У вас есть незавершённая оплата";
+      const description = document.createElement("p");
+      description.className = "sub";
+      description.textContent = "Можно продолжить оплату или вернуться к тарифам позже.";
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const resume = document.createElement("button");
+      resume.className = "btn gold f1";
+      resume.type = "button";
+      resume.textContent = "Продолжить оплату";
+      resume.addEventListener("click", () => resumePendingYkCheckout(item.item_id, item.payment_method));
+      const dismiss = document.createElement("button");
+      dismiss.className = "btn secondary";
+      dismiss.type = "button";
+      dismiss.textContent = "Скрыть";
+      dismiss.addEventListener("click", () => notice.remove());
+      actions.append(resume, dismiss);
+      notice.append(title, description, actions);
+      app.prepend(notice);
+    }
+
     function requestYooKassaEmail(itemId, paymentMethod) {
       openSheet(`
         <h3 class="title">Email для чека</h3>
@@ -3961,7 +4048,9 @@
           body: JSON.stringify({ item_id: itemId, payment_method: paymentMethod, request_id: requestId, customer_email: customerEmail })
         });
         if (!res.confirmation_url || !res.payment_id) throw new Error("ЮKassa не вернула ссылку на оплату");
-        YK_PENDING_CHECKOUTS.set(lockKey, { payment_id: res.payment_id, confirmation_url: res.confirmation_url });
+        YK_PENDING_CHECKOUTS.set(lockKey, { payment_id: res.payment_id, confirmation_url: res.confirmation_url, item_id: itemId, payment_method: paymentMethod, created_at: Date.now() });
+        persistPendingYkCheckouts();
+        renderPendingYkCheckoutNotice();
         const tg = window.Telegram && window.Telegram.WebApp;
         if (tg && typeof tg.openLink === "function") tg.openLink(res.confirmation_url);
         else window.open(res.confirmation_url, "_blank", "noopener");
@@ -3969,8 +4058,8 @@
           setTimeout(() => {
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
-                if (st && st.credited) { YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); YK_PENDING_CHECKOUTS.delete(lockKey); try { localStorage.removeItem(requestStorageKey); } catch (_) {} }
+                if (st && st.credited) { clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
+                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); }
               })
               .catch(() => {});
           }, delay);
@@ -4125,7 +4214,8 @@
       if (!S) renderFallback(ev.reason instanceof Error ? ev.reason : new Error(String(ev.reason || "Ошибка запроса")));
     });
 
-    load();
+    restorePendingYkCheckouts();
+    load().then(() => { if (YK_PENDING_CHECKOUTS.size) reconcilePendingYkCheckouts(); });
   </script>
 </body>
 </html>
