@@ -436,6 +436,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("D1 retention", source)
         self.assertIn("D7 retention", source)
         self.assertIn("AI Relay · последние 24 часа", source)
+        self.assertIn('num(relay.calls) === 0 ? "нет вызовов"', source)
         self.assertIn("relay.recent_errors", source)
         self.assertIn("cfg.pricing_configured", source)
         self.assertIn("Promise.all([loadStats(0), loadRetention()])", source)
