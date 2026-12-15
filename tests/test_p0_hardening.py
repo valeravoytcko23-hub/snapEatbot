@@ -381,6 +381,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("ai_preview: preview, manual_rows: manualRows", source)
         self.assertIn("if (TAB === \"add\" && tab !== \"add\") persistFoodDraft()", source)
         self.assertIn("if (tab === \"add\") restoreFoodDraft()", source)
+        self.assertIn('if (tab === "today" && leavingAdd) load();', source)
         self.assertNotIn("image_base64", source[source.index("function persistFoodDraft()"):source.index("function restoreFoodDraft()")])
 
     def test_pro_copy_and_readme_match_backend_catalog(self):
