@@ -2498,7 +2498,7 @@
           </div>
         ` : "";
 
-        app.innerHTML = headerCard + onboardingBanner + `
+        app.innerHTML = headerCard + `
           <div class="card-emerald today-progress-card">
             <div class="row" style="margin-bottom:6px;"><div><div class="progress-heading">Твой прогресс сегодня</div><div class="progress-sub">Маленькие шаги складываются в результат</div></div>
               <span style="font-size:11px;font-weight:750;color:var(--muted);">${SELECTED_DAY === localIsoDate(0) ? "СЕГОДНЯ" : SELECTED_DAY}</span>
@@ -2562,6 +2562,7 @@
           </div>
 
           ${mealCardsHtml}
+          ${onboardingBanner}
 
           <div class="card">
             <div class="row">
@@ -3088,6 +3089,16 @@
         LAST_ERROR = null;
         const tz = -new Date().getTimezoneOffset();
         S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`);
+        try {
+          if (!sessionStorage.getItem("snapeat_app_open_tracked")) {
+            sessionStorage.setItem("snapeat_app_open_tracked", "1");
+            trackConversion("app_open", "", "miniapp");
+          }
+          if (!S.has_profile && !sessionStorage.getItem("snapeat_onboarding_view_tracked")) {
+            sessionStorage.setItem("snapeat_onboarding_view_tracked", "1");
+            trackConversion("onboarding_view", "", "miniapp");
+          }
+        } catch (_) {}
         render();
         if (TAB === "today") loadWeek();
         if (TAB === "plan") { loadMealPlans(); loadPantry(); }
@@ -3183,11 +3194,15 @@
     }
 
     async function copyFromYesterday(mealKey) {
-      if (!S || !Boolean((S.ai || {}).is_pro || S.is_pro)) return openTariffsSheet();
+      if (!S) return;
+      const baseDay = /^\d{4}-\d{2}-\d{2}$/.test(SELECTED_DAY || "") ? SELECTED_DAY : localIsoDate(0);
+      const previousDay = new Date(baseDay + "T12:00:00");
+      previousDay.setDate(previousDay.getDate() - 1);
+      const fromDay = [previousDay.getFullYear(), String(previousDay.getMonth() + 1).padStart(2, "0"), String(previousDay.getDate()).padStart(2, "0")].join("-");
       try {
         invalidateWeekCache(); const res = await api("/api/copy-meal", {
           method: "POST",
-          body: JSON.stringify({ from_day: localIsoDate(-1), to_day: SELECTED_DAY, meal: mealKey })
+          body: JSON.stringify({ from_day: fromDay, to_day: SELECTED_DAY, meal: mealKey })
         });
         haptic("success");
         toast(`Скопировано позиций: ${res.count || 1}`);
@@ -3429,6 +3444,7 @@
         btn.textContent = "⏳ Подключаем ИИ…";
       }
       try {
+        trackConversion("ai_started", file ? "photo" : "text", "food_log");
         setStatus("Связываемся с ИИ. Первый запуск после простоя может занять немного больше времени…");
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
@@ -3469,16 +3485,17 @@
           };
         });
         window._AI_SELECTED_FILE = null;
+        trackConversion("ai_succeeded", file ? "photo" : "text", "food_log");
         setStatus("");
         if (!AI_PREVIEW.length) toast("ИИ не распознал позиции");
         else haptic("success");
         render();
       } catch (e) {
         haptic("error");
+        trackConversion("ai_failed", String(Number(e && e.status) || "network"), "food_log");
         if (Number(e && e.status) === 402) {
           setStatus("Лимит AI-кредитов закончился. Выберите пакет или SnapEat Pro.");
           toast("Лимит AI-кредитов исчерпан");
-          if (typeof openTariffsSheet === "function") openTariffsSheet();
         } else if (Number(e && e.status) === 409) {
           setStatus("Этот запрос уже обрабатывается. Подождите и обновите результат.");
           toast("Запрос уже обрабатывается");
@@ -4041,6 +4058,7 @@
             use_ai_tuning: false
           })
         });
+        if (wasNew) trackConversion("profile_completed", "", "onboarding");
         haptic("success");
         toast("Норма КБЖУ рассчитана!");
         await load();
@@ -4074,6 +4092,7 @@
             use_ai_tuning: false
           })
         });
+        if (wasNew) trackConversion("profile_completed", "", "profile");
         haptic("success");
         toast("Норма КБЖУ рассчитана и сохранена");
         SHOW_FULL_PROFILE_FORM = false;
