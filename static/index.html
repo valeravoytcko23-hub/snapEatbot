@@ -3299,16 +3299,16 @@
     const HISTORY_SEARCH_RESULTS = new Map();
 
     function searchHistoryProducts(idx, rawQuery) {
-      const query = String(rawQuery || "").trim().replace(/\\s+/g, " ").slice(0, 80);
+      const query = String(rawQuery || "").trim().replace(/\s+/g, " ").slice(0, 80);
       const oldTimer = HISTORY_SEARCH_TIMERS.get(idx);
       if (oldTimer) clearTimeout(oldTimer);
       HISTORY_SEARCH_RESULTS.delete(idx);
+      const requestToken = (HISTORY_SEARCH_REQUESTS.get(idx) || 0) + 1;
+      HISTORY_SEARCH_REQUESTS.set(idx, requestToken);
       const box = document.getElementById("historySearchResults_" + idx);
       if (!box) return;
       if (query.length < 2) { box.innerHTML = ""; return; }
       box.innerHTML = '<div class="sub" style="padding:6px 2px;">Ищем в вашей истории…</div>';
-      const requestToken = (HISTORY_SEARCH_REQUESTS.get(idx) || 0) + 1;
-      HISTORY_SEARCH_REQUESTS.set(idx, requestToken);
       const timer = setTimeout(async () => {
         try {
           const res = await api("/api/products/search?q=" + encodeURIComponent(query), { timeoutMs: 12000 });
