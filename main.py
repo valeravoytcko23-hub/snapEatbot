@@ -5905,7 +5905,10 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     tu = auth(x_init_data or init_data)
     start_param = str(tu.get("_start_param") or "").strip()
     if start_param:
-        await asyncio.to_thread(_record_startapp_attribution, int(tu["id"]), start_param)
+        try:
+            await asyncio.to_thread(_record_startapp_attribution, int(tu["id"]), start_param)
+        except Exception as exc:
+            log.warning("Startapp attribution write failed: %s", _err(exc))
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     if -720 <= tz <= 840 and u.get("tz_offset") != tz:
         await arun("UPDATE users SET tz_offset=? WHERE id=?", (tz, u["id"]))
@@ -7944,7 +7947,10 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
         code, message = errors[status]
         raise HTTPException(code, message)
     await adb_log("INFO", "pro_trial_started", "duration_days=3", uid)
-    await asyncio.to_thread(_record_server_conversion, uid, "trial_started", "sub_30d", "trial", f"trial_started:{uid}")
+    try:
+        await asyncio.to_thread(_record_server_conversion, uid, "trial_started", "sub_30d", "trial", f"trial_started:{uid}")
+    except Exception as exc:
+        log.warning("Trial conversion event write failed: %s", _err(exc))
     return {"ok": True, "pro_until": trial_until, "trial_days": 3}
 
 
@@ -9596,7 +9602,8 @@ def _record_startapp_attribution(uid: int, start_param: str) -> None:
     run_rc(
         "INSERT INTO user_attribution(uid,first_touch,last_touch,first_seen_at,last_seen_at) "
         "VALUES(?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET "
-        "last_touch=EXCLUDED.last_touch,last_seen_at=EXCLUDED.last_seen_at",
+        "last_touch=EXCLUDED.last_touch,last_seen_at=EXCLUDED.last_seen_at "
+        "WHERE user_attribution.last_touch IS DISTINCT FROM EXCLUDED.last_touch",
         (int(uid), source, source, now_ts, now_ts),
     )
     _record_server_conversion(int(uid), "bot_start", "", source, f"startapp:{int(uid)}")
