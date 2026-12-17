@@ -4319,8 +4319,16 @@ def _record_yookassa_refund(refund_id: str, payment_id: str, amount_rub: float) 
                 _pg_sql("SELECT payment_id FROM payment_orders WHERE payment_id=? FOR UPDATE"),
                 (payment_id,),
             )
-            if cur.fetchone() is None:
-                raise RuntimeError("cannot record YooKassa refund without a local payment order")
+            order_row = cur.fetchone()
+            if order_row is None:
+                # Legacy YooKassa payments predate payment_orders. Lock the
+                # original ledger row so refund webhooks remain idempotent.
+                cur.execute(
+                    _pg_sql("SELECT charge_id FROM payments WHERE charge_id=? FOR UPDATE"),
+                    (f"yk:{payment_id}",),
+                )
+                if cur.fetchone() is None:
+                    raise RuntimeError("cannot record YooKassa refund without a local payment record")
             cur.execute(
                 _pg_sql(
                     "INSERT INTO payment_refunds(refund_id,payment_id,amount_rub,currency,status,created_at) "
@@ -7933,6 +7941,13 @@ async def yookassa_webhook(request: Request):
         local_order = await arun(
             "SELECT uid,item_id,amount_rub FROM payment_orders WHERE payment_id=? LIMIT 1", (payment_id,)
         )
+        if not local_order:
+            # Backward compatibility for YooKassa payments recorded before the
+            # durable payment_orders checkout ledger was introduced.
+            local_order = await arun(
+                "SELECT uid,item_id,amount_rub FROM payments WHERE charge_id=? AND provider='yookassa' LIMIT 1",
+                (f"yk:{payment_id}",),
+            )
         if not local_order or int(local_order[0].get("uid") or 0) != refund_uid or local_order[0].get("item_id") != item_id:
             return {"ok": True, "ignored": True}
         original_amount = float(local_order[0].get("amount_rub") or 0)
