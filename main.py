@@ -2390,22 +2390,31 @@ async def _call_gemini_raw_impl(
                 max_tokens=max_tokens
             )
             _ai_cooldowns.pop("AI Relay:primary", None)
+            _ai_cooldowns.pop("AI Relay:model_output", None)
             return relay_answer
         except Exception as exc:
-            # A broken upstream connection should not add multiple seconds to every
-            # user's request. Briefly bypass Relay and use the independent fast routes.
+            # Model-output failures are not transport failures: direct ProxyAPI
+            # would invoke the same Qwen model again and duplicate paid work.
+            error_text = str(exc).lower()
+            if "model output unavailable" in error_text or "invalid json" in error_text:
+                _set_provider_cooldown("AI Relay:model_output", 180)
+                _set_provider_cooldown("AI Relay:primary", 180)
+                raise HTTPException(
+                    502,
+                    "Модель вернула пустой, обрезанный или некорректный ответ. Повтор к той же модели пропущен, кредиты за неудачный запрос возвращены.",
+                )
+            # Only transport/provider failures may use the independent direct route.
             _set_provider_cooldown("AI Relay:primary", 180)
             primary_err = f"AI Relay: {_err(exc)}"
             last_err = primary_err
-            log.warning("AI Relay failed; cooling down primary route for 60s: %s", _err(exc))
+            log.warning("AI Relay failed; cooling down primary route: %s", _err(exc))
     elif relay_targets and AI_RELAY_PRIMARY:
-        log.info("Skipping AI Relay during connection cooldown; trying direct ProxyAPI fallback")
-
-    # A malformed model response is not a Relay transport failure. Relay has
-    # already performed one bounded JSON repair attempt; repeating the exact same
-    # model directly through ProxyAPI only duplicates cost and latency.
-    if AI_RELAY_PRIMARY and "invalid json" in str(primary_err or "").lower():
-        raise HTTPException(502, "Модель вернула некорректный формат даже после повторной попытки. Кредиты за неудачный запрос возвращены.")
+        if _is_provider_on_cooldown("AI Relay:model_output"):
+            raise HTTPException(
+                502,
+                "Модель временно возвращает пустой или некорректный ответ. Повтор к той же модели приостановлен, попробуйте позже.",
+            )
+        log.info("Skipping AI Relay during transport cooldown; trying direct ProxyAPI fallback")
 
     # Keep a direct ProxyAPI route only for Relay transport/upstream outages.
     # Do not silently spend on unrelated Gemini/Groq/OpenAI credentials.
