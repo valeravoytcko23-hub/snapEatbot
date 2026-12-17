@@ -2382,19 +2382,19 @@ async def _call_gemini_raw_impl(
     started_at = time.monotonic()
 
     # Keep the optional relay only when it is explicitly configured as the primary route.
-    if relay_targets and AI_RELAY_PRIMARY and not _is_provider_on_cooldown("AI Relay:primary"):
+    # Text requests use the already-measured fast Groq/Gemini race first.
+    # The paid Relay remains the primary route for images, where vision support matters.
+    if relay_targets and AI_RELAY_PRIMARY and has_image and not _is_provider_on_cooldown("AI Relay:primary"):
         try:
             relay_answer = await _call_relay_chain(
                 system_prompt, parts, temp=temp,
-                timeout_sec=min(float(timeout_sec), 16.0 if has_image else 12.0),
+                timeout_sec=min(float(timeout_sec), 16.0),
                 max_tokens=max_tokens
             )
             _ai_cooldowns.pop("AI Relay:primary", None)
             _ai_cooldowns.pop("AI Relay:model_output", None)
             return relay_answer
         except Exception as exc:
-            # Model-output failures are not transport failures: direct ProxyAPI
-            # would invoke the same Qwen model again and duplicate paid work.
             error_text = str(exc).lower()
             if "model output unavailable" in error_text or "invalid json" in error_text:
                 _set_provider_cooldown("AI Relay:model_output", 180)
@@ -2403,12 +2403,11 @@ async def _call_gemini_raw_impl(
                     502,
                     "Модель вернула пустой, обрезанный или некорректный ответ. Повтор к той же модели пропущен, кредиты за неудачный запрос возвращены.",
                 )
-            # Only transport/provider failures may use the independent direct route.
             _set_provider_cooldown("AI Relay:primary", 180)
             primary_err = f"AI Relay: {_err(exc)}"
             last_err = primary_err
             log.warning("AI Relay failed; cooling down primary route: %s", _err(exc))
-    elif relay_targets and AI_RELAY_PRIMARY:
+    elif relay_targets and AI_RELAY_PRIMARY and has_image:
         if _is_provider_on_cooldown("AI Relay:model_output"):
             raise HTTPException(
                 502,
@@ -2479,6 +2478,24 @@ async def _call_gemini_raw_impl(
         except Exception as exc:
             primary_err = primary_err or _err(exc)
             last_err = _err(exc)
+
+    # If both fast text providers fail, use the paid Relay as a final text fallback.
+    # This avoids making every ordinary food-text request wait for the slower Qwen route.
+    if not has_image and relay_targets and AI_RELAY_PRIMARY and not _is_provider_on_cooldown("AI Relay:primary"):
+        try:
+            relay_answer = await _call_relay_chain(
+                system_prompt, parts, temp=temp,
+                timeout_sec=min(float(timeout_sec), 12.0),
+                max_tokens=max_tokens,
+            )
+            _ai_cooldowns.pop("AI Relay:primary", None)
+            _ai_cooldowns.pop("AI Relay:model_output", None)
+            return relay_answer
+        except Exception as exc:
+            _set_provider_cooldown("AI Relay:primary", 180)
+            primary_err = primary_err or f"AI Relay: {_err(exc)}"
+            last_err = _err(exc)
+            log.warning("AI Relay text fallback failed: %s", _err(exc))
 
     # Try remaining Gemini models only after the hedged first choice has failed.
     for model in models[1:]:
