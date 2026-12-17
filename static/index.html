@@ -1375,6 +1375,7 @@
     let ADD_SUBTAB = "ai";
     let AI_PREVIEW = [];
     let AI_PREVIEW_SRC = "text";
+    let QUICK_DRAFT_ITEMS = [];
     let FOOD_DRAFT_TEXT = "";
     let FOOD_DRAFT_RESTORED = false;
     const FOOD_DRAFT_STORAGE_KEY = "snapeat_food_draft_v1";
@@ -3418,26 +3419,33 @@
       }
     }
 
-    async function quickInsertItem(item, src = "manual") {
+    function stageQuickItem(item, src = "manual") {
+      if (!item || !String(item.name || "").trim()) return toast("Не удалось добавить продукт в список");
+      if (QUICK_DRAFT_ITEMS.length >= 20) return toast("В одном добавлении можно выбрать не больше 20 позиций");
+      QUICK_DRAFT_ITEMS.push({ name: String(item.name).trim(), grams: Math.max(1, num(item.grams, 100)), kcal: Math.max(0, num(item.kcal, 0)), p: Math.max(0, num(item.p, 0)), f: Math.max(0, num(item.f, 0)), c: Math.max(0, num(item.c, 0)), src: String(src || "manual") });
+      haptic("light");
+      toast("В списке: " + QUICK_DRAFT_ITEMS.length);
+      render();
+    }
+
+    async function saveQuickDraft() {
+      const items = QUICK_DRAFT_ITEMS.map(({ src, ...item }) => item);
+      if (!items.length) return toast("Сначала добавьте продукты в список");
+      const sources = [...new Set(QUICK_DRAFT_ITEMS.map(x => x.src))];
+      const src = sources.length === 1 ? sources[0] : "mixed";
       try {
-        trackConversion("first_meal_attempt", src || "manual", "quick_add");
-        invalidateWeekCache(); await api("/api/entry", {
-          method: "POST",
-          body: JSON.stringify({
-            day: SELECTED_DAY,
-            meal: SELECTED_MEAL,
-            src,
-            items: [item]
-          })
-        });
+        trackConversion("first_meal_attempt", src, "quick_add");
+        invalidateWeekCache();
+        await api("/api/entry", { method: "POST", body: JSON.stringify({ day: SELECTED_DAY, meal: SELECTED_MEAL, src, items, request_id: (window.crypto && typeof window.crypto.randomUUID === "function") ? window.crypto.randomUUID() : (Date.now() + "-" + Math.random().toString(16).slice(2) + "-" + Math.random().toString(16).slice(2)) }) });
+        QUICK_DRAFT_ITEMS = [];
         haptic("success");
-        toast(`Добавлено в ${mealLabel(SELECTED_MEAL).toLowerCase()}`);
+        toast("Добавлено продуктов: " + items.length);
         setTab("today");
         await load();
-      } catch (e) {
-        toast(e.message);
-      }
+      } catch (e) { toast(e.message || "Не удалось добавить продукты"); }
     }
+
+    async function quickInsertItem(item, src = "manual") { return stageQuickItem(item, src); }
 
     const HISTORY_SEARCH_TIMERS = new Map();
     const HISTORY_SEARCH_REQUESTS = new Map();
