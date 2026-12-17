@@ -3650,22 +3650,38 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
 
 def _weighted_ai_status(uid: int) -> dict:
     now_ts = int(time.time())
-    user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
+    user = run("SELECT pro_until,pro_started_at,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=?", (int(uid),))
     if not user:
         return {}
     is_pro = int(user[0].get("pro_until") or 0) > now_ts
     start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
+    configured_grant = _get_admin_int_setting("pro_period_credits" if is_pro else "free_monthly_credits",
+        PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+    free_override = user[0].get("free_ai_limit_override")
+    if not is_pro and free_override is not None and int(free_override) >= 0:
+        configured_grant = int(free_override)
+    default_grant = max(0, configured_grant)
     rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
     if not rows:
-        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_used": 0, "credits_remaining": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_period_ends_at": end_ts}
+        daily_limit = (
+            int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+            else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
+            else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+        )
+        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": default_grant,
+                "credits_used": 0, "credits_remaining": default_grant,
+                "credits_period_ends_at": end_ts, "credits_daily_limit": daily_limit}
     row = rows[0]
     return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
             "credits_used": int(row.get("credits_used") or 0),
             "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
             "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
+            "credits_daily_limit": (
+                int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+                else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
+                else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+            ),
             "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
             "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
             "ai_budget_charged_usd": float(row.get("spend_actual_usd") or 0)}
@@ -8256,6 +8272,20 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "WHERE provider='AI Relay' AND success=0 AND ts>=? ORDER BY ts DESC LIMIT 10",
         (now - 7 * 86400,)
     )
+    slow_calls = await arun(
+        "SELECT ts,uid,task,provider,model,duration_ms FROM ai_usage "
+        "WHERE ts>=? AND duration_ms>=4000 ORDER BY ts DESC LIMIT 15",
+        (now - 86400,)
+    )
+    top_ai_users = await arun(
+        "SELECT u.id,u.username,u.name,COUNT(*) AS calls,"
+        "COALESCE(SUM(a.total_tokens),0) AS tokens,COALESCE(SUM(a.estimated_cost_usd),0) AS estimated_cost_usd,"
+        "COALESCE(AVG(a.duration_ms),0) AS avg_ms "
+        "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
+        "WHERE a.ts>=? AND a.uid>0 GROUP BY u.id,u.username,u.name "
+        "ORDER BY estimated_cost_usd DESC,calls DESC LIMIT 10",
+        (now - 30 * 86400,)
+    )
     month_budget_rows = await arun(
         "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
         (_current_month_str(),),
@@ -8283,6 +8313,19 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         else "ok"
     )
     result = {
+        "slow_calls_24h": [
+            {"ts": int(x.get("ts") or 0), "uid": int(x.get("uid") or 0),
+             "task": str(x.get("task") or ""), "provider": str(x.get("provider") or ""),
+             "model": str(x.get("model") or ""), "duration_ms": int(x.get("duration_ms") or 0)}
+            for x in slow_calls
+        ],
+        "top_ai_users_30d": [
+            {"id": int(x.get("id") or 0), "username": str(x.get("username") or ""),
+             "name": str(x.get("name") or ""), "calls": int(x.get("calls") or 0),
+             "tokens": int(x.get("tokens") or 0), "estimated_cost_usd": round(float(x.get("estimated_cost_usd") or 0), 6),
+             "avg_ms": round(float(x.get("avg_ms") or 0))}
+            for x in top_ai_users
+        ],
         "relay_monitoring": {
             "window_hours": 24,
             "status": relay_status,
@@ -8321,7 +8364,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "weighted_credits_used": int(credit_rows[0]["credits_used"] or 0),
         "weighted_spend_reserved_usd": round(float(credit_rows[0]["spend_reserved_usd"] or 0), 6),
         "weighted_spend_charged_usd": round(float(credit_rows[0]["spend_actual_usd"] or 0), 6),
-        "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else float(GLOBAL_MONTHLY_SPEND_USD),
+        "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
         "global_budget_reserved_usd": round(float(month_budget_rows[0]["spend_reserved_usd"] or 0), 6) if month_budget_rows else 0.0,
         "global_budget_charged_usd": round(float(month_budget_rows[0]["spend_actual_usd"] or 0), 6) if month_budget_rows else 0.0,
         "average_cost_per_user_usd": round(
