@@ -8065,9 +8065,13 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
             "COALESCE(SUM(amount_rub), 0) AS total_rub, "
             "COALESCE(SUM(stars), 0) AS total_stars, "
             "COALESCE(SUM(amount_rub) FILTER (WHERE ts >= ?), 0) AS rub_30d, "
-            "COALESCE(SUM(stars) FILTER (WHERE ts >= ?), 0) AS stars_30d "
-            "FROM payments WHERE status='succeeded' AND provider <> 'manual'",
-            (now_ts - 30 * 86400, now_ts - 30 * 86400),
+            "COALESCE(SUM(stars) FILTER (WHERE ts >= ?), 0) AS stars_30d, "
+            "(SELECT COALESCE(SUM(amount_rub),0) FROM payment_refunds "
+            " WHERE status='succeeded' AND currency='RUB') AS total_refunds_rub, "
+            "(SELECT COALESCE(SUM(amount_rub),0) FROM payment_refunds "
+            " WHERE status='succeeded' AND currency='RUB' AND created_at >= ?) AS refunds_30d "
+            "FROM payments WHERE status IN ('succeeded','refunded','refund_review') AND provider <> 'manual'",
+            (now_ts - 30 * 86400, now_ts - 30 * 86400, now_ts - 30 * 86400),
         )
     )[0]
 
@@ -8085,7 +8089,7 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
     pay_rows = await arun(
         "SELECT TO_CHAR(TO_TIMESTAMP(ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, "
         "COUNT(*) AS cnt, COALESCE(SUM(amount_rub), 0) AS rub, COALESCE(SUM(stars), 0) AS stars "
-        "FROM payments WHERE status='succeeded' AND provider <> 'manual' AND ts >= ? GROUP BY d ORDER BY d",
+        "FROM payments WHERE status IN ('succeeded','refunded','refund_review') AND provider <> 'manual' AND ts >= ? GROUP BY d ORDER BY d",
         (start_7d,),
     )
     by_day = {r["d"]: r for r in pay_rows}
@@ -8105,7 +8109,11 @@ async def admin_stats(force: int = 0, init_data: str = "", x_init_data: str = He
         "total_payments": int(p_agg["total_payments"] or 0),
         "total_rub": float(p_agg["total_rub"] or 0),
         "total_stars": int(p_agg["total_stars"] or 0),
+        "total_refunds_rub": float(p_agg["total_refunds_rub"] or 0),
+        "net_total_rub": float(p_agg["total_rub"] or 0) - float(p_agg["total_refunds_rub"] or 0),
         "rub_30d": float(p_agg["rub_30d"] or 0),
+        "refunds_30d": float(p_agg["refunds_30d"] or 0),
+        "net_rub_30d": float(p_agg["rub_30d"] or 0) - float(p_agg["refunds_30d"] or 0),
         "stars_30d": int(p_agg["stars_30d"] or 0),
         "open_requests": int(req_agg["open_requests"] or 0),
         "total_logs": int(log_agg["total_logs"] or 0),
@@ -9480,10 +9488,11 @@ async def admin_finance(period: str = "month", init_data: str = "", x_init_data:
         "COUNT(*) FILTER (WHERE status='failed') AS failed, "
         "COUNT(*) FILTER (WHERE status='canceled') AS canceled, "
         "COUNT(*) FILTER (WHERE status='refunded') AS refunded, "
-        "COALESCE(SUM(amount_rub) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_rub, "
-        "COALESCE(SUM(stars) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_stars, "
-        "COALESCE(SUM(amount_rub) FILTER (WHERE status='refunded'),0) AS refunds_rub "
-        "FROM payments WHERE ts >= ?", (start_ts,)
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status IN ('succeeded','refunded','refund_review') AND provider <> 'manual'),0) AS revenue_rub, "
+        "COALESCE(SUM(stars) FILTER (WHERE status IN ('succeeded','refunded','refund_review') AND provider <> 'manual'),0) AS revenue_stars, "
+        "(SELECT COALESCE(SUM(amount_rub),0) FROM payment_refunds "
+        " WHERE status='succeeded' AND currency='RUB' AND created_at >= ?) AS refunds_rub "
+        "FROM payments WHERE ts >= ?", (start_ts, start_ts)
     ))[0]
     users = (await arun(
         "SELECT COUNT(*) AS total, "
@@ -9495,8 +9504,8 @@ async def admin_finance(period: str = "month", init_data: str = "", x_init_data:
     ))[0]
     trend_rows = await arun(
         "SELECT TO_CHAR(TO_TIMESTAMP(ts) AT TIME ZONE 'UTC','YYYY-MM') AS month, "
-        "COUNT(*) FILTER (WHERE status='succeeded' AND provider <> 'manual') AS paid_orders, "
-        "COALESCE(SUM(amount_rub) FILTER (WHERE status='succeeded' AND provider <> 'manual'),0) AS revenue_rub "
+        "COUNT(*) FILTER (WHERE status IN ('succeeded','refunded','refund_review') AND provider <> 'manual') AS paid_orders, "
+        "COALESCE(SUM(amount_rub) FILTER (WHERE status IN ('succeeded','refunded','refund_review') AND provider <> 'manual'),0) AS revenue_rub "
         "FROM payments WHERE ts >= ? GROUP BY month ORDER BY month",
         (now_ts - 365 * 86400,)
     )
