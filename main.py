@@ -286,7 +286,8 @@ _ALL_SECRETS = tuple(
     if s
 )
 
-_ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
+_ai_active_provider_calls = 0
+_ai_active_provider_condition = asyncio.Condition()
 _ai_telemetry_tasks: set[asyncio.Task] = set()
 # Reuse one keep-alive HTTP pool for Relay calls instead of opening a new TCP/TLS
 # connection for every meal analysis.
@@ -350,6 +351,25 @@ def _get_admin_float_setting(key: str, default: float = 0.0) -> float:
         return max(0.0, float(_get_admin_setting(key, default)))
     except (TypeError, ValueError):
         return max(0.0, float(default))
+
+
+@asynccontextmanager
+async def _ai_concurrency_slot():
+    """Runtime-adjustable provider concurrency limit controlled from admin settings."""
+    global _ai_active_provider_calls
+    async with _ai_active_provider_condition:
+        await _ai_active_provider_condition.wait_for(
+            lambda: _ai_active_provider_calls < max(
+                1, _get_admin_int_setting("ai_max_concurrent", AI_CONCURRENCY)
+            )
+        )
+        _ai_active_provider_calls += 1
+    try:
+        yield
+    finally:
+        async with _ai_active_provider_condition:
+            _ai_active_provider_calls = max(0, _ai_active_provider_calls - 1)
+            _ai_active_provider_condition.notify_all()
 
 
 def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
@@ -2242,7 +2262,7 @@ async def _call_gemini_model_once(
     started_at = time.monotonic()
     cooldown_key = f"Gemini:{model}"
 
-    async with _ai_sem:
+    async with _ai_concurrency_slot():
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(min(max(float(timeout_sec), 1.0), 55.0), connect=4.0)
         ) as cl:
@@ -2401,7 +2421,7 @@ async def _call_gemini_raw_impl(
         if not _is_provider_on_cooldown(groq_cd):
             async def _groq_call():
                 try:
-                    async with _ai_sem:
+                    async with _ai_concurrency_slot():
                         return await asyncio.wait_for(
                             _call_openai_compatible(
                                 GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
@@ -2441,7 +2461,7 @@ async def _call_gemini_raw_impl(
             log.info("Skipping ProxyAPI model %s during provider cooldown", p_model)
             continue
         try:
-            async with _ai_sem:
+            async with _ai_concurrency_slot():
                 return await _call_openai_compatible(
                     p_url, p_key, p_model, f"ProxyAPI ({p_model})",
                     system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
