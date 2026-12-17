@@ -3657,21 +3657,43 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
 
 def _weighted_ai_status(uid: int) -> dict:
     now_ts = int(time.time())
-    user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
+    user = run(
+        "SELECT pro_until,pro_started_at,ai_credit_limit_override,ai_daily_credit_limit_override,"
+        "ai_photo_limit_override,ai_disabled FROM users WHERE id=?", (int(uid),)
+    )
     if not user:
         return {}
-    is_pro = int(user[0].get("pro_until") or 0) > now_ts
-    start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
+    user_row = user[0]
+    is_pro = int(user_row.get("pro_until") or 0) > now_ts
+    configured_grant = _get_admin_int_setting("pro_period_credits", PRO_PERIOD_CREDITS) if is_pro else _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS)
+    monthly_override = int(user_row.get("ai_credit_limit_override") if user_row.get("ai_credit_limit_override") is not None else -1)
+    configured_grant = max(0, monthly_override if monthly_override >= 0 else configured_grant)
+    daily_override = int(user_row.get("ai_daily_credit_limit_override") if user_row.get("ai_daily_credit_limit_override") is not None else -1)
+    daily_limit = _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+    if daily_override >= 0:
+        daily_limit = daily_override
+    photo_limit = _get_admin_int_setting("pro_photo_limit", 1000) if is_pro else _get_admin_int_setting("free_photo_limit", FREE_MONTHLY_PHOTO_OPERATIONS)
+    photo_override = int(user_row.get("ai_photo_limit_override") if user_row.get("ai_photo_limit_override") is not None else -1)
+    if photo_override >= 0:
+        photo_limit = photo_override
+    start_ts, end_ts, key = rolling_period(now_ts, int(user_row.get("pro_started_at") or now_ts) if is_pro else None)
     rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
     if not rows:
-        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_used": 0, "credits_remaining": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_period_ends_at": end_ts}
+        return {
+            "credit_tier": "pro" if is_pro else "free",
+            "credits_granted": configured_grant, "credits_used": 0,
+            "credits_remaining": configured_grant, "credits_period_ends_at": end_ts,
+            "credits_daily_limit": daily_limit, "credits_photo_limit": photo_limit,
+            "ai_disabled": int(user_row.get("ai_disabled") or 0) == 1,
+        }
     row = rows[0]
-    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
+    granted = max(int(row.get("credits_used") or 0), configured_grant)
+    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": granted,
             "credits_used": int(row.get("credits_used") or 0),
-            "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
+            "credits_remaining": max(0, granted-int(row.get("credits_used") or 0)),
             "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
+            "credits_daily_limit": daily_limit, "credits_photo_limit": photo_limit,
+            "ai_disabled": int(user_row.get("ai_disabled") or 0) == 1,
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
             "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
             "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
