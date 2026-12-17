@@ -77,10 +77,10 @@ activity AS (
   GROUP BY f.uid, f.first_open_at
 )
 SELECT
-  COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 86400) AS d1_eligible,
-  COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 86400 AND d1) AS d1_users,
-  ROUND(100.0 * COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 86400 AND d1)
-    / NULLIF(COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 86400), 0), 1) AS d1_pct,
+  COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 172800) AS d1_eligible,
+  COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 172800 AND d1) AS d1_users,
+  ROUND(100.0 * COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 172800 AND d1)
+    / NULLIF(COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 172800), 0), 1) AS d1_pct,
   COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 345600) AS d3_eligible,
   COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 345600 AND d3) AS d3_users,
   ROUND(100.0 * COUNT(*) FILTER (WHERE first_open_at <= EXTRACT(EPOCH FROM NOW())::bigint - 345600 AND d3)
