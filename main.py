@@ -316,13 +316,14 @@ _ADMIN_SETTING_DEFAULTS = {
     "free_period_budget_usd": float(FREE_MONTHLY_SPEND_USD),
     "pro_period_budget_usd": float(PRO_PERIOD_SPEND_USD),
     "global_monthly_budget_usd": float(GLOBAL_MONTHLY_SPEND_USD),
-    "global_daily_budget_usd": 2.78,
+    "global_daily_budget_usd": 0.15,
     "ai_user_requests_per_minute": 6,
     "ai_global_concurrency_limit": 8,
     "ai_text_timeout_seconds": 30,
     "ai_vision_timeout_seconds": 45,
-    "input_cost_usd_per_1m": 0.0,
-    "output_cost_usd_per_1m": 0.0,
+    # Conservative USD/M token rates for the approved Qwen3.5 Flash ProxyAPI model.
+    "input_cost_usd_per_1m": 0.20,
+    "output_cost_usd_per_1m": 0.45,
     "text_model": AI_RELAY_TEXT_MODEL,
     "vision_model": AI_RELAY_VISION_MODEL,
 }
@@ -383,6 +384,12 @@ def _load_admin_runtime_settings():
                 loaded[key] = max(0, int(raw))
             except (TypeError, ValueError):
                 continue
+    # Never let stale admin settings silently expand the 200 RUB monthly provider budget.
+    loaded["input_cost_usd_per_1m"] = max(0.20, float(loaded.get("input_cost_usd_per_1m") or 0.0))
+    loaded["output_cost_usd_per_1m"] = max(0.45, float(loaded.get("output_cost_usd_per_1m") or 0.0))
+    loaded["pro_period_budget_usd"] = min(0.45, float(loaded.get("pro_period_budget_usd") or 0.0))
+    loaded["global_monthly_budget_usd"] = min(2.25, float(loaded.get("global_monthly_budget_usd") or 0.0))
+    loaded["global_daily_budget_usd"] = min(0.15, float(loaded.get("global_daily_budget_usd") or 0.0))
     with _ADMIN_RUNTIME_SETTINGS_LOCK:
         _ADMIN_RUNTIME_SETTINGS.clear()
         _ADMIN_RUNTIME_SETTINGS.update(loaded)
@@ -3469,7 +3476,7 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
             if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
-            daily_budget_limit = _get_admin_float_setting("global_daily_budget_usd", 2.78)
+            daily_budget_limit = _get_admin_float_setting("global_daily_budget_usd", 0.15)
             cur.execute(_pg_sql(
                 "INSERT INTO ai_daily_budget(day_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
                 "ON CONFLICT(day_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
@@ -8945,7 +8952,7 @@ class AdminAISettingsReq(BaseModel):
     free_period_budget_usd: float = Field(float(FREE_MONTHLY_SPEND_USD), ge=0, le=10000)
     pro_period_budget_usd: float = Field(float(PRO_PERIOD_SPEND_USD), ge=0, le=10000)
     global_monthly_budget_usd: float = Field(float(GLOBAL_MONTHLY_SPEND_USD), ge=0, le=1000000)
-    global_daily_budget_usd: float = Field(2.78, ge=0, le=100000)
+    global_daily_budget_usd: float = Field(0.15, ge=0, le=100000)
     ai_user_requests_per_minute: int = Field(6, ge=1, le=600)
     ai_global_concurrency_limit: int = Field(8, ge=1, le=100)
     ai_text_timeout_seconds: int = Field(30, ge=1, le=30)
@@ -8953,8 +8960,8 @@ class AdminAISettingsReq(BaseModel):
     ai_enabled: bool = True
     vision_enabled: bool = True
     mealplan_ai_enabled: bool = True
-    input_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
-    output_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
+    input_cost_usd_per_1m: float = Field(0.20, ge=0, le=1000)
+    output_cost_usd_per_1m: float = Field(0.45, ge=0, le=1000)
     text_model: str = Field(AI_RELAY_TEXT_MODEL, min_length=1, max_length=120)
     vision_model: str = Field(AI_RELAY_VISION_MODEL, min_length=1, max_length=120)
 
