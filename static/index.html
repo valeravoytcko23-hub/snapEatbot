@@ -3891,7 +3891,7 @@
               stopBarcodeCamera(); closeSheet();
               const inp = document.getElementById("barcodeInput");
               if (inp) inp.value = value;
-              setTimeout(() => lookupBarcode(), 80);
+              setTimeout(() => lookupBarcode(format), 80);
               return;
             }
           } catch (_) {}
@@ -3919,13 +3919,14 @@
       } catch (e) { toast(e.message); }
     }
 
-    async function lookupBarcode() {
+    async function lookupBarcode(barcodeFormat = "") {
       const code = (document.getElementById("barcodeInput")?.value || "").replace(/\D/g, "");
       if (code.length < 8 || code.length > 14) return toast("Введите штрихкод длиной 8–14 цифр");
       trackConversion("first_meal_attempt", "barcode", "barcode");
       try {
         toast("Ищу продукт в базе...");
-        const res = await api("/api/barcode/" + encodeURIComponent(code));
+        const params = barcodeFormat ? "?barcode_format=" + encodeURIComponent(barcodeFormat) : "";
+        const res = await api("/api/barcode/" + encodeURIComponent(code) + params);
         const item = res.item;
         if (!item) throw new Error("Продукт не найден");
         const g = Math.max(1, num(item.grams, 100));
