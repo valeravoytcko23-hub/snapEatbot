@@ -728,6 +728,7 @@
         monthly_credits: num(document.getElementById("aiUserMonthly")?.value, -1),
         daily_credits: num(document.getElementById("aiUserDaily")?.value, -1),
         photo_limit: num(document.getElementById("aiUserPhotos")?.value, -1),
+        extra_credits_to_add: num(document.getElementById("aiUserExtraCredits")?.value, 0),
         disabled: Boolean(document.getElementById("aiUserDisabled")?.checked)
       };
       try {
@@ -736,6 +737,21 @@
         await loadAiUser();
       } catch (e) {
         toast(e.message || "Не удалось сохранить лимиты");
+      }
+    }
+
+    async function resetAiUserDaily() {
+      const target = (document.getElementById("aiUserTarget")?.value || "").trim();
+      if (!target) return toast("Укажите Telegram ID или @username");
+      if (!confirm("Сбросить дневной AI-лимит этого пользователя? Месячные кредиты и фото-лимит не изменятся.")) return;
+      try {
+        await api("/api/admin/ai-user/reset-daily", {
+          method: "POST", body: JSON.stringify({ target })
+        });
+        toast("Дневной лимит сброшен");
+        await loadAiUser();
+      } catch (e) {
+        toast(e.message || "Не удалось сбросить дневной лимит");
       }
     }
 
@@ -1286,10 +1302,14 @@
                 <div class="f1"><label>Дневной лимит (Free: операции / Pro: кредиты)</label><input id="aiUserDaily" type="number" min="-1" max="10000" value="${num(AI_USER_DATA.daily_credits, -1)}" /></div>
                 <div class="f1"><label>Фото за период</label><input id="aiUserPhotos" type="number" min="-1" max="10000" value="${num(AI_USER_DATA.photo_limit, -1)}" /></div>
               </div>
+              <div class="row" style="gap:8px;margin-top:8px;">
+                <div class="f1"><label>Выдать дополнительных кредитов</label><input id="aiUserExtraCredits" type="number" min="0" max="10000" value="0" /></div>
+              </div>
               <label style="display:flex;align-items:center;gap:7px;margin-top:10px;"><input id="aiUserDisabled" type="checkbox" ${AI_USER_DATA.disabled ? "checked" : ""} style="width:auto;margin:0;" /> Полностью отключить ИИ этому пользователю</label>
               <div class="row-tight" style="margin-top:10px;">
                 <button class="btn gold" onclick="saveAiUserLimits()">Сохранить лимиты</button>
-                <button class="btn secondary" onclick="document.getElementById('aiUserMonthly').value=-1;document.getElementById('aiUserDaily').value=-1;document.getElementById('aiUserPhotos').value=-1;document.getElementById('aiUserDisabled').checked=false;">Сбросить поля</button>
+                <button class="btn secondary" onclick="resetAiUserDaily()">Сбросить дневной лимит</button>
+                <button class="btn secondary" onclick="document.getElementById('aiUserMonthly').value=-1;document.getElementById('aiUserDaily').value=-1;document.getElementById('aiUserPhotos').value=-1;document.getElementById('aiUserDisabled').checked=false;document.getElementById('aiUserExtraCredits').value=0;">Сбросить поля</button>
               </div>
             ` : `<p class="sub">Найди пользователя, чтобы изменить его персональные лимиты или отключить ему ИИ.</p>`}
           </div>
