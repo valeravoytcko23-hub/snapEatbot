@@ -287,6 +287,7 @@ _ALL_SECRETS = tuple(
 )
 
 _ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
+_ai_telemetry_tasks: set[asyncio.Task] = set()
 # Reuse one keep-alive HTTP pool for Relay calls instead of opening a new TCP/TLS
 # connection for every meal analysis.
 _relay_http_client: httpx.AsyncClient | None = None
@@ -1815,6 +1816,29 @@ async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_m
         log.warning("AI usage telemetry skipped: %s", _err(exc))
 
 
+def _on_ai_telemetry_done(task: asyncio.Task) -> None:
+    _ai_telemetry_tasks.discard(task)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except Exception:
+        return
+    if exc is not None:
+        log.warning("AI usage telemetry task failed: %s", _err(exc))
+
+
+def _schedule_ai_usage(*args, **kwargs) -> None:
+    """Persist usage outside the user-facing response path."""
+    try:
+        task = asyncio.create_task(_record_ai_usage(*args, **kwargs))
+    except RuntimeError:
+        log.warning("AI usage telemetry skipped: no active event loop")
+        return
+    _ai_telemetry_tasks.add(task)
+    task.add_done_callback(_on_ai_telemetry_done)
+
+
 async def _call_relay_ask(
     system_prompt: str,
     parts: list,
@@ -1887,14 +1911,20 @@ async def _call_relay_ask(
             content=body_bytes,
             timeout=httpx.Timeout(min(float(timeout_sec), 60.0), connect=3.0),
         )
+        log.info(
+            "AI timing provider=AI Relay mode=%s http_ms=%s status=%s",
+            "vision" if img_b64 else "text",
+            int((time.monotonic() - started_at) * 1000),
+            r.status_code,
+        )
     except Exception as e:
         task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-        await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+        _schedule_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
         raise RuntimeError(f"AI Relay сеть: {type(e).__name__}")
     if r.status_code >= 400:
         err_snippet = _err(r.text[:240])
         task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if img_b64 else "text"))
-        await _record_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
+        _schedule_ai_usage(task, model or used_model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider="AI Relay")
         await adb_log(
             "WARNING",
             "ai_relay_http_err",
@@ -1921,7 +1951,7 @@ async def _call_relay_ask(
     mode = "vision" if img_b64 else "text"
     _record_ai_success("AI Relay", resp_model, mode)
     task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-    await _record_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
+    _schedule_ai_usage(task, resp_model, usage, int((time.monotonic() - started_at) * 1000), provider="AI Relay")
     return answer
 async def _call_openai_compatible(
     url: str,
@@ -1989,7 +2019,7 @@ async def _call_openai_compatible(
             r = await cl.post(clean_url, headers=headers, json=payload)
         except Exception as e:
             task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-            await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+            _schedule_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
             raise RuntimeError(f"{provider_name} сеть: {type(e).__name__}")
         if r.status_code in (400, 422) and "response_format" in payload:
             err_lower = (r.text or "").lower()
@@ -2004,7 +2034,7 @@ async def _call_openai_compatible(
         if r.status_code >= 400:
             err_snippet = _err(r.text[:240])
             task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else ("vision" if has_image else "text"))
-            await _record_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
+            _schedule_ai_usage(task, model, {}, int((time.monotonic() - started_at) * 1000), success=False, provider=provider_name)
             await adb_log(
                 "WARNING",
                 "ai_oai_http_err",
@@ -2037,7 +2067,7 @@ async def _call_openai_compatible(
         _record_ai_success(provider_name, model, mode)
         usage = data.get("usage") or {}
         task = "label" if "этикет" in system_prompt.lower() else ("mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode)
-        await _record_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
+        _schedule_ai_usage(task, model, usage, int((time.monotonic() - started_at) * 1000), provider=provider_name)
         return txt
     raise RuntimeError(f"{provider_name}: исчерпаны попытки")
 
@@ -2257,7 +2287,7 @@ async def _call_gemini_model_once(
     task = "label" if "этикет" in system_prompt.lower() else (
         "mealplan" if "меню" in system_prompt.lower() or "рацион" in system_prompt.lower() else mode
     )
-    await _record_ai_usage(
+    _schedule_ai_usage(
         task, model, usage, int((time.monotonic() - started_at) * 1000), provider="Gemini"
     )
     return raw
@@ -5264,6 +5294,15 @@ async def lifespan(app):
         await asyncio.gather(
             cleanup_task, task, broadcast_task, telegram_worker_task, return_exceptions=True
         )
+        pending_ai_telemetry = tuple(_ai_telemetry_tasks)
+        if pending_ai_telemetry:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*pending_ai_telemetry, return_exceptions=True),
+                    timeout=2.0,
+                )
+            except asyncio.TimeoutError:
+                log.warning("AI telemetry shutdown flush timed out; pending=%s", len(_ai_telemetry_tasks))
         _close_pool()
         if _relay_http_client is not None:
             await _relay_http_client.aclose()
@@ -6336,8 +6375,10 @@ def _fail_ai_request_and_refund(uid: int, request_id: str, terminal: bool = Fals
 
 @app.post("/api/ai")
 async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(default="")):
+    pipeline_started = time.monotonic()
     tu = auth(x_init_data or init_data)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    log.info("AI timing stage=auth_user elapsed_ms=%s", int((time.monotonic() - pipeline_started) * 1000))
     if not check_flood(tu["id"], "ai"):
         raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
     if not r.text.strip() and not r.image:
@@ -6379,8 +6420,11 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     if not billing.get("ok"):
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id, True)
         raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO."))
+    log.info("AI timing stage=quota_reserved elapsed_ms=%s", int((time.monotonic() - pipeline_started) * 1000))
+    provider_started = time.monotonic()
     try:
         items = await _await_billed_ai(request_id, feature, billing["tier"], ask_ai(r.text, r.image, label_mode=r.label_mode))
+        log.info("AI timing stage=provider_total elapsed_ms=%s", int((time.monotonic() - provider_started) * 1000))
     except BaseException:
         await asyncio.to_thread(_settle_weighted_ai_credits, u["id"], request_id)
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id)
@@ -6394,6 +6438,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         updated_u = await asyncio.to_thread(get_user, u["id"])
         response = {"items": items, "source": source, "ai": ai_status(updated_u)}
         await asyncio.to_thread(_finish_ai_request, u["id"], request_id, response)
+        log.info("AI timing stage=total elapsed_ms=%s", int((time.monotonic() - pipeline_started) * 1000))
         return response
     except BaseException:
         # Keep the reservation and processing lease if completion cannot be persisted.

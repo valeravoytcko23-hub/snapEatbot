@@ -471,6 +471,16 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('"price_rub": 300', (ROOT / "main.py").read_text(encoding="utf-8"))
         self.assertIn("150 Stars / 300 RUB", readme)
 
+
+    def test_ai_usage_telemetry_is_not_awaited_on_provider_response_path(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("def _schedule_ai_usage(", source)
+        self.assertIn("_ai_telemetry_tasks: set[asyncio.Task]", source)
+        self.assertNotIn("await _record_ai_usage(", source)
+        self.assertIn('AI timing stage=provider_total', source)
+        self.assertIn('AI timing stage=total', source)
+
+
 if __name__ == "__main__":
     unittest.main()
 
