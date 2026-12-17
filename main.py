@@ -1184,6 +1184,9 @@ def check_flood(uid: int, bucket: str = "ai") -> bool:
         return True
     now_ts = int(time.time())
     clean_bucket = str(bucket or "ai")[:48]
+    # Telemetry emits small bursts (e.g. paywall + payment-click events).
+    # Keep abuse protection, but do not drop legitimate funnel events at the AI limit.
+    bucket_limit = 30 if clean_bucket == "conversion_event" else FLOOD_MAX_HITS
 
     # A single PostgreSQL upsert makes the limit atomic across workers/instances.
     try:
@@ -1206,10 +1209,10 @@ def check_flood(uid: int, bucket: str = "ai") -> bool:
                     ),
                 )
                 row = cur.fetchone()
-                return int(row["hits"] or 0) if row else FLOOD_MAX_HITS + 1
+                return int(row["hits"] or 0) if row else bucket_limit + 1
 
         hits = int(_run_in_conn(_op))
-        return hits <= FLOOD_MAX_HITS
+        return hits <= bucket_limit
     except Exception as exc:
         # If Neon is temporarily unavailable, retain a local emergency limiter.
         log.warning("Persistent rate limiter unavailable; using process-local fallback: %s", _err(exc))
@@ -1217,7 +1220,7 @@ def check_flood(uid: int, bucket: str = "ai") -> bool:
         k = (int(uid), clean_bucket)
         with _ai_health_lock:
             arr = [t for t in _user_flood_hits.get(k, []) if now - t <= FLOOD_WINDOW_SEC]
-            if len(arr) >= FLOOD_MAX_HITS:
+            if len(arr) >= bucket_limit:
                 _user_flood_hits[k] = arr
                 return False
             arr.append(now)
