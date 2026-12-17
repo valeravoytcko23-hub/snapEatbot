@@ -143,8 +143,8 @@ PROXYAPI_BASE_URL = (
 # Keep text and image traffic on separate low-cost ProxyAPI models.
 # Deliberately do not inherit the legacy PROXYAPI_MODEL/PROXYAPI_MODELS values:
 # those may still point to an expensive model configured in Render.
-PROXYAPI_TEXT_MODEL = (os.getenv("PROXYAPI_TEXT_MODEL") or "inclusionai/ling-3.0-flash").strip()
-PROXYAPI_VISION_MODEL = (os.getenv("PROXYAPI_VISION_MODEL") or "inclusionai/ling-3.0-flash-vl").strip()
+PROXYAPI_TEXT_MODEL = (os.getenv("PROXYAPI_TEXT_MODEL") or "qwen/qwen3.5-flash-02-23").strip()
+PROXYAPI_VISION_MODEL = (os.getenv("PROXYAPI_VISION_MODEL") or "qwen/qwen3.5-flash-02-23").strip()
 PROXYAPI_MODELS = [PROXYAPI_TEXT_MODEL]
 
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
@@ -2358,7 +2358,7 @@ async def _call_gemini_raw_impl(
     max_tokens: int = 900,
 ) -> str:
     has_image = any("inline_data" in part for part in parts)
-    proxy_targets = _proxyapi_targets(has_image) if (PROXYAPI_PRIORITY and not AI_RELAY_PRIMARY) else []
+    proxy_targets = _proxyapi_targets(has_image) if PROXYAPI_PRIORITY else []
     relay_targets = _relay_targets()
     free_targets = _free_fallback_targets(has_image)
     has_any_fallback = bool(relay_targets or free_targets or OPENAI_API_KEY or proxy_targets or GROQ_API_KEY)
@@ -2377,7 +2377,7 @@ async def _call_gemini_raw_impl(
         try:
             relay_answer = await _call_relay_chain(
                 system_prompt, parts, temp=temp,
-                timeout_sec=min(float(timeout_sec), 15.0 if has_image else 10.0),
+                timeout_sec=min(float(timeout_sec), 16.0 if has_image else 12.0),
                 max_tokens=max_tokens
             )
             _ai_cooldowns.pop("AI Relay:primary", None)
@@ -2390,7 +2390,30 @@ async def _call_gemini_raw_impl(
             last_err = primary_err
             log.warning("AI Relay failed; cooling down primary route for 60s: %s", _err(exc))
     elif relay_targets and AI_RELAY_PRIMARY:
-        log.info("Skipping AI Relay during connection cooldown; trying fast fallback routes")
+        log.info("Skipping AI Relay during connection cooldown; trying direct ProxyAPI fallback")
+
+    # When Relay is the configured primary, keep every model call on ProxyAPI.
+    # A direct ProxyAPI request is the only fallback: do not silently spend on
+    # unrelated Gemini/Groq/OpenAI credentials or launch parallel duplicate calls.
+    if AI_RELAY_PRIMARY:
+        for _label, p_key, p_url, p_model in proxy_targets:
+            cooldown_key = f"priority:ProxyAPI:{p_model}"
+            if _is_provider_on_cooldown(cooldown_key):
+                continue
+            try:
+                async with _ai_sem:
+                    return await asyncio.wait_for(
+                        _call_openai_compatible(
+                            p_url, p_key, p_model, f"ProxyAPI direct ({p_model})",
+                            system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
+                        ),
+                        timeout=16.0 if has_image else 12.0,
+                    )
+            except Exception as exc:
+                _set_provider_cooldown(cooldown_key, 60)
+                last_err = f"ProxyAPI direct/{p_model}: {_err(exc)}"
+                log.warning("Direct ProxyAPI fallback failed (%s): %s", p_model, _err(exc))
+        raise HTTPException(502, "ИИ через ProxyAPI временно недоступен. Попробуйте ещё раз через минуту.")
 
     # Hedge the two fastest text routes. Groq GPT-OSS 20B is very fast and low-cost;
     # Gemini Flash-Lite remains the independent fallback. Only valid JSON can win.
@@ -2433,26 +2456,6 @@ async def _call_gemini_raw_impl(
         except Exception as exc:
             primary_err = primary_err or _err(exc)
             last_err = _err(exc)
-
-    # ProxyAPI remains a fallback, not a blocking first hop: its upstream has
-    # previously returned truncated responses and connection failures.
-    for _label, p_key, p_url, p_model in proxy_targets:
-        cooldown_key = f"priority:ProxyAPI:{p_model}"
-        if _is_provider_on_cooldown(cooldown_key):
-            log.info("Skipping ProxyAPI model %s during provider cooldown", p_model)
-            continue
-        try:
-            async with _ai_sem:
-                return await _call_openai_compatible(
-                    p_url, p_key, p_model, f"ProxyAPI ({p_model})",
-                    system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
-                )
-        except Exception as exc:
-            _set_provider_cooldown(cooldown_key, 60)
-            err_text = f"ProxyAPI/{p_model}: {_err(exc)}"
-            primary_err = primary_err or err_text
-            last_err = err_text
-            log.warning("ProxyAPI fallback failed (%s): %s", p_model, _err(exc))
 
     # Try remaining Gemini models only after the hedged first choice has failed.
     for model in models[1:]:
