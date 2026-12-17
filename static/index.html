@@ -3406,6 +3406,7 @@
 
     async function quickInsertItem(item, src = "manual") {
       try {
+        trackConversion("first_meal_attempt", src || "manual", "quick_add");
         invalidateWeekCache(); await api("/api/entry", {
           method: "POST",
           body: JSON.stringify({
@@ -4083,6 +4084,10 @@
               haptic("success");
               toast("Оплата прошла! Обновляем баланс…");
               [700, 1800, 3500].forEach((delay) => setTimeout(() => load().catch(() => {}), delay));
+            } else if (status === "failed") {
+              trackConversion("payment_failed", itemId, "stars");
+            } else if (status === "cancelled") {
+              trackConversion("payment_canceled", itemId, "stars");
             }
           });
         } else if (res.invoice_url) {
