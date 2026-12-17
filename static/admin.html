@@ -680,10 +680,10 @@
         pro_period_credits: num(document.getElementById("aiProCredits")?.value, 100),
         pro_daily_credits: num(document.getElementById("aiProDailyCredits")?.value, 10),
         pro_photo_limit: num(document.getElementById("aiProPhotos")?.value, 1000),
-        free_period_budget_usd: num(document.getElementById("aiFreeBudget")?.value, 0.05),
-        pro_period_budget_usd: num(document.getElementById("aiProBudget")?.value, 0.75),
-        global_monthly_budget_usd: num(document.getElementById("aiGlobalBudget")?.value, 83.33),
-        global_daily_budget_usd: num(document.getElementById("aiDailyBudget")?.value, 2.78),
+        free_period_budget_usd: num(document.getElementById("aiFreeBudget")?.value, 0.0015),
+        pro_period_budget_usd: num(document.getElementById("aiProBudget")?.value, 0.42),
+        global_monthly_budget_usd: num(document.getElementById("aiGlobalBudget")?.value, 2.25),
+        global_daily_budget_usd: num(document.getElementById("aiDailyBudget")?.value, 0.15),
         ai_user_requests_per_minute: num(document.getElementById("aiRpmLimit")?.value, 6),
         ai_global_concurrency_limit: num(document.getElementById("aiConcurrency")?.value, 8),
         ai_text_timeout_seconds: num(document.getElementById("aiTextTimeout")?.value, 30),
@@ -1253,12 +1253,12 @@
               <div class="f1"><label>Pro · фото за период</label><input id="aiProPhotos" type="number" min="0" max="10000" value="${num(cfg.pro_photo_limit, 1000)}" /></div>
             </div>
             <div class="row" style="gap:8px;margin-top:8px;">
-              <div class="f1"><label>Бюджет Free · USD / период</label><input id="aiFreeBudget" type="number" min="0" max="10000" step="0.01" value="${num(cfg.free_period_budget_usd, 0.05)}" /></div>
-              <div class="f1"><label>Бюджет Pro · USD / период</label><input id="aiProBudget" type="number" min="0" max="10000" step="0.01" value="${num(cfg.pro_period_budget_usd, 0.75)}" /></div>
-              <div class="f1"><label>Общий бюджет · USD / месяц</label><input id="aiGlobalBudget" type="number" min="0" max="1000000" step="0.01" value="${num(cfg.global_monthly_budget_usd, 83.33)}" /></div>
+              <div class="f1"><label>Бюджет Free · USD / период</label><input id="aiFreeBudget" type="number" min="0" max="10000" step="0.01" value="${num(cfg.free_period_budget_usd, 0.0015)}" /></div>
+              <div class="f1"><label>Бюджет Pro · USD / период</label><input id="aiProBudget" type="number" min="0" max="10000" step="0.01" value="${num(cfg.pro_period_budget_usd, 0.42)}" /></div>
+              <div class="f1"><label>Общий бюджет · USD / месяц</label><input id="aiGlobalBudget" type="number" min="0" max="1000000" step="0.01" value="${num(cfg.global_monthly_budget_usd, 2.25)}" /></div>
             </div>
             <div class="row" style="gap:8px;margin-top:8px;">
-              <div class="f1"><label>Общий бюджет · USD / день</label><input id="aiDailyBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.global_daily_budget_usd, 2.78)}" /></div>
+              <div class="f1"><label>Общий бюджет · USD / день</label><input id="aiDailyBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.global_daily_budget_usd, 0.15)}" /></div>
             </div>
             <div class="row" style="gap:8px;margin-top:8px;">
               <div class="f1"><label>Запросов на пользователя / минуту</label><input id="aiRpmLimit" type="number" min="1" max="600" value="${num(cfg.ai_user_requests_per_minute, 6)}" /></div>
