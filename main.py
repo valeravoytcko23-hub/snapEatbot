@@ -8414,17 +8414,23 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "SELECT COUNT(*) AS calls, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, "
         "COALESCE(SUM(completion_tokens),0) AS completion_tokens, COALESCE(SUM(total_tokens),0) AS total_tokens, "
         "COALESCE(AVG(duration_ms),0) AS avg_ms, COUNT(*) FILTER (WHERE success=0) AS errors, "
-        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd, COUNT(DISTINCT uid) FILTER (WHERE uid > 0) AS ai_users "
+        "COALESCE(SUM(estimated_cost_usd) FILTER (WHERE cost_source='proxyapi_qwen_configured_rates'),0) AS estimated_cost_usd, "
+        "COUNT(*) FILTER (WHERE cost_source <> 'proxyapi_qwen_configured_rates') AS unpriced_calls, "
+        "COUNT(*) FILTER (WHERE cost_source='proxyapi_qwen_configured_rates') AS priced_calls, "
+        "COUNT(DISTINCT uid) FILTER (WHERE uid > 0) AS ai_users "
         "FROM ai_usage WHERE ts>=?", (now - 30 * 86400,)
     )
     today = await arun(
         "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
-        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
+        "COALESCE(SUM(estimated_cost_usd) FILTER (WHERE cost_source='proxyapi_qwen_configured_rates'),0) AS estimated_cost_usd, "
+        "COUNT(*) FILTER (WHERE cost_source <> 'proxyapi_qwen_configured_rates') AS unpriced_calls "
         "FROM ai_usage WHERE ts>=?", (now - (now % 86400),)
     )
     by_task = await arun(
         "SELECT task, provider, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
-        "COALESCE(AVG(duration_ms),0) AS avg_ms, COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms, "
+        "COALESCE(SUM(estimated_cost_usd) FILTER (WHERE cost_source='proxyapi_qwen_configured_rates'),0) AS estimated_cost_usd, "
+        "COUNT(*) FILTER (WHERE cost_source <> 'proxyapi_qwen_configured_rates') AS unpriced_calls "
         "FROM ai_usage WHERE ts>=? GROUP BY task, provider ORDER BY tokens DESC LIMIT 12",
         (now - 30 * 86400,)
     )
@@ -8498,6 +8504,9 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "total_tokens_30d": total_tokens_30d,
         "avg_ms_30d": round(float(rows[0]["avg_ms"] or 0)),
         "errors_30d": errors_30d,
+        "priced_calls_30d": int(rows[0]["priced_calls"] or 0),
+        "unpriced_calls_30d": int(rows[0]["unpriced_calls"] or 0),
+        "unpriced_calls_today": int(today[0]["unpriced_calls"] or 0),
         "calls_today": int(today[0]["calls"] or 0),
         "tokens_today": int(today[0]["tokens"] or 0),
         "estimated_cost_today_usd": round(float(today[0]["estimated_cost_usd"] or 0), 6),
@@ -8518,12 +8527,13 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
             float(rows[0]["estimated_cost_usd"] or 0) /
             max(1, int(rows[0]["ai_users"] or 0)), 6
         ),
-        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0)), "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6)} for x in by_task],
+        "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0)), "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6), "unpriced_calls": int(x["unpriced_calls"] or 0)} for x in by_task],
     }
     top_users = await arun(
         "SELECT a.uid,COALESCE(u.username,'') AS username,COUNT(*) AS calls,"
         "COALESCE(SUM(a.total_tokens),0) AS tokens,COALESCE(AVG(a.duration_ms),0) AS avg_ms,"
-        "COALESCE(SUM(a.estimated_cost_usd),0) AS estimated_cost_usd,"
+        "COALESCE(SUM(a.estimated_cost_usd) FILTER (WHERE a.cost_source='proxyapi_qwen_configured_rates'),0) AS estimated_cost_usd,"
+        "COUNT(*) FILTER (WHERE a.cost_source <> 'proxyapi_qwen_configured_rates') AS unpriced_calls,"
         "COUNT(*) FILTER (WHERE a.success=0) AS errors "
         "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
         "WHERE a.ts>=? AND a.uid>0 GROUP BY a.uid,u.username ORDER BY estimated_cost_usd DESC,calls DESC LIMIT 10",
@@ -8531,7 +8541,9 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
     )
     recent_activity = await arun(
         "SELECT a.ts,COALESCE(u.username,'') AS username,a.task,a.provider,a.model,a.duration_ms,"
-        "a.success,a.total_tokens,a.estimated_cost_usd "
+        "a.success,a.total_tokens,"
+        "CASE WHEN a.cost_source='proxyapi_qwen_configured_rates' THEN a.estimated_cost_usd ELSE 0 END AS estimated_cost_usd,"
+        "a.cost_source "
         "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
         "WHERE a.ts>=? ORDER BY a.ts DESC LIMIT 20",
         (now - 7 * 86400,),
@@ -8541,6 +8553,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0),
         "avg_ms": round(float(x["avg_ms"] or 0)),
         "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6),
+        "unpriced_calls": int(x["unpriced_calls"] or 0),
         "errors": int(x["errors"] or 0),
     } for x in top_users]
     result["recent_activity"] = [{
@@ -8549,6 +8562,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "duration_ms": int(x["duration_ms"] or 0), "success": bool(x["success"]),
         "total_tokens": int(x["total_tokens"] or 0),
         "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6),
+        "cost_source": str(x.get("cost_source") or "unpriced"),
     } for x in recent_activity]
     _ai_usage_admin_cache = (now, result)
     return result
@@ -9043,13 +9057,16 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
     )
     ai_usage_rows = await arun(
         "SELECT task, COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
-        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd, COALESCE(AVG(duration_ms),0) AS avg_ms "
+        "COALESCE(SUM(estimated_cost_usd) FILTER (WHERE cost_source='proxyapi_qwen_configured_rates'),0) AS estimated_cost_usd, "
+        "COUNT(*) FILTER (WHERE cost_source <> 'proxyapi_qwen_configured_rates') AS unpriced_calls, "
+        "COALESCE(AVG(duration_ms),0) AS avg_ms "
         "FROM ai_usage WHERE uid=? GROUP BY task ORDER BY tokens DESC",
         (uid,),
     )
     ai_usage_total = await arun(
         "SELECT COUNT(*) AS calls, COALESCE(SUM(total_tokens),0) AS tokens, "
-        "COALESCE(SUM(estimated_cost_usd),0) AS estimated_cost_usd FROM ai_usage WHERE uid=?",
+        "COALESCE(SUM(estimated_cost_usd) FILTER (WHERE cost_source='proxyapi_qwen_configured_rates'),0) AS estimated_cost_usd, "
+        "COUNT(*) FILTER (WHERE cost_source <> 'proxyapi_qwen_configured_rates') AS unpriced_calls FROM ai_usage WHERE uid=?",
         (uid,),
     )
     last_ai = await arun(
