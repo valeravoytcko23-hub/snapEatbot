@@ -3397,6 +3397,8 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_override = int(user.get("ai_daily_credit_limit_override") if user.get("ai_daily_credit_limit_override") is not None else -1)
             if is_pro and daily_override >= 0:
                 daily_credit_limit = daily_override
+            elif not is_pro and daily_override >= 0:
+                daily_operations_limit = daily_override
             photo_limit = _get_admin_int_setting("pro_photo_limit", 1000) if is_pro else _get_admin_int_setting("free_photo_limit", FREE_MONTHLY_PHOTO_OPERATIONS)
             photo_override = int(user.get("ai_photo_limit_override") if user.get("ai_photo_limit_override") is not None else -1)
             if photo_override >= 0:
@@ -3420,11 +3422,11 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_used = int(period.get("daily_credits_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             daily_ops = int(period.get("daily_operations_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             photo_ops = int(period.get("photo_operations_used") or 0)
-            if not is_pro and daily_operations_limit > 0 and daily_ops >= daily_operations_limit:
+            if not is_pro and daily_ops >= daily_operations_limit:
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
-            if is_pro and daily_credit_limit > 0 and daily_used + credits > daily_credit_limit:
+            if is_pro and daily_used + credits > daily_credit_limit:
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
-            if feature in ("food_photo", "food_label") and photo_limit > 0 and photo_ops >= photo_limit:
+            if feature in ("food_photo", "food_label") and photo_ops >= photo_limit:
                 return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
             remaining = max(0, int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0))
             source = "ticket" if not charge_credits else "period"
