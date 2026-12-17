@@ -689,6 +689,7 @@
         pro_period_spend_usd: num(document.getElementById("aiProBudget")?.value, 0.75),
         trial_period_spend_usd: num(document.getElementById("aiTrialBudget")?.value, 0.15),
         global_monthly_spend_usd: num(document.getElementById("aiGlobalBudget")?.value, 83.33),
+        global_daily_spend_usd: num(document.getElementById("aiGlobalDailyBudget")?.value, 3),
         ai_user_requests_per_minute: num(document.getElementById("aiUserRpm")?.value, 8),
         ai_global_requests_per_minute: num(document.getElementById("aiGlobalRpm")?.value, 120),
         ai_max_concurrent: num(document.getElementById("aiMaxConcurrent")?.value, 4),
@@ -1235,6 +1236,7 @@
               <div class="f1"><label>Free / период</label><input id="aiFreeBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.free_period_spend_usd,0.05)}" /></div>
               <div class="f1"><label>Pro / период</label><input id="aiProBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.pro_period_spend_usd,0.75)}" /></div>
               <div class="f1"><label>Пробный Pro / 3 дня</label><input id="aiTrialBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.trial_period_spend_usd,0.15)}" /></div>
+              <div class="f1"><label>Общий бюджет / день</label><input id="aiGlobalDailyBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.global_daily_spend_usd,3)}" /></div>
               <div class="f1"><label>Общий бюджет / месяц</label><input id="aiGlobalBudget" type="number" min="0" max="1000000" step="0.01" value="${num(cfg.global_monthly_spend_usd,83.33)}" /></div>
             </div>
             <h3 class="h3" style="margin-top:14px;">Защита от перегрузки</h3>
@@ -1276,9 +1278,10 @@
                 <span class="pill">Активных периодов: ${num(AI_USAGE.weighted_credit_periods)}</span>
               </div>
               <div class="row-tight" style="margin-top:8px;">
-                <span class="pill gold">Общий бюджет: ${num(AI_USAGE.global_budget_limit_usd).toFixed(2)}</span>
-                <span class="pill">Резерв: ${num(AI_USAGE.global_budget_reserved_usd).toFixed(4)}</span>
-                <span class="pill">Зарезервировано/учтено: ${num(AI_USAGE.global_budget_charged_usd).toFixed(4)}</span>
+                <span class="pill gold">Дневной бюджет: ${num(AI_USAGE.global_daily_budget_limit_usd).toFixed(2)}</span>
+                <span class="pill">День: ${num(AI_USAGE.global_daily_budget_reserved_usd).toFixed(4)} резерв / ${num(AI_USAGE.global_daily_budget_charged_usd).toFixed(4)} факт</span>
+                <span class="pill gold">Месячный бюджет: ${num(AI_USAGE.global_budget_limit_usd).toFixed(2)}</span>
+                <span class="pill">Месяц: ${num(AI_USAGE.global_budget_reserved_usd).toFixed(4)} резерв / ${num(AI_USAGE.global_budget_charged_usd).toFixed(4)} факт</span>
               </div>
               <div class="sub" style="margin-top:6px;">Суммы выше — консервативный внутренний бюджетный учёт по кредитам, а не подтверждённая сумма счёта AI-провайдера. Фактические тарифы провайдера и расходы должны сверяться отдельно.</div>
               ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз. · ${num(x.estimated_cost_usd).toFixed(4)}</b></div>`).join("")}
