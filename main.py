@@ -2111,7 +2111,8 @@ def _relay_targets() -> list[tuple[str, str, str, str]]:
 
 
 def _proxyapi_targets(has_image: bool = False) -> list[tuple[str, str, str, str]]:
-    model = PROXYAPI_VISION_MODEL if has_image else PROXYAPI_TEXT_MODEL
+    # Keep the emergency direct route on the same approved low-cost model as Relay.
+    model = "qwen/qwen3.5-flash-02-23"
     if not (PROXYAPI_API_KEY and PROXYAPI_BASE_URL and model):
         return []
     return [("ProxyAPI", PROXYAPI_API_KEY, PROXYAPI_BASE_URL, model)]
