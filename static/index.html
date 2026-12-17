@@ -3929,6 +3929,7 @@
         const item = res.item;
         if (!item) throw new Error("Продукт не найден");
         const g = Math.max(1, num(item.grams, 100));
+        if (!AI_PREVIEW.length) AI_PREVIEW_SRC = "barcode";
         const added = appendAiPreview([{ ...item, _selected: true, _confidence: 1, _base100: {
           kcal: num(item.kcal) * 100 / g, p: num(item.p) * 100 / g,
           f: num(item.f) * 100 / g, c: num(item.c) * 100 / g
