@@ -2124,6 +2124,7 @@
 
     function openTariffsSheet() {
       trackConversion("paywall_impression", "sub_30d", "tariffs");
+      trackConversion("paywall_view", "sub_30d", "tariffs");
       const items = (S && S.catalog) || [];
       const ykReady = Boolean(S && S.yookassa_configured);
       const ai = (S && S.ai) || {};
@@ -2185,9 +2186,9 @@
         </div>
     
         <section class="premium-hero">
-          <div class="premium-kicker">👑 ТВОЙ ПЕРСОНАЛЬНЫЙ ПЛАН НА РЕЗУЛЬТАТ</div>
-          <h2 class="premium-title">Больше ясности. Больше контроля. Больше пользы.</h2>
-          <div class="premium-copy">Расширь возможности дневника: 100 взвешенных AI-кредитов на 30 дней, персональная аналитика, AI-рационы и умные замены блюд.</div>
+          <div class="premium-kicker">👑 СЭКОНОМЬ ВРЕМЯ НА КАЖДОМ ПРИЁМЕ ПИЩИ</div>
+          <h2 class="premium-title">Меньше ручного ввода. Больше результата.</h2>
+          <div class="premium-copy">Распознавай еду по фото и тексту, собирай меню на 7 дней и получай умные замены под свою цель. В PRO — 100 взвешенных AI-кредитов на 30 дней и до 10 в сутки.</div>
           <div class="premium-price-line">
             <span class="premium-price">${priceLine}</span>
             <span class="premium-price-period">за 30 дней</span>
@@ -2202,7 +2203,7 @@
     
         <div class="premium-included">
           <span class="premium-included-mark">✓</span>
-          <div><b>Всё важное остаётся бесплатным.</b><br>Дневник питания, ручное добавление еды, базовая статистика, достижения и напоминания доступны всем. Pro расширяет возможности — не отнимает привычные функции.</div>
+          <div><b>PRO берёт рутину на себя.</b><br>Меньше ручного поиска и подсчёта: недельное меню, умные замены и персональные инсайты собираются внутри SnapEat. Оплата на 30 дней, без автопродления.</div>
         </div>
     
         <section class="premium-compare">
@@ -2225,6 +2226,7 @@
             ${extraHtml}
           </section>
         ` : ""}
+        <p class="premium-footnote">Бесплатно остаются: Дневник питания, ручное добавление еды, базовая статистика, достижения и напоминания. PRO добавляет автоматизацию, AI-рационы и расширенную аналитику.</p>
         <p class="premium-footnote">Подписка действует 30 дней с момента оплаты. Автоматического списания и продления нет — продлевается вручную. Оплата через Telegram Stars или, если доступно, банковской картой / СБП.</p>
       `);
     }
@@ -2604,6 +2606,19 @@
           `;
         }).join("");
 
+        const emptyDiaryCta = entries.length === 0 ? `
+          <div class="card-emerald" style="margin-bottom:12px;">
+            <div class="row" style="align-items:center;gap:12px;">
+              <div class="f1">
+                <h3 class="title" style="font-size:16px;margin:0 0 5px;">Добавь первый приём пищи</h3>
+                <p class="sub" style="margin:0;">Фото, текст, штрихкод или ручной ввод — выбери самый удобный способ.</p>
+              </div>
+              <span style="font-size:28px;">🍽️</span>
+            </div>
+            <button class="btn" style="margin-top:12px;width:100%;" onclick="quickAddToMeal(SELECTED_MEAL)">✨ Добавить еду</button>
+          </div>
+        ` : "";
+
         const weekBarsHtml = WEEK_DATA && Array.isArray(WEEK_DATA.days) ? `
           <div class="card">
             <div class="row">
@@ -2627,7 +2642,7 @@
           </div>
         ` : "";
 
-        app.innerHTML = headerCard + `
+        app.innerHTML = headerCard + emptyDiaryCta + `
           <div class="card-emerald today-progress-card">
             <div class="row" style="margin-bottom:6px;"><div><div class="progress-heading">Твой прогресс сегодня</div><div class="progress-sub">Маленькие шаги складываются в результат</div></div>
               <span style="font-size:11px;font-weight:750;color:var(--muted);">${SELECTED_DAY === localIsoDate(0) ? "СЕГОДНЯ" : SELECTED_DAY}</span>
@@ -3405,6 +3420,7 @@
 
     async function quickInsertItem(item, src = "manual") {
       try {
+        trackConversion("first_meal_attempt", src || "manual", "quick_add");
         invalidateWeekCache(); await api("/api/entry", {
           method: "POST",
           body: JSON.stringify({
@@ -3534,6 +3550,7 @@
         items.push({ name, grams, kcal, p, f, c });
       }
       if (!items.length) return toast("Добавьте хотя бы одно блюдо");
+      trackConversion("first_meal_attempt", "manual", "manual");
       try {
         await api("/api/entry", {
           method: "POST",
@@ -3635,7 +3652,9 @@
         btn.textContent = "⏳ Подключаем ИИ…";
       }
       try {
+        const aiStartedAt = Date.now();
         trackConversion("ai_started", file ? "photo" : "text", "food_log");
+        trackConversion("first_meal_attempt", file ? "photo" : "text", "ai");
         setStatus("Связываемся с ИИ. Первый запуск после простоя может занять немного больше времени…");
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
@@ -3662,6 +3681,8 @@
             throw err;
           }
         }
+        const aiElapsedMs = Date.now() - aiStartedAt;
+        if (aiElapsedMs >= 4000) trackConversion("ai_slow", String(aiElapsedMs), file ? "photo" : "text");
         AI_PREVIEW = (Array.isArray(res && res.items) ? res.items : []).map(item => {
           const g = Math.max(1, num(item.grams, 100));
           return {
@@ -3694,6 +3715,7 @@
           toast("Запрос уже обрабатывается");
         } else {
           trackConversion("ai_failed", String(Number(e && e.status) || "network"), "food_log");
+          trackConversion("ai_error", String(Number(e && e.status) || "network"), "ai");
           setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
           toast("ИИ временно недоступен. Попробуйте ещё раз.");
         }
@@ -3873,6 +3895,7 @@
     async function lookupBarcode() {
       const code = (document.getElementById("barcodeInput")?.value || "").replace(/\D/g, "");
       if (code.length < 8 || code.length > 14) return toast("Введите штрихкод длиной 8–14 цифр");
+      trackConversion("first_meal_attempt", "barcode", "barcode");
       try {
         toast("Ищу продукт в базе...");
         const res = await api("/api/barcode/" + encodeURIComponent(code));
@@ -4047,6 +4070,7 @@
     async function addPlanMeal(meal, items) {
       if (!Array.isArray(items) || !items.length) return;
       try {
+        trackConversion("first_meal_attempt", "mealplan", "mealplan");
         invalidateWeekCache(); await api("/api/entry", {
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, meal, src: "mealplan", items })
@@ -4062,6 +4086,7 @@
 
     async function buyStars(itemId) {
       trackConversion("tariff_click", itemId, "stars");
+      trackConversion("payment_click", itemId, "stars");
       trackConversion("checkout_started", itemId, "stars");
       try {
         const res = await api("/api/billing/create-invoice", {
@@ -4076,12 +4101,17 @@
               haptic("success");
               toast("Оплата прошла! Обновляем баланс…");
               [700, 1800, 3500].forEach((delay) => setTimeout(() => load().catch(() => {}), delay));
+            } else if (status === "failed") {
+              trackConversion("payment_failed", itemId, "stars");
+            } else if (status === "cancelled") {
+              trackConversion("payment_canceled", itemId, "stars");
             }
           });
         } else if (res.invoice_url) {
           window.open(res.invoice_url, "_blank");
         }
       } catch (e) {
+        trackConversion("payment_failed", itemId, "stars");
         toast(e.message);
       }
     }
@@ -4148,6 +4178,8 @@
             toast("Оплата зачислена! Обновляем баланс…");
             load().catch(() => {});
           } else if (["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(state)) {
+            if (state === "failed") trackConversion("payment_failed", item.item_id || "", item.payment_method || "yookassa");
+            else if (state === "canceled") trackConversion("payment_canceled", item.item_id || "", item.payment_method || "yookassa");
             clearPendingYkCheckout(lockKey, item);
           }
         } catch (_) {}
@@ -4214,6 +4246,7 @@
 
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
       trackConversion("tariff_click", itemId, paymentMethod);
+      trackConversion("payment_click", itemId, paymentMethod);
       const lockKey = `${itemId}:${paymentMethod}`;
       const requestStorageKey = `snapeat_yk_request:${itemId}:${paymentMethod}`;
       if (YK_CHECKOUT_LOCKS.has(lockKey)) return;
@@ -4257,12 +4290,13 @@
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
                 if (st && st.credited) { clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); }
+                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { const finalStatus = String(st.status || "").toLowerCase(); if (finalStatus === "failed") trackConversion("payment_failed", itemId, paymentMethod); else if (finalStatus === "canceled") trackConversion("payment_canceled", itemId, paymentMethod); clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); }
               })
               .catch(() => {});
           }, delay);
         });
       } catch (e) {
+        trackConversion("payment_failed", itemId, paymentMethod);
         if (Number(e && e.status) === 409) {
           try { localStorage.removeItem(requestStorageKey); } catch (_) {}
         }
@@ -4357,7 +4391,10 @@
             use_ai_tuning: false
           })
         });
-        if (wasNew) trackConversion("profile_completed", "", "onboarding");
+        if (wasNew) {
+          trackConversion("profile_completed", "", "onboarding");
+          trackConversion("onboarding_complete", "", "onboarding");
+        }
         haptic("success");
         toast("Норма КБЖУ рассчитана!");
         await load();
@@ -4402,7 +4439,10 @@
             use_ai_tuning: false
           })
         });
-        if (wasNew) trackConversion("profile_completed", "", "profile");
+        if (wasNew) {
+          trackConversion("profile_completed", "", "profile");
+          trackConversion("onboarding_complete", "", "profile");
+        }
         haptic("success");
         toast("Норма КБЖУ рассчитана и сохранена");
         SHOW_FULL_PROFILE_FORM = false;

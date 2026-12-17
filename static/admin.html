@@ -786,14 +786,15 @@
               </div>
             </div>
             ${RETENTION_DATA ? (
-              '<div class="sub" style="margin-top:6px;">Когорта — первый запуск Mini App. D1: возврат через 24–48 ч. D7: через 7–8 дней. Повторная запись: еда минимум в 2 разные UTC-даты за первую неделю.</div>' +
+              '<div class="sub" style="margin-top:6px;">Когорта — первый запуск Mini App. D1: возврат через 24–48 ч. D3: через 72–96 ч. D7: через 7–8 дней. Повторная запись: еда минимум в 2 разные UTC-даты за первую неделю.</div>' +
               '<div class="kpi-grid" style="margin-top:10px;">' +
                 '<div class="kpi-box"><div class="kpi-lbl">D1 retention</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.d1 == null ? "—" : num(RETENTION_DATA.rates_percent.d1) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.d1_users) + ' / ' + num(RETENTION_DATA.totals?.d1_eligible) + ' зрелых пользователей</div></div>' +
+                '<div class="kpi-box"><div class="kpi-lbl">D3 retention</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.d3 == null ? "—" : num(RETENTION_DATA.rates_percent.d3) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.d3_users) + ' / ' + num(RETENTION_DATA.totals?.d3_eligible) + ' зрелых пользователей</div></div>' +
                 '<div class="kpi-box"><div class="kpi-lbl">D7 retention</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.d7 == null ? "—" : num(RETENTION_DATA.rates_percent.d7) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.d7_users) + ' / ' + num(RETENTION_DATA.totals?.d7_eligible) + ' зрелых пользователей</div></div>' +
                 '<div class="kpi-box"><div class="kpi-lbl">Повторные записи</div><div class="kpi-val">' + (RETENTION_DATA.rates_percent?.repeat_logging == null ? "—" : num(RETENTION_DATA.rates_percent.repeat_logging) + "%") + '</div><div class="kpi-sub">' + num(RETENTION_DATA.totals?.repeat_loggers) + ' / ' + num(RETENTION_DATA.totals?.repeat_eligible) + ' зрелых пользователей</div></div>' +
               '</div>' +
               ((RETENTION_DATA.cohorts || []).length ? (RETENTION_DATA.cohorts || []).map(function(c) {
-                return '<div class="item-row"><div class="row"><b>' + esc(c.cohort_date) + '</b><span class="sub">' + num(c.app_open_users) + ' первых запусков</span></div><div class="sub">D1: ' + num(c.d1_users) + ' / ' + num(c.d1_eligible) + ' · D7: ' + num(c.d7_users) + ' / ' + num(c.d7_eligible) + ' · Повтор: ' + num(c.repeat_loggers) + ' / ' + num(c.repeat_eligible) + '</div></div>';
+                return '<div class="item-row"><div class="row"><b>' + esc(c.cohort_date) + '</b><span class="sub">' + num(c.app_open_users) + ' первых запусков</span></div><div class="sub">D1: ' + num(c.d1_users) + ' / ' + num(c.d1_eligible) + ' · D3: ' + num(c.d3_users) + ' / ' + num(c.d3_eligible) + ' · D7: ' + num(c.d7_users) + ' / ' + num(c.d7_eligible) + ' · Повтор: ' + num(c.repeat_loggers) + ' / ' + num(c.repeat_eligible) + '</div></div>';
               }).join("") : '<p class="sub">Когорт пока нет.</p>') +
               '<div class="sub" style="margin-top:6px;">Незрелые когорты исключены из знаменателя. Для периода 7 дней D7 может быть недоступен — это нормально.</div>'
             ) : (RETENTION_ERROR ? '<p class="sub">Не удалось загрузить retention: ' + esc(RETENTION_ERROR) + '</p>' : '<p class="sub">Загрузка когорт...</p>')}
