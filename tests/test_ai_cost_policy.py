@@ -1,13 +1,14 @@
 import unittest
 from decimal import Decimal
 from datetime import datetime, timezone
-from ai_billing import FREE_MONTHLY_CREDITS, PRO_PERIOD_CREDITS, PRO_DAILY_CREDITS, PRO_PERIOD_SPEND_USD, GLOBAL_MONTHLY_SPEND_USD, estimate_cost_usd, food_feature, mealplan_uses_ai, operation_credits, rolling_period
+from ai_billing import FREE_MONTHLY_CREDITS, PRO_PERIOD_CREDITS, PRO_DAILY_CREDITS, FREE_MONTHLY_SPEND_USD, PRO_PERIOD_SPEND_USD, GLOBAL_MONTHLY_SPEND_USD, estimate_cost_usd, food_feature, mealplan_uses_ai, operation_credits, rolling_period
 
 class WeightedCreditPolicyTests(unittest.TestCase):
  def test_allowances(self):
   self.assertEqual(FREE_MONTHLY_CREDITS,5); self.assertEqual(PRO_PERIOD_CREDITS,100); self.assertEqual(PRO_DAILY_CREDITS,10)
  def test_spend_limits_fit_five_pro_subscribers_under_200_rub(self):
-  self.assertEqual(PRO_PERIOD_SPEND_USD, Decimal("0.45"))
+  self.assertEqual(FREE_MONTHLY_SPEND_USD, Decimal("0.0015"))
+  self.assertEqual(PRO_PERIOD_SPEND_USD, Decimal("0.42"))
   self.assertEqual(GLOBAL_MONTHLY_SPEND_USD, Decimal("2.25"))
  def test_costs(self):
   self.assertEqual(operation_credits("food_text"),1); self.assertEqual(operation_credits("food_voice"),2); self.assertEqual(operation_credits("food_photo"),2)
