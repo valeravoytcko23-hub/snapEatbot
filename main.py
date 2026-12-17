@@ -296,6 +296,7 @@ _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
 _ADMIN_RUNTIME_SETTINGS = {}
 _current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
+_skip_auth_block_check = ContextVar("snapeat_skip_auth_block_check", default=False)
 _current_ai_request_id = ContextVar("snapeat_ai_request_id", default="")
 _current_ai_feature = ContextVar("snapeat_ai_feature", default="unknown")
 _current_ai_tier = ContextVar("snapeat_ai_tier", default="unknown")
@@ -1389,9 +1390,13 @@ def auth(init: str) -> dict:
         user_data = json.loads(data["user"])
         user_id = int(user_data.get("id") or 0)
         if user_id:
-            blocked_rows = run("SELECT is_blocked FROM users WHERE id=? LIMIT 1", (user_id,))
-            if blocked_rows and int(blocked_rows[0].get("is_blocked") or 0) == 1:
-                raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+            # The AI endpoint skips this duplicate lookup only while its user row
+            # is being loaded immediately afterwards; every other route keeps the
+            # original early block check.
+            if not _skip_auth_block_check.get():
+                blocked_rows = run("SELECT is_blocked FROM users WHERE id=? LIMIT 1", (user_id,))
+                if blocked_rows and int(blocked_rows[0].get("is_blocked") or 0) == 1:
+                    raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
             _current_ai_uid.set(user_id)
         return user_data
     except HTTPException:
@@ -6695,8 +6700,20 @@ def _fail_ai_request_and_refund(uid: int, request_id: str, terminal: bool = Fals
 @app.post("/api/ai")
 async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(default="")):
     pipeline_started = time.monotonic()
-    tu = auth(x_init_data or init_data)
+    auth_started = time.monotonic()
+    # get_user() below loads the same user row and checks the blocked flag,
+    # avoiding the duplicate SELECT currently performed by auth() for this route.
+    skip_block_token = _skip_auth_block_check.set(True)
+    try:
+        tu = auth(x_init_data or init_data)
+    finally:
+        _skip_auth_block_check.reset(skip_block_token)
+    log.info("AI timing stage=auth_verify elapsed_ms=%s", int((time.monotonic() - auth_started) * 1000))
+    user_started = time.monotonic()
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if int(u.get("is_blocked") or 0) == 1:
+        raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
+    log.info("AI timing stage=user_load elapsed_ms=%s", int((time.monotonic() - user_started) * 1000))
     log.info("AI timing stage=auth_user elapsed_ms=%s", int((time.monotonic() - pipeline_started) * 1000))
     if not check_flood(tu["id"], "ai"):
         raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
@@ -6713,6 +6730,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     # Compatibility with already-open Mini App sessions running an older frontend.
     if not request_id:
         request_id = uuid.uuid4().hex
+    claim_started = time.monotonic()
     claim, cached_response, source, period_month = await asyncio.to_thread(
         _claim_ai_request_with_quota,
         u["id"],
@@ -6721,6 +6739,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
         _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
     )
+    log.info("AI timing stage=request_claim elapsed_ms=%s", int((time.monotonic() - claim_started) * 1000))
     if claim == "completed" and cached_response is not None:
         return cached_response
     if claim == "processing":
@@ -6735,7 +6754,9 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     if claim != "claimed" or not source:
         raise HTTPException(503, "Не удалось безопасно зарезервировать AI-запрос. Повторите попытку.")
     feature = food_feature(r.text, r.image, r.label_mode)
+    reserve_started = time.monotonic()
     billing = await asyncio.to_thread(_reserve_weighted_ai_credits, int(u["id"]), request_id, feature)
+    log.info("AI timing stage=credit_reservation elapsed_ms=%s", int((time.monotonic() - reserve_started) * 1000))
     if not billing.get("ok"):
         await asyncio.to_thread(_fail_ai_request_and_refund, u["id"], request_id, True)
         raise HTTPException(_weighted_billing_status(billing), _weighted_billing_message(billing, "Лимит AI-кредитов исчерпан или достигнут дневной бюджет. Продолжайте вести дневник вручную или оформите PRO."))
