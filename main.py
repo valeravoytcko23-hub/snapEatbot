@@ -1880,11 +1880,24 @@ async def _record_ai_usage(task: str, model: str, usage: dict | None, duration_m
     completion_tokens = max(0, int(usage.get("completion_tokens") or 0))
     input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
     output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
-    estimated_cost = (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
     request_id = str(_current_ai_request_id.get() or "")[:64]
     feature = str(_current_ai_feature.get() or "unknown")[:48]
     tier = str(_current_ai_tier.get() or "unknown")[:16]
-    cost_source = "configured_rates" if input_rate > 0 and output_rate > 0 else "unpriced"
+    # The configured rates are specifically for direct ProxyAPI Qwen Flash.
+    # Relay, Gemini, Groq, OpenRouter and other routes must not inherit them:
+    # without provider-specific prices, settlement uses the conservative reserve.
+    priced_models = {str(PROXYAPI_TEXT_MODEL or "").strip().lower(),
+                     str(PROXYAPI_VISION_MODEL or "").strip().lower()}
+    model_key = str(model or "").strip().lower()
+    provider_key = str(provider or "").strip().lower()
+    has_token_usage = prompt_tokens > 0 or completion_tokens > 0
+    is_priced_route = provider_key.startswith("proxyapi direct") and model_key in priced_models
+    is_priced = bool(has_token_usage and is_priced_route and input_rate > 0 and output_rate > 0)
+    estimated_cost = (
+        (prompt_tokens * input_rate + completion_tokens * output_rate) / 1_000_000
+        if is_priced else 0.0
+    )
+    cost_source = "proxyapi_qwen_configured_rates" if is_priced else "unpriced"
     values = (
         int(time.time()), str(task or "other")[:24], str(provider or "AI")[:40], str(model or "")[:120],
         prompt_tokens, completion_tokens, max(0, int(usage.get("total_tokens") or 0)),
@@ -3455,11 +3468,15 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
             ), (event_id,)).fetchone()
             if existing:
-                try:
-                    meta = json.loads(existing.get("metadata_json") or "{}")
-                except Exception:
-                    meta = {}
-                return {"ok": True, "duplicate": True, **meta}
+                # A reservation key is single-use. Returning ok=True here could
+                # authorize a second provider call without a second credit debit.
+                finalized = cur.execute(_pg_sql(
+                    "SELECT event_id FROM ai_credit_ledger WHERE event_id IN (?,?) LIMIT 1"
+                ), (f"release:{int(uid)}:{request_id}"[:180],
+                    f"settle:{int(uid)}:{request_id}"[:180])).fetchone()
+                if finalized:
+                    return {"ok": False, "reason": "request_already_finalized"}
+                return {"ok": False, "reason": "request_already_reserved"}
             rpm_limit = _get_admin_int_setting("ai_user_requests_per_minute", 6)
             if rpm_limit > 0:
                 cur.execute(_pg_sql("SELECT COUNT(*) AS cnt FROM ai_usage WHERE uid=? AND ts>=?"),
