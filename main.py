@@ -319,6 +319,8 @@ _ADMIN_SETTING_DEFAULTS = {
     "global_daily_budget_usd": 2.78,
     "ai_user_requests_per_minute": 6,
     "ai_global_concurrency_limit": 8,
+    "ai_text_timeout_seconds": 30,
+    "ai_vision_timeout_seconds": 45,
     "input_cost_usd_per_1m": 0.0,
     "output_cost_usd_per_1m": 0.0,
     "text_model": AI_RELAY_TEXT_MODEL,
@@ -2504,7 +2506,8 @@ async def _call_gemini_raw(
         raise HTTPException(503, "Распознавание изображений временно отключено.")
     # One end-to-end budget for the complete provider chain (including fallbacks).
     has_image = any("inline_data" in part for part in parts)
-    budget = min(max(float(timeout_sec), 1.0), 45.0 if has_image else 30.0)
+    configured_timeout = _get_admin_int_setting("ai_vision_timeout_seconds", 45) if has_image else _get_admin_int_setting("ai_text_timeout_seconds", 30)
+    budget = min(max(float(configured_timeout), 1.0), 45.0 if has_image else 30.0)
     try:
         return await asyncio.wait_for(
             _call_gemini_raw_impl(
@@ -8916,6 +8919,8 @@ class AdminAISettingsReq(BaseModel):
     global_daily_budget_usd: float = Field(2.78, ge=0, le=100000)
     ai_user_requests_per_minute: int = Field(6, ge=1, le=600)
     ai_global_concurrency_limit: int = Field(8, ge=1, le=100)
+    ai_text_timeout_seconds: int = Field(30, ge=1, le=30)
+    ai_vision_timeout_seconds: int = Field(45, ge=1, le=45)
     ai_enabled: bool = True
     vision_enabled: bool = True
     mealplan_ai_enabled: bool = True
@@ -8944,6 +8949,8 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "global_daily_budget_usd": _get_admin_float_setting("global_daily_budget_usd", 2.78),
         "ai_user_requests_per_minute": _get_admin_int_setting("ai_user_requests_per_minute", 6),
         "ai_global_concurrency_limit": _get_admin_int_setting("ai_global_concurrency_limit", 8),
+        "ai_text_timeout_seconds": _get_admin_int_setting("ai_text_timeout_seconds", 30),
+        "ai_vision_timeout_seconds": _get_admin_int_setting("ai_vision_timeout_seconds", 45),
         "ai_enabled": _get_admin_bool_setting("ai_enabled", True),
         "vision_enabled": _get_admin_bool_setting("vision_enabled", True),
         "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
