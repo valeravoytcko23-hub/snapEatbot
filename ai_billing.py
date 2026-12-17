@@ -9,8 +9,8 @@ FREE_MONTHLY_PHOTO_OPERATIONS = 2
 PRO_PERIOD_CREDITS = 100
 PRO_DAILY_CREDITS = 10
 FREE_MONTHLY_SPEND_USD = Decimal("0.05")
-PRO_PERIOD_SPEND_USD = Decimal("0.75")
-GLOBAL_MONTHLY_SPEND_USD = Decimal("83.33")
+PRO_PERIOD_SPEND_USD = Decimal("0.45")
+GLOBAL_MONTHLY_SPEND_USD = Decimal("2.25")
 OPERATION_CREDITS = {"food_text":1,"food_voice":2,"food_photo":2,"food_label":2,"coach":1,"daily_mealplan":5,"weekly_mealplan": 10,"meal_alternative":1,"ingredient_alternative":1,"prep_plan":2,"profile_tuning":1,"analytics_insight":1}
 
 def operation_credits(feature: str) -> int:

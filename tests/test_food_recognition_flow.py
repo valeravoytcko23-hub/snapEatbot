@@ -55,7 +55,7 @@ class FoodRecognitionFlowTests(unittest.TestCase):
 
     def test_ai_provider_fallback_has_bounded_timeouts(self):
         backend = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
-        self.assertIn("15.0 if has_image else 10.0", backend)
+        self.assertIn("16.0 if has_image else 12.0", backend)
         self.assertIn("18.0 if has_image else 12.0", backend)
         self.assertIn("45.0 if has_image else 30.0", backend)
         self.assertIn('_set_provider_cooldown("AI Relay:primary", 180)', backend)
