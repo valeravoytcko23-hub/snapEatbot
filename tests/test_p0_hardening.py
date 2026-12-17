@@ -512,6 +512,35 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('AI timing stage=total', source)
 
 
+    def test_duplicate_weighted_reservation_never_authorizes_second_provider_call(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _reserve_weighted_ai_credits(")
+        end = source.index("def _release_weighted_ai_credits(", start)
+        reserve = source[start:end]
+        self.assertIn("request_already_finalized", reserve)
+        self.assertIn("request_already_reserved", reserve)
+        self.assertIn('WHERE event_id IN (?,?) LIMIT 1', reserve)
+        self.assertNotIn('"ok": True, "duplicate": True', reserve)
+
+    def test_ai_usage_pricing_is_provider_and_model_specific(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("async def _record_ai_usage(")
+        end = source.index("def _on_ai_telemetry_done(", start)
+        recorder = source[start:end]
+        self.assertIn('provider_key.startswith("proxyapi direct")', recorder)
+        self.assertIn("model_key in priced_models", recorder)
+        self.assertIn("has_token_usage", recorder)
+        self.assertIn('"unpriced"', recorder)
+        self.assertIn('"proxyapi_qwen_configured_rates"', recorder)
+
+    def test_missing_token_usage_is_never_counted_as_zero_cost(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("async def _record_ai_usage(")
+        end = source.index("def _on_ai_telemetry_done(", start)
+        recorder = source[start:end]
+        self.assertIn("prompt_tokens > 0 or completion_tokens > 0", recorder)
+        self.assertIn("if is_priced else 0.0", recorder)
+
     def test_zero_ai_spend_budgets_fail_closed(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("def _reserve_weighted_ai_credits(")
