@@ -3888,6 +3888,7 @@
             const codes = await detector.detect(video);
             if (codes && codes.length && codes[0].rawValue) {
               const value = String(codes[0].rawValue).replace(/\D/g, "");
+              const format = String(codes[0].format || "");
               stopBarcodeCamera(); closeSheet();
               const inp = document.getElementById("barcodeInput");
               if (inp) inp.value = value;
