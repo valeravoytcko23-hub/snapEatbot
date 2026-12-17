@@ -3651,6 +3651,7 @@
         btn.textContent = "⏳ Подключаем ИИ…";
       }
       try {
+        const aiStartedAt = Date.now();
         trackConversion("ai_started", file ? "photo" : "text", "food_log");
         trackConversion("first_meal_attempt", file ? "photo" : "text", "ai");
         setStatus("Связываемся с ИИ. Первый запуск после простоя может занять немного больше времени…");
@@ -3679,6 +3680,8 @@
             throw err;
           }
         }
+        const aiElapsedMs = Date.now() - aiStartedAt;
+        if (aiElapsedMs >= 4000) trackConversion("ai_slow", String(aiElapsedMs), file ? "photo" : "text");
         AI_PREVIEW = (Array.isArray(res && res.items) ? res.items : []).map(item => {
           const g = Math.max(1, num(item.grams, 100));
           return {
