@@ -2124,6 +2124,7 @@
 
     function openTariffsSheet() {
       trackConversion("paywall_impression", "sub_30d", "tariffs");
+      trackConversion("paywall_view", "sub_30d", "tariffs");
       const items = (S && S.catalog) || [];
       const ykReady = Boolean(S && S.yookassa_configured);
       const ai = (S && S.ai) || {};
@@ -3534,6 +3535,7 @@
         items.push({ name, grams, kcal, p, f, c });
       }
       if (!items.length) return toast("Добавьте хотя бы одно блюдо");
+      trackConversion("first_meal_attempt", "manual", "manual");
       try {
         await api("/api/entry", {
           method: "POST",
@@ -3636,6 +3638,7 @@
       }
       try {
         trackConversion("ai_started", file ? "photo" : "text", "food_log");
+        trackConversion("first_meal_attempt", file ? "photo" : "text", "ai");
         setStatus("Связываемся с ИИ. Первый запуск после простоя может занять немного больше времени…");
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
@@ -3694,6 +3697,7 @@
           toast("Запрос уже обрабатывается");
         } else {
           trackConversion("ai_failed", String(Number(e && e.status) || "network"), "food_log");
+          trackConversion("ai_error", String(Number(e && e.status) || "network"), "ai");
           setStatus("Не удалось связаться с ИИ. Проверьте интернет и нажмите «Повторить» ещё раз.");
           toast("ИИ временно недоступен. Попробуйте ещё раз.");
         }
@@ -3873,6 +3877,7 @@
     async function lookupBarcode() {
       const code = (document.getElementById("barcodeInput")?.value || "").replace(/\D/g, "");
       if (code.length < 8 || code.length > 14) return toast("Введите штрихкод длиной 8–14 цифр");
+      trackConversion("first_meal_attempt", "barcode", "barcode");
       try {
         toast("Ищу продукт в базе...");
         const res = await api("/api/barcode/" + encodeURIComponent(code));
@@ -4047,6 +4052,7 @@
     async function addPlanMeal(meal, items) {
       if (!Array.isArray(items) || !items.length) return;
       try {
+        trackConversion("first_meal_attempt", "mealplan", "mealplan");
         invalidateWeekCache(); await api("/api/entry", {
           method: "POST",
           body: JSON.stringify({ day: SELECTED_DAY, meal, src: "mealplan", items })
@@ -4062,6 +4068,7 @@
 
     async function buyStars(itemId) {
       trackConversion("tariff_click", itemId, "stars");
+      trackConversion("payment_click", itemId, "stars");
       trackConversion("checkout_started", itemId, "stars");
       try {
         const res = await api("/api/billing/create-invoice", {
@@ -4082,6 +4089,7 @@
           window.open(res.invoice_url, "_blank");
         }
       } catch (e) {
+        trackConversion("payment_failed", itemId, "stars");
         toast(e.message);
       }
     }
@@ -4214,6 +4222,7 @@
 
     async function buyYooKassa(itemId, paymentMethod = "bank_card", button = null) {
       trackConversion("tariff_click", itemId, paymentMethod);
+      trackConversion("payment_click", itemId, paymentMethod);
       const lockKey = `${itemId}:${paymentMethod}`;
       const requestStorageKey = `snapeat_yk_request:${itemId}:${paymentMethod}`;
       if (YK_CHECKOUT_LOCKS.has(lockKey)) return;
@@ -4263,6 +4272,7 @@
           }, delay);
         });
       } catch (e) {
+        trackConversion("payment_failed", itemId, paymentMethod);
         if (Number(e && e.status) === 409) {
           try { localStorage.removeItem(requestStorageKey); } catch (_) {}
         }
@@ -4357,7 +4367,10 @@
             use_ai_tuning: false
           })
         });
-        if (wasNew) trackConversion("profile_completed", "", "onboarding");
+        if (wasNew) {
+          trackConversion("profile_completed", "", "onboarding");
+          trackConversion("onboarding_complete", "", "onboarding");
+        }
         haptic("success");
         toast("Норма КБЖУ рассчитана!");
         await load();
@@ -4402,7 +4415,10 @@
             use_ai_tuning: false
           })
         });
-        if (wasNew) trackConversion("profile_completed", "", "profile");
+        if (wasNew) {
+          trackConversion("profile_completed", "", "profile");
+          trackConversion("onboarding_complete", "", "profile");
+        }
         haptic("success");
         toast("Норма КБЖУ рассчитана и сохранена");
         SHOW_FULL_PROFILE_FORM = false;
