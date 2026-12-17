@@ -2445,47 +2445,38 @@ async def _call_gemini_raw_impl(
                 log.warning("Direct ProxyAPI fallback failed (%s): %s", p_model, _err(exc))
         raise HTTPException(502, "ИИ через ProxyAPI временно недоступен. Попробуйте ещё раз через минуту.")
 
-    # Hedge the two fastest text routes. Groq GPT-OSS 20B is very fast and low-cost;
-    # Gemini Flash-Lite remains the independent fallback. Only valid JSON can win.
-    race_calls = []
-    models = _model_candidates() if AI_KEY else []
+    # Use a sequential text route instead of hedging providers in parallel.
+    # Cancelling a losing HTTP task does not guarantee the upstream provider
+    # stopped processing or billing the request, so a race can double provider cost.
     if not has_image and GROQ_API_KEY and GROQ_MODELS:
         groq_model = GROQ_MODELS[0]
         groq_cd = f"free:Groq:{groq_model}"
         if not _is_provider_on_cooldown(groq_cd):
-            async def _groq_call():
-                try:
-                    async with _ai_sem:
-                        return await asyncio.wait_for(
-                            _call_openai_compatible(
-                                GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
-                                system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
-                            ),
-                            timeout=35.0 if max_tokens > 1200 else 7.0,
-                        )
-                except Exception:
-                    _set_provider_cooldown(groq_cd, 60)
-                    raise
-            race_calls.append((f"Groq/{groq_model}", _groq_call()))
+            try:
+                async with _ai_sem:
+                    return await asyncio.wait_for(
+                        _call_openai_compatible(
+                            GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
+                            system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
+                        ),
+                        timeout=35.0 if max_tokens > 1200 else 7.0,
+                    )
+            except Exception as exc:
+                _set_provider_cooldown(groq_cd, 60)
+                last_err = f"Groq/{groq_model}: {_err(exc)}"
+                log.warning("Groq primary text route failed; trying Gemini fallback: %s", _err(exc))
 
     first_gemini = models[0] if models else ""
     if first_gemini and not _is_provider_on_cooldown(f"Gemini:{first_gemini}"):
-        race_calls.append((
-            f"Gemini/{first_gemini}",
-            _call_gemini_model_once(
+        try:
+            return await _call_gemini_model_once(
                 first_gemini, system_prompt, parts, schema, temp=temp,
                 timeout_sec=min(timeout_sec, 18.0 if has_image else 12.0), max_tokens=max_tokens,
-            ),
-        ))
-
-    if race_calls:
-        try:
-            winner = await _race_primary_ai(race_calls)
-            if winner:
-                return winner
+            )
         except Exception as exc:
             primary_err = primary_err or _err(exc)
-            last_err = _err(exc)
+            last_err = f"Gemini/{first_gemini}: {_err(exc)}"
+            log.warning("Gemini primary fallback failed (%s): %s", first_gemini, _err(exc))
 
     # If both fast text providers fail, use the paid Relay as a final text fallback.
     # This avoids making every ordinary food-text request wait for the slower Qwen route.
