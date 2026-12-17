@@ -1694,7 +1694,7 @@
         const draft = {
           version: 1, saved_at: Date.now(), day: SELECTED_DAY, meal: SELECTED_MEAL,
           subtab: ADD_SUBTAB, label_mode: Boolean(LABEL_MODE), ai_text: FOOD_DRAFT_TEXT,
-          ai_preview_src: AI_PREVIEW_SRC === "photo" ? "photo" : "text",
+          ai_preview_src: ["photo", "text", "barcode", "mixed"].includes(AI_PREVIEW_SRC) ? AI_PREVIEW_SRC : "text",
           ai_preview: preview, manual_rows: manualRows
         };
         localStorage.setItem(FOOD_DRAFT_STORAGE_KEY, JSON.stringify(draft));
@@ -1714,7 +1714,7 @@
         if (["breakfast", "lunch", "dinner", "snack"].includes(draft.meal)) SELECTED_MEAL = draft.meal;
         FOOD_DRAFT_TEXT = typeof draft.ai_text === "string" ? draft.ai_text.slice(0, 4000) : "";
         LABEL_MODE = Boolean(draft.label_mode);
-        AI_PREVIEW_SRC = draft.ai_preview_src === "photo" ? "photo" : "text";
+        AI_PREVIEW_SRC = ["photo", "text", "barcode", "mixed"].includes(draft.ai_preview_src) ? draft.ai_preview_src : "text";
         const rows = Array.isArray(draft.manual_rows) ? draft.manual_rows.slice(0, 12) : [];
         window._MANUAL_ROWS = rows.map(row => ({
           name: String(row.name || "").slice(0, 160), grams: Math.max(1, Math.min(5000, num(row.grams, 150))),
@@ -3634,6 +3634,25 @@
       render();
     }
 
+    function appendAiPreview(items, source) {
+      const incoming = Array.isArray(items) ? items : [];
+      const remaining = Math.max(0, 20 - AI_PREVIEW.length);
+      const accepted = incoming.slice(0, remaining);
+      if (!accepted.length) {
+        if (incoming.length) toast("В списке уже максимум 20 позиций. Сохраните текущий набор или удалите лишние.");
+        return 0;
+      }
+      const previousSource = AI_PREVIEW_SRC;
+      AI_PREVIEW = AI_PREVIEW.concat(accepted);
+      AI_PREVIEW_SRC = previousSource && AI_PREVIEW.length > accepted.length && previousSource !== source
+        ? "mixed" : (previousSource && AI_PREVIEW.length > accepted.length ? previousSource : source);
+      persistFoodDraft();
+      if (accepted.length < incoming.length) {
+        toast("Добавили первые 20 позиций. Для новых сначала сохраните или удалите лишние.");
+      }
+      return accepted.length;
+    }
+
     async function runAiAnalyze() {
       const text = (document.getElementById("aiText")?.value || "").trim();
       const fileEl = document.getElementById("aiFile");
@@ -3658,7 +3677,7 @@
         setStatus("Связываемся с ИИ. Первый запуск после простоя может занять немного больше времени…");
         toast("ИИ анализирует...");
         const image = file ? await fileToCompressedDataUrl(file) : "";
-        AI_PREVIEW_SRC = image ? "photo" : "text";
+        const requestPreviewSrc = image ? "photo" : "text";
         const aiRequestId = (window.crypto && typeof window.crypto.randomUUID === "function")
           ? window.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
         let res = null;
@@ -3683,7 +3702,7 @@
         }
         const aiElapsedMs = Date.now() - aiStartedAt;
         if (aiElapsedMs >= 4000) trackConversion("ai_slow", String(aiElapsedMs), file ? "photo" : "text");
-        AI_PREVIEW = (Array.isArray(res && res.items) ? res.items : []).map(item => {
+        const analyzedItems = (Array.isArray(res && res.items) ? res.items : []).map(item => {
           const g = Math.max(1, num(item.grams, 100));
           return {
             ...item,
@@ -3696,12 +3715,20 @@
             }
           };
         });
+        const addedCount = appendAiPreview(analyzedItems, requestPreviewSrc);
         window._AI_SELECTED_FILE = null;
+        FOOD_DRAFT_TEXT = "";
         trackConversion("ai_succeeded", file ? "photo" : "text", "food_log");
         persistFoodDraft();
         setStatus("");
-        if (!AI_PREVIEW.length) toast("ИИ не распознал позиции");
-        else haptic("success");
+        if (!addedCount && !AI_PREVIEW.length) toast("ИИ не распознал позиции");
+        else if (addedCount) haptic("success");
+        const aiTextEl = document.getElementById("aiText");
+        if (aiTextEl) aiTextEl.value = "";
+        const aiFileEl = document.getElementById("aiFile");
+        const aiCamEl = document.getElementById("aiCamFile");
+        if (aiFileEl) aiFileEl.value = "";
+        if (aiCamEl) aiCamEl.value = "";
         render();
       } catch (e) {
         haptic("error");
@@ -3902,12 +3929,11 @@
         const item = res.item;
         if (!item) throw new Error("Продукт не найден");
         const g = Math.max(1, num(item.grams, 100));
-        AI_PREVIEW = [{ ...item, _selected: true, _confidence: 1, _base100: {
+        const added = appendAiPreview([{ ...item, _selected: true, _confidence: 1, _base100: {
           kcal: num(item.kcal) * 100 / g, p: num(item.p) * 100 / g,
           f: num(item.f) * 100 / g, c: num(item.c) * 100 / g
-        }}];
-        AI_PREVIEW_SRC = "barcode";
-        toast(res.warning || "Продукт найден. Проверьте значения и вес.");
+        }}], "barcode");
+        if (added) toast(res.warning || "Продукт добавлен в общий список. Можно искать следующий.");
         render();
       } catch (e) { toast(e.message); }
     }
