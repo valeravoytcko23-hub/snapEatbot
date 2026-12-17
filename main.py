@@ -796,6 +796,7 @@ def init_db():
             quota_period TEXT NOT NULL DEFAULT '',
             lease_until BIGINT NOT NULL DEFAULT 0,
             attempts INT NOT NULL DEFAULT 0,
+            payload_hash TEXT NOT NULL DEFAULT '',
             created_at BIGINT NOT NULL,
             updated_at BIGINT NOT NULL,
             PRIMARY KEY(uid, request_id)
@@ -806,7 +807,9 @@ def init_db():
     run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS quota_period TEXT NOT NULL DEFAULT ''")
     run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS lease_until BIGINT NOT NULL DEFAULT 0")
     run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS payload_hash TEXT NOT NULL DEFAULT ''")
     run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_requests_payload_hash ON ai_requests(uid,payload_hash,created_at DESC) WHERE payload_hash <> ''")
     run(
         """
         CREATE TABLE IF NOT EXISTS telegram_updates(
@@ -6556,9 +6559,9 @@ class AIReq(BaseModel):
 
 def _claim_ai_request_with_quota(
     uid: int, request_id: str, daily_limit: int, pro_limit: int, monthly_cap: int,
-    lease_seconds: int = 600,
+    lease_seconds: int = 600, payload_hash: str = "",
 ) -> tuple[str, dict | None, str, str]:
-    """Atomically claim an AI idempotency key and reserve quota exactly once."""
+    """Atomically claim an AI idempotency key and deduplicate identical concurrent payloads."""
     now_ts = int(time.time())
     cur_month = _current_month_str()
     today_str = _today_moscow_str()
@@ -6567,12 +6570,37 @@ def _claim_ai_request_with_quota(
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at,lease_until,attempts) "
-                    "VALUES(?,?,'processing',?,?,?,1) ON CONFLICT(uid,request_id) DO NOTHING"
+                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at,lease_until,attempts,payload_hash) "
+                    "VALUES(?,?,'processing',?,?,?,1,?) ON CONFLICT(uid,request_id) DO NOTHING"
                 ),
-                (int(uid), request_id, now_ts, now_ts, now_ts + lease_seconds),
+                (int(uid), request_id, now_ts, now_ts, now_ts + lease_seconds, str(payload_hash or "")[:128]),
             )
             created = cur.rowcount == 1
+            if created and payload_hash:
+                # Serialize identical payload claims across workers before reserving credits.
+                dedupe_lock_key = f"snapeat-ai:{int(uid)}:{str(payload_hash)[:128]}"
+                cur.execute(_pg_sql("SELECT pg_advisory_xact_lock(hashtextextended(?,0))"), (dedupe_lock_key,))
+                cur.execute(
+                    _pg_sql(
+                        "SELECT request_id,status,response_json,lease_until FROM ai_requests "
+                        "WHERE uid=? AND payload_hash=? AND created_at>=? AND request_id<>? "
+                        "ORDER BY created_at DESC LIMIT 1 FOR UPDATE"
+                    ),
+                    (int(uid), str(payload_hash)[:128], now_ts - 12, request_id),
+                )
+                duplicate = cur.fetchone()
+                if duplicate:
+                    cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
+                    if duplicate.get("status") == "completed" and duplicate.get("response_json"):
+                        try:
+                            return "completed", json.loads(duplicate["response_json"]), "", ""
+                        except Exception:
+                            return "failed", None, "", ""
+                    if duplicate.get("status") == "processing" and int(duplicate.get("lease_until") or 0) > now_ts:
+                        return "processing", None, "", ""
+                    if duplicate.get("status") == "processing":
+                        return "failed", None, "", ""
+
             if not created:
                 cur.execute(
                     _pg_sql(
@@ -6738,6 +6766,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
         _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
         _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+        payload_hash=cache_key,
     )
     log.info("AI timing stage=request_claim elapsed_ms=%s", int((time.monotonic() - claim_started) * 1000))
     if claim == "completed" and cached_response is not None:
