@@ -4637,8 +4637,8 @@ async def on_stats_cmd(m: Message):
                 GROUP BY f.uid, f.first_open_at
             )
             SELECT
-                COUNT(*) FILTER (WHERE first_open_at <= ? - 86400) AS d1_eligible,
-                COUNT(*) FILTER (WHERE first_open_at <= ? - 86400 AND d1=1) AS d1_users,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 172800) AS d1_eligible,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 172800 AND d1=1) AS d1_users,
                 COUNT(*) FILTER (WHERE first_open_at <= ? - 345600) AS d3_eligible,
                 COUNT(*) FILTER (WHERE first_open_at <= ? - 345600 AND d3=1) AS d3_users,
                 COUNT(*) FILTER (WHERE first_open_at <= ? - 691200) AS d7_eligible,
