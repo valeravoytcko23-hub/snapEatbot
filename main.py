@@ -3531,10 +3531,14 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 source = "mixed"
             elif extra_debit:
                 source = "extra"
-            unit_budget = Decimal(str(period.get("spend_limit_usd") or spend_limit)) / Decimal(max(1, grant))
+            period_limit_raw = period.get("spend_limit_usd")
+            period_limit = spend_limit if period_limit_raw is None else Decimal(str(period_limit_raw))
+            if period_limit <= 0:
+                return {"ok": False, "reason": "user_spend_limit", "tier": tier, "period_key": period_key}
+            unit_budget = period_limit / Decimal(max(1, grant))
             reserve_cost = (unit_budget * Decimal(credits)).quantize(Decimal("0.000001"))
             period_spend = Decimal(str(period.get("spend_actual_usd") or 0)) + Decimal(str(period.get("spend_reserved_usd") or 0))
-            if period_spend + reserve_cost > Decimal(str(period.get("spend_limit_usd") or spend_limit)):
+            if period_spend + reserve_cost > period_limit:
                 return {"ok": False, "reason": "user_spend_limit", "tier": tier, "period_key": period_key}
             cur.execute(_pg_sql(
                 "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
@@ -3545,7 +3549,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             ), (month_key,))
             global_budget = cur.fetchone()
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
-            if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
+            global_limit_raw = global_budget.get("spend_limit_usd")
+            global_limit = GLOBAL_MONTHLY_SPEND_USD if global_limit_raw is None else Decimal(str(global_limit_raw))
+            if global_limit <= 0 or global_spend + reserve_cost > global_limit:
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
             daily_budget_limit = _get_admin_float_setting("global_daily_budget_usd", 0.15)
             cur.execute(_pg_sql(
@@ -3557,7 +3563,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             ), (day_key,))
             daily_budget = cur.fetchone()
             daily_spend = Decimal(str(daily_budget.get("spend_actual_usd") or 0)) + Decimal(str(daily_budget.get("spend_reserved_usd") or 0))
-            if daily_spend + reserve_cost > Decimal(str(daily_budget.get("spend_limit_usd") or daily_budget_limit)):
+            daily_limit_raw = daily_budget.get("spend_limit_usd")
+            daily_limit = Decimal(str(daily_budget_limit)) if daily_limit_raw is None else Decimal(str(daily_limit_raw))
+            if daily_limit <= 0 or daily_spend + reserve_cost > daily_limit:
                 return {"ok": False, "reason": "global_daily_spend_limit", "tier": tier, "period_key": period_key}
             if extra_debit:
                 cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (extra_debit, int(uid)))
@@ -9195,6 +9203,10 @@ async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x
     admin = require_admin(x_init_data or init_data)
     values = r.model_dump()
     await asyncio.to_thread(_save_admin_runtime_settings, values, int(admin["id"]))
+    # Persist and return the clamped effective budgets, never the untrusted raw form values.
+    for budget_key in ("free_period_budget_usd", "pro_period_budget_usd",
+                       "global_monthly_budget_usd", "global_daily_budget_usd"):
+        values[budget_key] = _get_admin_float_setting(budget_key, values[budget_key])
     await arun(
         "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
         "ON CONFLICT(month_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at",
