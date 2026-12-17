@@ -2872,6 +2872,7 @@
 
             ${ADD_SUBTAB === "quick" ? `
               <div style="margin-top:10px;">
+                ${renderQuickDraft()}
                 ${SAVED_COMBOS_LOADING ? `<p class="sub">Загружаем избранные блюда…</p>` : SAVED_COMBOS.length ? `
                   <div class="card" style="margin-top:10px;">
                     <h3 class="h3">★ Избранные блюда (${SAVED_COMBOS.length})</h3>
@@ -3443,6 +3444,12 @@
         setTab("today");
         await load();
       } catch (e) { toast(e.message || "Не удалось добавить продукты"); }
+    }
+
+    function renderQuickDraft() {
+      if (!QUICK_DRAFT_ITEMS.length) return "";
+      const rows = QUICK_DRAFT_ITEMS.map((item, idx) => "<div class=\"meal-item\"><div class=\"f1\"><div class=\"meal-name\">" + esc(item.name) + "</div><div class=\"meal-meta\">" + Math.round(num(item.grams)) + " г · " + Math.round(num(item.kcal)) + " ккал</div></div><button class=\"icon-btn danger\" onclick=\"QUICK_DRAFT_ITEMS.splice(" + idx + ",1);render()\">✕</button></div>").join("");
+      return "<div class=\"card-emerald\" style=\"margin-bottom:12px;\"><div class=\"row\"><b>🧺 Список для добавления · " + QUICK_DRAFT_ITEMS.length + "</b><button class=\"chip\" onclick=\"QUICK_DRAFT_ITEMS=[];render()\">Очистить</button></div>" + rows + "<button class=\"btn\" style=\"margin-top:10px;\" onclick=\"saveQuickDraft()\">Добавить все " + QUICK_DRAFT_ITEMS.length + " в " + mealLabel(SELECTED_MEAL).toLowerCase() + "</button></div>";
     }
 
     async function quickInsertItem(item, src = "manual") { return stageQuickItem(item, src); }
