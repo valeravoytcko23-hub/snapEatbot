@@ -3706,8 +3706,8 @@ def _weighted_ai_status(uid: int) -> dict:
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
             "credits_daily_limit": daily_limit,
             "ai_budget_limit_usd": _get_admin_float_setting(
-                "pro_period_spend_usd" if is_pro else "free_period_spend_usd",
-                float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
+                "trial_period_spend_usd" if is_trial else ("pro_period_spend_usd" if is_pro else "free_period_spend_usd"),
+                0.15 if is_trial else float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
             ),
             "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
             "ai_budget_charged_usd": float(row.get("spend_actual_usd") or 0)}
