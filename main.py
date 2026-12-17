@@ -8381,19 +8381,21 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         (now - 30 * 86400,),
     )
     recent_activity = await arun(
-        "SELECT ts,uid,task,provider,model,duration_ms,success,total_tokens,estimated_cost_usd "
-        "FROM ai_usage WHERE ts>=? ORDER BY ts DESC LIMIT 20",
+        "SELECT a.ts,COALESCE(u.username,'') AS username,a.task,a.provider,a.model,a.duration_ms,"
+        "a.success,a.total_tokens,a.estimated_cost_usd "
+        "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
+        "WHERE a.ts>=? ORDER BY a.ts DESC LIMIT 20",
         (now - 7 * 86400,),
     )
     result["top_users"] = [{
-        "uid": int(x["uid"]), "username": x.get("username") or "",
+        "username": x.get("username") or "",
         "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0),
         "avg_ms": round(float(x["avg_ms"] or 0)),
         "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6),
         "errors": int(x["errors"] or 0),
     } for x in top_users]
     result["recent_activity"] = [{
-        "ts": int(x["ts"] or 0), "uid": int(x["uid"] or 0),
+        "ts": int(x["ts"] or 0), "username": x.get("username") or "",
         "task": x["task"], "provider": x["provider"], "model": x.get("model") or "",
         "duration_ms": int(x["duration_ms"] or 0), "success": bool(x["success"]),
         "total_tokens": int(x["total_tokens"] or 0),
