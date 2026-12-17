@@ -670,16 +670,31 @@
 
     async function saveAiSettings() {
       const payload = {
-        free_monthly_limit: num(document.getElementById("aiFreeLimit")?.value, 5),
-        pro_daily_limit: num(document.getElementById("aiProDaily")?.value, 40),
-        pro_monthly_cap: num(document.getElementById("aiProMonthly")?.value, 100),
         ai_enabled: Boolean(document.getElementById("aiEnabled")?.checked),
+        ai_text_enabled: Boolean(document.getElementById("aiTextEnabled")?.checked),
+        ai_voice_enabled: Boolean(document.getElementById("aiVoiceEnabled")?.checked),
+        ai_photo_enabled: Boolean(document.getElementById("aiPhotoEnabled")?.checked),
+        ai_label_enabled: Boolean(document.getElementById("aiLabelEnabled")?.checked),
+        ai_coach_enabled: Boolean(document.getElementById("aiCoachEnabled")?.checked),
         vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
         mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked),
+        free_monthly_credits: num(document.getElementById("aiFreeCredits")?.value, 5),
+        free_daily_operations: num(document.getElementById("aiFreeDailyOps")?.value, 1),
+        free_monthly_photo_operations: num(document.getElementById("aiFreePhotos")?.value, 2),
+        pro_period_credits: num(document.getElementById("aiProCredits")?.value, 100),
+        pro_daily_credits: num(document.getElementById("aiProDailyCredits")?.value, 10),
+        trial_period_credits: num(document.getElementById("aiTrialCredits")?.value, 20),
+        trial_daily_credits: num(document.getElementById("aiTrialDaily")?.value, 5),
+        free_period_spend_usd: num(document.getElementById("aiFreeBudget")?.value, 0.05),
+        pro_period_spend_usd: num(document.getElementById("aiProBudget")?.value, 0.75),
+        trial_period_spend_usd: num(document.getElementById("aiTrialBudget")?.value, 0.15),
+        global_monthly_spend_usd: num(document.getElementById("aiGlobalBudget")?.value, 83.33),
+        global_daily_spend_usd: num(document.getElementById("aiGlobalDailyBudget")?.value, 3),
+        ai_user_requests_per_minute: num(document.getElementById("aiUserRpm")?.value, 8),
+        ai_global_requests_per_minute: num(document.getElementById("aiGlobalRpm")?.value, 120),
+        ai_max_concurrent: num(document.getElementById("aiMaxConcurrent")?.value, 4),
         input_cost_usd_per_1m: num(document.getElementById("aiInputRate")?.value, 0),
-        output_cost_usd_per_1m: num(document.getElementById("aiOutputRate")?.value, 0),
-        text_model: (document.getElementById("aiTextModel")?.value || "").trim(),
-        vision_model: (document.getElementById("aiVisionModel")?.value || "").trim()
+        output_cost_usd_per_1m: num(document.getElementById("aiOutputRate")?.value, 0)
       };
       await api("/api/admin/ai-settings", { method: "POST", body: JSON.stringify(payload) });
       toast("Настройки AI сохранены");
@@ -863,6 +878,7 @@
                   <div class="sub">
                     ${det.user.is_pro ? `<span class="pill gold">👑 Premium (${det.user.pro_days_left} дн.)</span>` : (det.user.subscription_status === "expired" ? `<span class="pill danger">Подписка истекла</span>` : `<span class="pill">Free</span>`)}
                     ${det.user.is_blocked ? '<span class="pill danger">Заблокирован</span>' : '<span class="pill accent">Активен</span>'}
+                    ${det.user.ai_disabled ? '<span class="pill danger">ИИ отключён</span>' : '<span class="pill accent">ИИ доступен</span>'}
                     <span class="pill accent">+ИИ: ${det.user.extra_ai_credits}</span>
                     <span class="pill blue">Рационы: ${det.user.mealplan_credits}</span>
                     <span class="pill">Записей: ${det.entries_count}</span>
@@ -876,8 +892,8 @@
                 <div class="f1"><label>Кол-во кредитов</label><input id="actAmount" type="number" value="10" /></div>
               </div>
               <div class="row" style="margin-top:8px;gap:8px;">
-                <div class="f1"><label>Лимит AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : det.user.default_free_ai_limit}" /></div>
-                <div class="f1"><label>Лимит AI Premium / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : det.user.default_pro_ai_limit}" /></div>
+                <div class="f1"><label>Кредиты AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : det.user.default_free_ai_limit}" /></div>
+                <div class="f1"><label>Кредиты AI Pro / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : det.user.default_pro_ai_limit}" /></div>
               </div>
               <label style="display:flex;align-items:center;gap:6px;margin-top:8px;">
                 <input id="actNotify" type="checkbox" checked style="width:auto;margin:0;" /> Уведомить пользователя в боте
@@ -889,11 +905,18 @@
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'add_mealplan')">+Билет рациона</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс квот</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'set_ai_limits')">Сохранить AI-лимиты</button>
+                ${det.user.ai_disabled ? "<button class='btn sm' onclick=\"runUserAction('" + det.user.id + "', 'enable_ai')\">Включить ИИ</button>" : "<button class='btn sm danger' onclick=\"if(confirm('Отключить ИИ только этому пользователю?'))runUserAction('" + det.user.id + "', 'disable_ai')\">Отключить ИИ</button>"}
                 ${det.user.is_blocked ? "<button class='btn sm' onclick=\"runUserAction('" + det.user.id + "', 'unblock_user')\">Разблокировать</button>" : "<button class='btn sm danger' onclick=\"if(confirm('Заблокировать пользователя?'))runUserAction('" + det.user.id + "', 'block_user')\">Заблокировать</button>"}
               </div>
 
               <div class="item-row" style="margin-top:12px;">
                 <div class="row-tight">
+                  <span class="pill">${esc(det.ai_credits?.credit_tier || "free").toUpperCase()} · ${num(det.ai_credits?.credits_remaining)} / ${num(det.ai_credits?.credits_granted)} кредитов</span>
+                  <span class="pill">Дневной лимит: ${num(det.ai_credits?.credits_daily_limit)}</span>
+                  <span class="pill">Фото: ${num(det.ai_credits?.credits_photo_used)}</span>
+                  <span class="pill">Бюджет: ${num(det.ai_credits?.ai_budget_charged_usd).toFixed(4)} / ${num(det.ai_credits?.ai_budget_limit_usd).toFixed(2)}</span>
+                </div>
+                <div class="row-tight" style="margin-top:8px;">
                   <span class="pill">Регистрация: ${fmtTs(det.user.created_at)}</span>
                   <span class="pill accent">Использует: ${num(det.user.days_using)} дн.</span>
                   <span class="pill">Последний AI: ${fmtTs(det.last_ai_ts)}</span>
@@ -1178,28 +1201,57 @@
           </div>
 
           <div class="card">
-            <div class="row"><h3 class="h3" style="margin:0;">Управление AI и лимитами</h3><span class="pill gold">Глобальные настройки</span></div>
-            <div class="row" style="gap:8px;margin-top:8px;">
-              <div class="f1"><label>Устаревший лимит запросов Free (не применяется к кредитам)</label><input id="aiFreeLimit" type="number" min="0" max="10000" value="${num(cfg.free_monthly_limit, 5)}" /></div>
-              <div class="f1"><label>Устаревший лимит запросов PRO (не применяется к кредитам)</label><input id="aiProDaily" type="number" min="0" max="10000" value="${num(cfg.pro_daily_limit, 40)}" /></div>
-              <div class="f1"><label>Устаревший месячный лимит запросов PRO (не применяется к кредитам)</label><input id="aiProMonthly" type="number" min="0" max="100000" value="${num(cfg.pro_monthly_cap, 100)}" /></div>
+            <div class="row"><h3 class="h3" style="margin:0;">Управление ИИ и лимитами</h3><span class="pill gold">Применяется сразу</span></div>
+            <div class="sub" style="margin-top:6px;">Здесь управляются квоты SnapEat поверх текущего подключения. Маршрутизация, ключи и модели Relay не меняются.</div>
+            <h3 class="h3" style="margin-top:14px;">Доступ к функциям</h3>
+            <div class="row-tight">
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiEnabled" type="checkbox" ${cfg.ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Весь ИИ</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiTextEnabled" type="checkbox" ${cfg.ai_text_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Текст</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiVoiceEnabled" type="checkbox" ${cfg.ai_voice_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Голос</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiPhotoEnabled" type="checkbox" ${cfg.ai_photo_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Фото</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiLabelEnabled" type="checkbox" ${cfg.ai_label_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Этикетки</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiCoachEnabled" type="checkbox" ${cfg.ai_coach_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> ИИ-коуч</label>
+              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="mealplanAIEnabled" type="checkbox" ${cfg.mealplan_ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Рационы</label>
             </div>
-            <div class="row" style="gap:8px;margin-top:8px;">
-              <div class="f1"><label>Цена входа · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m, 0)}" /></div>
-              <div class="f1"><label>Цена выхода · USD / 1 млн токенов</label><input id="aiOutputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.output_cost_usd_per_1m, 0)}" /></div>
+            <div class="sub" style="margin-top:6px;">Vision — общий дополнительный переключатель для фото и этикеток.</div>
+            <label style="display:flex;align-items:center;gap:7px;margin-top:8px;"><input id="visionEnabled" type="checkbox" ${cfg.vision_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Разрешить Vision</label>
+            <h3 class="h3" style="margin-top:14px;">Квоты Free</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Кредитов в месяц</label><input id="aiFreeCredits" type="number" min="0" max="100000" value="${num(cfg.free_monthly_credits,5)}" /></div>
+              <div class="f1"><label>Операций в сутки</label><input id="aiFreeDailyOps" type="number" min="0" max="10000" value="${num(cfg.free_daily_operations,1)}" /></div>
+              <div class="f1"><label>Фото / этикеток в месяц</label><input id="aiFreePhotos" type="number" min="0" max="10000" value="${num(cfg.free_monthly_photo_operations,2)}" /></div>
             </div>
-            <div class="sub" style="margin-top:8px;">Важно: при нулевой цене входа или выхода платные AI-вызовы блокируются. Укажите консервативную смешанную цену для всех используемых моделей (лучше по верхней границе тарифа провайдера); это оценка, а не счёт провайдера.</div>
-            <div class="row" style="gap:8px;margin-top:8px;">
-              <div class="f1"><label>Модель текстовых запросов</label><input id="aiTextModel" value="${esc(cfg.text_model || "")}" maxlength="120" /></div>
-              <div class="f1"><label>Модель Vision / фото</label><input id="aiVisionModel" value="${esc(cfg.vision_model || "")}" maxlength="120" /></div>
+            <h3 class="h3" style="margin-top:14px;">Квоты Pro</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Кредитов за 30 дней</label><input id="aiProCredits" type="number" min="0" max="100000" value="${num(cfg.pro_period_credits,100)}" /></div>
+              <div class="f1"><label>Кредитов в сутки</label><input id="aiProDailyCredits" type="number" min="0" max="10000" value="${num(cfg.pro_daily_credits,10)}" /></div>
             </div>
-            <div class="row-tight" style="margin-top:10px;">
-              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="aiEnabled" type="checkbox" ${cfg.ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Все AI-функции</label>
-              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="visionEnabled" type="checkbox" ${cfg.vision_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> Vision / фото</label>
-              <label style="display:flex;align-items:center;gap:7px;margin:0;"><input id="mealplanAIEnabled" type="checkbox" ${cfg.mealplan_ai_enabled !== false ? "checked" : ""} style="width:auto;margin:0;" /> AI-рационы</label>
+            <h3 class="h3" style="margin-top:14px;">Квоты пробного Pro (3 дня)</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Кредитов за пробный период</label><input id="aiTrialCredits" type="number" min="0" max="100000" value="${num(cfg.trial_period_credits,20)}" /></div>
+              <div class="f1"><label>Кредитов в сутки</label><input id="aiTrialDaily" type="number" min="0" max="10000" value="${num(cfg.trial_daily_credits,5)}" /></div>
             </div>
-            <div class="sub" style="margin-top:8px;">Изменения сохраняются в PostgreSQL и применяются без перезапуска сервиса. Индивидуальные лимиты пользователя имеют приоритет над глобальными. Стоимость считается оценочно по указанным смешанным тарифам.</div>
-            <button class="btn gold" style="margin-top:10px;" onclick="saveAiSettings()">Сохранить настройки AI</button>
+            <h3 class="h3" style="margin-top:14px;">Бюджеты, USD</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Free / период</label><input id="aiFreeBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.free_period_spend_usd,0.05)}" /></div>
+              <div class="f1"><label>Pro / период</label><input id="aiProBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.pro_period_spend_usd,0.75)}" /></div>
+              <div class="f1"><label>Пробный Pro / 3 дня</label><input id="aiTrialBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.trial_period_spend_usd,0.15)}" /></div>
+              <div class="f1"><label>Общий бюджет / день</label><input id="aiGlobalDailyBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.global_daily_spend_usd,3)}" /></div>
+              <div class="f1"><label>Общий бюджет / месяц</label><input id="aiGlobalBudget" type="number" min="0" max="1000000" step="0.01" value="${num(cfg.global_monthly_spend_usd,83.33)}" /></div>
+            </div>
+            <h3 class="h3" style="margin-top:14px;">Защита от перегрузки</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Запросов / мин на пользователя</label><input id="aiUserRpm" type="number" min="0" max="10000" value="${num(cfg.ai_user_requests_per_minute,8)}" /></div>
+              <div class="f1"><label>Запросов / мин глобально</label><input id="aiGlobalRpm" type="number" min="0" max="100000" value="${num(cfg.ai_global_requests_per_minute,120)}" /></div>
+              <div class="f1"><label>Одновременных запросов</label><input id="aiMaxConcurrent" type="number" min="1" max="1000" value="${num(cfg.ai_max_concurrent,4)}" /></div>
+            </div>
+            <h3 class="h3" style="margin-top:14px;">Оценка стоимости провайдера</h3>
+            <div class="row" style="gap:8px;">
+              <div class="f1"><label>Вход · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m,0)}" /></div>
+              <div class="f1"><label>Выход · USD / 1 млн токенов</label><input id="aiOutputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.output_cost_usd_per_1m,0)}" /></div>
+            </div>
+            <div class="sub" style="margin-top:8px;">Если тариф входа или выхода равен 0, платные AI-запросы остаются заблокированы защитой от неконтролируемых расходов. Указывай консервативную смешанную цену по верхней границе тарифа. Нулевые лимиты означают запрет соответствующих запросов; 0 RPM отключает ограничение по частоте.</div>
+            <button class="btn gold full" style="margin-top:12px;" onclick="saveAiSettings()">Сохранить настройки ИИ</button>
           </div>
 
           <div class="card-emerald">
@@ -1226,12 +1278,17 @@
                 <span class="pill">Активных периодов: ${num(AI_USAGE.weighted_credit_periods)}</span>
               </div>
               <div class="row-tight" style="margin-top:8px;">
-                <span class="pill gold">Общий бюджет: ${num(AI_USAGE.global_budget_limit_usd).toFixed(2)}</span>
-                <span class="pill">Резерв: ${num(AI_USAGE.global_budget_reserved_usd).toFixed(4)}</span>
-                <span class="pill">Зарезервировано/учтено: ${num(AI_USAGE.global_budget_charged_usd).toFixed(4)}</span>
+                <span class="pill gold">Дневной бюджет: ${num(AI_USAGE.global_daily_budget_limit_usd).toFixed(2)}</span>
+                <span class="pill">День: ${num(AI_USAGE.global_daily_budget_reserved_usd).toFixed(4)} резерв / ${num(AI_USAGE.global_daily_budget_charged_usd).toFixed(4)} факт</span>
+                <span class="pill gold">Месячный бюджет: ${num(AI_USAGE.global_budget_limit_usd).toFixed(2)}</span>
+                <span class="pill">Месяц: ${num(AI_USAGE.global_budget_reserved_usd).toFixed(4)} резерв / ${num(AI_USAGE.global_budget_charged_usd).toFixed(4)} факт</span>
               </div>
               <div class="sub" style="margin-top:6px;">Суммы выше — консервативный внутренний бюджетный учёт по кредитам, а не подтверждённая сумма счёта AI-провайдера. Фактические тарифы провайдера и расходы должны сверяться отдельно.</div>
               ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз. · ${num(x.estimated_cost_usd).toFixed(4)}</b></div>`).join("")}
+              <h3 class="h3" style="margin-top:14px;">Медленные запросы за 24 часа (от 4 секунд)</h3>
+              ${(AI_USAGE.slow_calls_24h || []).map(x => `<div class="item-row sub"><div class="row"><span>${esc(x.task)} · ${esc(x.provider)}</span><b>${(num(x.duration_ms)/1000).toFixed(1)} сек.</b></div><div class="row"><span>Пользователь: ${num(x.uid)} · ${fmtTs(x.ts)}</span><button class="pill" onclick="USER_QUERY='${num(x.uid)}';USER_FILTER='all';switchTab('users')">Открыть</button></div></div>`).join("") || '<p class="sub">Запросов дольше 4 секунд нет.</p>'}
+              <h3 class="h3" style="margin-top:14px;">Топ пользователей по расходу за 30 дней</h3>
+              ${(AI_USAGE.top_ai_users_30d || []).map(x => `<div class="row sub" style="margin-top:7px;"><span>${esc(x.name || (x.username ? "@"+x.username : "ID "+x.id))} · ${num(x.calls)} выз.</span><b>${num(x.estimated_cost_usd).toFixed(4)} · ${num(x.tokens).toLocaleString("ru-RU")} ток.</b><button class="pill" onclick="USER_QUERY='${num(x.id)}';USER_FILTER='all';switchTab('users')">Открыть</button></div>`).join("") || '<p class="sub">Пока нет статистики по пользователям.</p>'}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
           </div>
 

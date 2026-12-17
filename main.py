@@ -286,7 +286,11 @@ _ALL_SECRETS = tuple(
     if s
 )
 
-_ai_sem = asyncio.Semaphore(AI_CONCURRENCY)
+_ai_active_provider_calls = 0
+_ai_active_provider_condition = asyncio.Condition()
+_ai_rate_lock = threading.Lock()
+_ai_rate_hits_global: list[float] = []
+_ai_rate_hits_by_user: dict[int, list[float]] = {}
 _ai_telemetry_tasks: set[asyncio.Task] = set()
 # Reuse one keep-alive HTTP pool for Relay calls instead of opening a new TCP/TLS
 # connection for every meal analysis.
@@ -307,6 +311,26 @@ _ADMIN_SETTING_DEFAULTS = {
     "ai_enabled": True,
     "vision_enabled": True,
     "mealplan_ai_enabled": True,
+    "ai_text_enabled": True,
+    "ai_voice_enabled": True,
+    "ai_photo_enabled": True,
+    "ai_label_enabled": True,
+    "ai_coach_enabled": True,
+    "free_monthly_credits": FREE_MONTHLY_CREDITS,
+    "free_daily_operations": FREE_DAILY_OPERATIONS,
+    "free_monthly_photo_operations": FREE_MONTHLY_PHOTO_OPERATIONS,
+    "pro_period_credits": PRO_PERIOD_CREDITS,
+    "pro_daily_credits": PRO_DAILY_CREDITS,
+    "trial_period_credits": 20,
+    "trial_daily_credits": 5,
+    "free_period_spend_usd": float(FREE_MONTHLY_SPEND_USD),
+    "pro_period_spend_usd": float(PRO_PERIOD_SPEND_USD),
+    "trial_period_spend_usd": 0.15,
+    "global_monthly_spend_usd": float(GLOBAL_MONTHLY_SPEND_USD),
+    "global_daily_spend_usd": 3.0,
+    "ai_user_requests_per_minute": 8,
+    "ai_global_requests_per_minute": 120,
+    "ai_max_concurrent": max(1, AI_CONCURRENCY),
     "input_cost_usd_per_1m": 0.0,
     "output_cost_usd_per_1m": 0.0,
     "text_model": AI_RELAY_TEXT_MODEL,
@@ -333,6 +357,51 @@ def _get_admin_float_setting(key: str, default: float = 0.0) -> float:
         return max(0.0, float(default))
 
 
+@asynccontextmanager
+async def _ai_concurrency_slot():
+    """Runtime-adjustable provider concurrency limit controlled from admin settings."""
+    global _ai_active_provider_calls
+    async with _ai_active_provider_condition:
+        await _ai_active_provider_condition.wait_for(
+            lambda: _ai_active_provider_calls < max(
+                1, _get_admin_int_setting("ai_max_concurrent", AI_CONCURRENCY)
+            )
+        )
+        _ai_active_provider_calls += 1
+    try:
+        yield
+    finally:
+        async with _ai_active_provider_condition:
+            _ai_active_provider_calls = max(0, _ai_active_provider_calls - 1)
+            _ai_active_provider_condition.notify_all()
+
+
+def _reserve_ai_rate_slot(uid: int) -> str:
+    """Sliding-window AI request limits shared by every billed feature in this process."""
+    now = time.monotonic()
+    user_limit = _get_admin_int_setting("ai_user_requests_per_minute", 8)
+    global_limit = _get_admin_int_setting("ai_global_requests_per_minute", 120)
+    with _ai_rate_lock:
+        global _ai_rate_hits_global
+        _ai_rate_hits_global = [ts for ts in _ai_rate_hits_global if now - ts < 60.0]
+        user_hits = [ts for ts in _ai_rate_hits_by_user.get(int(uid), []) if now - ts < 60.0]
+        if user_limit > 0 and len(user_hits) >= user_limit:
+            _ai_rate_hits_by_user[int(uid)] = user_hits
+            return "rate_limited"
+        if global_limit > 0 and len(_ai_rate_hits_global) >= global_limit:
+            _ai_rate_hits_by_user[int(uid)] = user_hits
+            return "global_rate_limited"
+        user_hits.append(now)
+        _ai_rate_hits_by_user[int(uid)] = user_hits
+        _ai_rate_hits_global.append(now)
+        # Bound stale per-user buckets so memory stays proportional to active users.
+        if len(_ai_rate_hits_by_user) > 5000:
+            stale = [key for key, hits in _ai_rate_hits_by_user.items() if not hits]
+            for key in stale[:1000]:
+                _ai_rate_hits_by_user.pop(key, None)
+    return ""
+
+
 def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
     value = _get_admin_setting(key, default)
     if isinstance(value, bool):
@@ -343,8 +412,16 @@ def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
 def _load_admin_runtime_settings():
     rows = run("SELECT key, value FROM admin_settings")
     loaded = dict(_ADMIN_SETTING_DEFAULTS)
-    bool_keys = {"ai_enabled", "vision_enabled", "mealplan_ai_enabled"}
-    float_keys = {"input_cost_usd_per_1m", "output_cost_usd_per_1m"}
+    bool_keys = {
+        "ai_enabled", "vision_enabled", "mealplan_ai_enabled",
+        "ai_text_enabled", "ai_voice_enabled", "ai_photo_enabled",
+        "ai_label_enabled", "ai_coach_enabled",
+    }
+    float_keys = {
+        "input_cost_usd_per_1m", "output_cost_usd_per_1m",
+        "free_period_spend_usd", "pro_period_spend_usd", "trial_period_spend_usd",
+        "global_monthly_spend_usd", "global_daily_spend_usd",
+    }
     string_keys = {"text_model", "vision_model"}
     for row in rows:
         key = str(row.get("key") or "")
@@ -618,6 +695,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_started_at BIGINT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_disabled INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_ai_limit_override INT DEFAULT -1")
 
@@ -964,6 +1042,11 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_ai_credit_ledger_uid_period ON ai_credit_ledger(uid,period_key,created_at DESC)")
     run("""CREATE TABLE IF NOT EXISTS ai_global_budget(
         month_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
+        spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
+        spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
+    )""")
+    run("""CREATE TABLE IF NOT EXISTS ai_global_daily_budget(
+        day_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
         spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
         spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
     )""")
@@ -2216,7 +2299,7 @@ async def _call_gemini_model_once(
     started_at = time.monotonic()
     cooldown_key = f"Gemini:{model}"
 
-    async with _ai_sem:
+    async with _ai_concurrency_slot():
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(min(max(float(timeout_sec), 1.0), 55.0), connect=4.0)
         ) as cl:
@@ -2375,7 +2458,7 @@ async def _call_gemini_raw_impl(
         if not _is_provider_on_cooldown(groq_cd):
             async def _groq_call():
                 try:
-                    async with _ai_sem:
+                    async with _ai_concurrency_slot():
                         return await asyncio.wait_for(
                             _call_openai_compatible(
                                 GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
@@ -2415,7 +2498,7 @@ async def _call_gemini_raw_impl(
             log.info("Skipping ProxyAPI model %s during provider cooldown", p_model)
             continue
         try:
-            async with _ai_sem:
+            async with _ai_concurrency_slot():
                 return await _call_openai_compatible(
                     p_url, p_key, p_model, f"ProxyAPI ({p_model})",
                     system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
@@ -3312,6 +3395,28 @@ def _current_month_str() -> str:
 def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge_credits: bool = True) -> dict:
     """Atomically reserve weighted credits and conservative spend budget before a model call."""
     credits = operation_credits(feature)
+    # Feature-level switches are enforced server-side before any provider call.
+    if not _get_admin_bool_setting("ai_enabled", True):
+        return {"ok": False, "reason": "ai_disabled"}
+    feature_switches = {
+        "food_text": "ai_text_enabled",
+        "food_voice": "ai_voice_enabled",
+        "food_photo": "ai_photo_enabled",
+        "food_label": "ai_label_enabled",
+        "coach": "ai_coach_enabled",
+        "meal_alternative": "ai_coach_enabled",
+        "ingredient_alternative": "ai_coach_enabled",
+        "prep_plan": "ai_coach_enabled",
+        "profile_tuning": "ai_coach_enabled",
+        "analytics_insight": "ai_coach_enabled",
+        "daily_mealplan": "mealplan_ai_enabled",
+        "weekly_mealplan": "mealplan_ai_enabled",
+    }
+    switch = feature_switches.get(feature)
+    if switch and not _get_admin_bool_setting(switch, True):
+        return {"ok": False, "reason": "feature_disabled"}
+    if feature in ("food_photo", "food_label") and not _get_admin_bool_setting("vision_enabled", True):
+        return {"ok": False, "reason": "feature_disabled"}
     # No provider call is allowed until real per-token prices are configured.
     # Zero/default rates must never be treated as free AI.
     input_rate = _get_admin_float_setting("input_cost_usd_per_1m", 0.0)
@@ -3326,11 +3431,13 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql(
-                "SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked FROM users WHERE id=? FOR UPDATE"
+                "SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,extra_ai_credits,is_blocked,ai_disabled,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=? FOR UPDATE"
             ), (int(uid),))
             user = cur.fetchone()
             if not user or int(user.get("is_blocked") or 0) == 1:
                 return {"ok": False, "reason": "blocked"}
+            if int(user.get("ai_disabled") or 0) == 1:
+                return {"ok": False, "reason": "user_ai_disabled"}
             existing = cur.execute(_pg_sql(
                 "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
             ), (event_id,)).fetchone()
@@ -3340,18 +3447,37 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 except Exception:
                     meta = {}
                 return {"ok": True, "duplicate": True, **meta}
+            rate_reason = _reserve_ai_rate_slot(int(uid))
+            if rate_reason:
+                return {"ok": False, "reason": rate_reason}
             is_pro = int(user.get("pro_until") or 0) > now_ts
-            tier = "pro" if is_pro else "free"
+            trial_started = int(user.get("pro_trial_started_at") or 0)
+            is_trial = bool(
+                is_pro and int(user.get("pro_trial_used") or 0) == 1 and trial_started > 0
+                and now_ts < trial_started + 3 * 86400
+                and int(user.get("pro_until") or 0) <= trial_started + 3 * 86400
+            )
+            tier = "pro" if is_pro else "free"  # ai_periods schema intentionally retains free/pro tiers
             anchor = int(user.get("pro_started_at") or 0) if is_pro else 0
             if is_pro and not anchor:
                 anchor = now_ts
                 cur.execute(_pg_sql("UPDATE users SET pro_started_at=? WHERE id=? AND COALESCE(pro_started_at,0)=0"), (anchor, int(uid)))
             start_ts, end_ts, period_key = rolling_period(now_ts, anchor if is_pro else None)
-            grant = PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS
-            spend_limit = PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD
+            grant_key = "trial_period_credits" if is_trial else ("pro_period_credits" if is_pro else "free_monthly_credits")
+            grant_default = 20 if is_trial else (PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+            configured_grant = _get_admin_int_setting(grant_key, grant_default)
+            user_free_override = user.get("free_ai_limit_override")
+            if not is_pro and user_free_override is not None and int(user_free_override) >= 0:
+                configured_grant = int(user_free_override)
+            grant = max(0, configured_grant)
+            spend_key = "trial_period_spend_usd" if is_trial else ("pro_period_spend_usd" if is_pro else "free_period_spend_usd")
+            spend_default = 0.15 if is_trial else float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
+            spend_limit = Decimal(str(_get_admin_float_setting(spend_key, spend_default)))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_periods(uid,period_key,tier,starts_at,ends_at,credits_granted,spend_limit_usd,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,period_key) DO NOTHING"
+                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,period_key) DO UPDATE SET "
+                "credits_granted=GREATEST(ai_periods.credits_used,EXCLUDED.credits_granted),"
+                "spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
             ), (int(uid), period_key, tier, start_ts, end_ts, grant, str(spend_limit), now_ts, now_ts))
             cur.execute(_pg_sql(
                 "SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,"
@@ -3364,11 +3490,20 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_used = int(period.get("daily_credits_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             daily_ops = int(period.get("daily_operations_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             photo_ops = int(period.get("photo_operations_used") or 0)
-            if not is_pro and daily_ops >= FREE_DAILY_OPERATIONS:
+            free_daily_ops = _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+            pro_daily_credits = _get_admin_int_setting(
+                "trial_daily_credits" if is_trial else "pro_daily_credits",
+                5 if is_trial else PRO_DAILY_CREDITS,
+            )
+            user_pro_override = user.get("pro_ai_limit_override")
+            if is_pro and not is_trial and user_pro_override is not None and int(user_pro_override) >= 0:
+                pro_daily_credits = int(user_pro_override)
+            free_photo_ops = _get_admin_int_setting("free_monthly_photo_operations", FREE_MONTHLY_PHOTO_OPERATIONS)
+            if not is_pro and daily_ops >= free_daily_ops:
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
-            if is_pro and daily_used + credits > PRO_DAILY_CREDITS:
+            if is_pro and daily_used + credits > pro_daily_credits:
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
-            if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= FREE_MONTHLY_PHOTO_OPERATIONS:
+            if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= free_photo_ops:
                 return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
             remaining = max(0, int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0))
             source = "ticket" if not charge_credits else "period"
@@ -3386,17 +3521,32 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             period_spend = Decimal(str(period.get("spend_actual_usd") or 0)) + Decimal(str(period.get("spend_reserved_usd") or 0))
             if period_spend + reserve_cost > Decimal(str(period.get("spend_limit_usd") or spend_limit)):
                 return {"ok": False, "reason": "user_spend_limit", "tier": tier, "period_key": period_key}
+            global_monthly_budget = _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
-                "ON CONFLICT(month_key) DO NOTHING"
-            ), (month_key, str(GLOBAL_MONTHLY_SPEND_USD), now_ts))
+                "ON CONFLICT(month_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
+            ), (month_key, str(global_monthly_budget), now_ts))
             cur.execute(_pg_sql(
                 "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=? FOR UPDATE"
             ), (month_key,))
             global_budget = cur.fetchone()
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
-            if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
+            if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or global_monthly_budget)):
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
+            global_daily_budget = _get_admin_float_setting("global_daily_spend_usd", 3.0)
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_global_daily_budget(day_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(day_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
+            ), (day_key, str(global_daily_budget), now_ts))
+            cur.execute(_pg_sql(
+                "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_daily_budget WHERE day_key=? FOR UPDATE"
+            ), (day_key,))
+            daily_budget = cur.fetchone()
+            daily_spend = Decimal(str(daily_budget.get("spend_actual_usd") or 0)) + Decimal(str(daily_budget.get("spend_reserved_usd") or 0))
+            if daily_spend + reserve_cost > Decimal(str(daily_budget.get("spend_limit_usd") or global_daily_budget)):
+                return {"ok": False, "reason": "global_daily_spend_limit", "tier": tier, "period_key": period_key}
+            # Global provider concurrency is enforced by _ai_concurrency_slot(),
+            # shared by text, photo, voice, coach and meal-plan provider calls.
             if extra_debit:
                 cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (extra_debit, int(uid)))
             if charge_credits:
@@ -3414,6 +3564,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             cur.execute(_pg_sql(
                 "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserve_cost), now_ts, month_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_global_daily_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE day_key=?"
+            ), (str(reserve_cost), now_ts, day_key))
             metadata = {"feature": feature, "tier": tier, "credits": credits,
                         "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
                         "period_key": period_key, "month_key": month_key, "day_key": day_key,
@@ -3477,6 +3630,10 @@ def _release_weighted_ai_credits(uid: int, request_id: str) -> None:
                 cur.execute(_pg_sql(
                     "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE month_key=?"
                 ), (reserved_cost, now_ts, month_key))
+            if day_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_global_daily_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE day_key=?"
+                ), (reserved_cost, now_ts, day_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3528,6 +3685,12 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
                 "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
                 "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserved_cost), str(cost), now_ts, month_key))
+            day_key = str(meta.get("day_key") or "")
+            if day_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_global_daily_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                    "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE day_key=?"
+                ), (str(reserved_cost), str(cost), now_ts, day_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,0,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3539,17 +3702,30 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
 
 
 def _weighted_billing_status(billing: dict) -> int:
-    return 503 if str((billing or {}).get("reason") or "") == "provider_pricing_not_configured" else 402
+    reason = str((billing or {}).get("reason") or "")
+    if reason in ("rate_limited", "global_rate_limited"):
+        return 429
+    if reason == "user_ai_disabled":
+        return 403
+    if reason in ("provider_pricing_not_configured", "ai_disabled", "feature_disabled", "concurrency_limit", "global_daily_spend_limit"):
+        return 503
+    return 402
 
 
 def _weighted_billing_message(billing: dict, fallback: str) -> str:
     reason = str((billing or {}).get("reason") or "")
     if reason == "provider_pricing_not_configured":
         return "AI временно недоступен: администратор ещё не настроил тарифы AI-провайдера. Попробуйте позже."
-    if reason == "global_spend_limit":
-        return "AI временно приостановлен: достигнут общий лимит расходов. Базовый дневник и ручные записи доступны."
+    if reason in ("global_spend_limit", "global_daily_spend_limit"):
+        return "AI временно приостановлен: достигнут общий дневной или месячный лимит расходов. Базовый дневник и ручные записи доступны."
     if reason == "user_spend_limit":
         return "Достигнут лимит AI-бюджета на ваш период. Базовый дневник и ручные записи остаются доступны."
+    if reason in ("ai_disabled", "feature_disabled", "user_ai_disabled"):
+        return "Доступ к функциям ИИ временно отключён. Базовый дневник и ручные записи доступны."
+    if reason in ("rate_limited", "global_rate_limited"):
+        return "Слишком много запросов к ИИ за короткое время. Подождите немного и попробуйте снова."
+    if reason == "concurrency_limit":
+        return "Сейчас ИИ обрабатывает много запросов. Попробуйте ещё раз через несколько секунд."
     if reason == "daily_limit":
         return "Дневной лимит AI-кредитов исчерпан. Попробуйте завтра или продолжайте вести дневник вручную."
     if reason == "photo_limit":
@@ -3559,23 +3735,57 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
 
 def _weighted_ai_status(uid: int) -> dict:
     now_ts = int(time.time())
-    user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
+    user = run("SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=?", (int(uid),))
     if not user:
         return {}
     is_pro = int(user[0].get("pro_until") or 0) > now_ts
+    trial_started = int(user[0].get("pro_trial_started_at") or 0)
+    is_trial = bool(
+        is_pro and int(user[0].get("pro_trial_used") or 0) == 1 and trial_started > 0
+        and now_ts < trial_started + 3 * 86400
+        and int(user[0].get("pro_until") or 0) <= trial_started + 3 * 86400
+    )
     start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
+    grant_key = "trial_period_credits" if is_trial else ("pro_period_credits" if is_pro else "free_monthly_credits")
+    grant_default = 20 if is_trial else (PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+    configured_grant = _get_admin_int_setting(grant_key, grant_default)
+    free_override = user[0].get("free_ai_limit_override")
+    if not is_pro and free_override is not None and int(free_override) >= 0:
+        configured_grant = int(free_override)
+    default_grant = max(0, configured_grant)
     rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
     if not rows:
-        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_used": 0, "credits_remaining": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_period_ends_at": end_ts}
+        daily_limit = (
+            _get_admin_int_setting("trial_daily_credits", 5) if is_trial
+            else int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+            else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
+            else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+        )
+        budget_key = "trial_period_spend_usd" if is_trial else ("pro_period_spend_usd" if is_pro else "free_period_spend_usd")
+        budget_default = 0.15 if is_trial else float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
+        return {"credit_tier": "trial" if is_trial else ("pro" if is_pro else "free"), "credits_granted": default_grant,
+                "credits_used": 0, "credits_remaining": default_grant,
+                "credits_period_ends_at": end_ts, "credits_daily_limit": daily_limit,
+                "ai_budget_limit_usd": _get_admin_float_setting(budget_key, budget_default),
+                "ai_budget_reserved_usd": 0.0, "ai_budget_charged_usd": 0.0}
     row = rows[0]
-    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
-            "credits_used": int(row.get("credits_used") or 0),
-            "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
+    used = int(row.get("credits_used") or 0)
+    granted = max(used, default_grant)
+    daily_limit = (
+        _get_admin_int_setting("trial_daily_credits", 5) if is_trial
+        else int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+        else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
+        else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+    )
+    return {"credit_tier": "trial" if is_trial else ("pro" if is_pro else "free"), "credits_granted": granted,
+            "credits_used": used, "credits_remaining": max(0, granted-used),
             "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
-            "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
+            "credits_daily_limit": daily_limit,
+            "ai_budget_limit_usd": _get_admin_float_setting(
+                "trial_period_spend_usd" if is_trial else ("pro_period_spend_usd" if is_pro else "free_period_spend_usd"),
+                0.15 if is_trial else float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
+            ),
             "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
             "ai_budget_charged_usd": float(row.get("spend_actual_usd") or 0)}
 
@@ -4044,8 +4254,9 @@ def _serialize_admin_user(u: dict) -> dict:
         "is_blocked": int(u.get("is_blocked") or 0) == 1,
         "free_ai_limit_override": int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1),
         "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
-        "default_free_ai_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
-        "default_pro_ai_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        "ai_disabled": int(u.get("ai_disabled") or 0) == 1,
+        "default_free_ai_limit": _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS),
+        "default_pro_ai_limit": _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS),
         "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
@@ -6529,6 +6740,18 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     pipeline_started = time.monotonic()
     tu = auth(x_init_data or init_data)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if int(u.get("ai_disabled") or 0) == 1:
+        raise HTTPException(403, "Доступ к функциям ИИ временно отключён администратором.")
+    if not _get_admin_bool_setting("ai_enabled", True):
+        raise HTTPException(503, "AI-функции временно отключены администратором.")
+    if r.image and (
+        not _get_admin_bool_setting("vision_enabled", True)
+        or not _get_admin_bool_setting("ai_photo_enabled", True)
+        or (r.label_mode and not _get_admin_bool_setting("ai_label_enabled", True))
+    ):
+        raise HTTPException(503, "Распознавание изображений временно отключено.")
+    if not r.image and not _get_admin_bool_setting("ai_text_enabled", True):
+        raise HTTPException(503, "Распознавание по тексту временно отключено.")
     log.info("AI timing stage=auth_user elapsed_ms=%s", int((time.monotonic() - pipeline_started) * 1000))
     if not check_flood(tu["id"], "ai"):
         raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
@@ -8165,9 +8388,27 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "WHERE provider='AI Relay' AND success=0 AND ts>=? ORDER BY ts DESC LIMIT 10",
         (now - 7 * 86400,)
     )
+    slow_calls = await arun(
+        "SELECT ts,uid,task,provider,model,duration_ms FROM ai_usage "
+        "WHERE ts>=? AND duration_ms>=4000 ORDER BY ts DESC LIMIT 15",
+        (now - 86400,)
+    )
+    top_ai_users = await arun(
+        "SELECT u.id,u.username,u.name,COUNT(*) AS calls,"
+        "COALESCE(SUM(a.total_tokens),0) AS tokens,COALESCE(SUM(a.estimated_cost_usd),0) AS estimated_cost_usd,"
+        "COALESCE(AVG(a.duration_ms),0) AS avg_ms "
+        "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
+        "WHERE a.ts>=? AND a.uid>0 GROUP BY u.id,u.username,u.name "
+        "ORDER BY estimated_cost_usd DESC,calls DESC LIMIT 10",
+        (now - 30 * 86400,)
+    )
     month_budget_rows = await arun(
         "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
         (_current_month_str(),),
+    )
+    daily_budget_rows = await arun(
+        "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_daily_budget WHERE day_key=?",
+        (_today_moscow_str(),),
     )
     credit_rows = await arun(
         "SELECT COUNT(*) AS periods,COALESCE(SUM(credits_granted),0) AS credits_granted,"
@@ -8192,6 +8433,19 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         else "ok"
     )
     result = {
+        "slow_calls_24h": [
+            {"ts": int(x.get("ts") or 0), "uid": int(x.get("uid") or 0),
+             "task": str(x.get("task") or ""), "provider": str(x.get("provider") or ""),
+             "model": str(x.get("model") or ""), "duration_ms": int(x.get("duration_ms") or 0)}
+            for x in slow_calls
+        ],
+        "top_ai_users_30d": [
+            {"id": int(x.get("id") or 0), "username": str(x.get("username") or ""),
+             "name": str(x.get("name") or ""), "calls": int(x.get("calls") or 0),
+             "tokens": int(x.get("tokens") or 0), "estimated_cost_usd": round(float(x.get("estimated_cost_usd") or 0), 6),
+             "avg_ms": round(float(x.get("avg_ms") or 0))}
+            for x in top_ai_users
+        ],
         "relay_monitoring": {
             "window_hours": 24,
             "status": relay_status,
@@ -8230,7 +8484,10 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "weighted_credits_used": int(credit_rows[0]["credits_used"] or 0),
         "weighted_spend_reserved_usd": round(float(credit_rows[0]["spend_reserved_usd"] or 0), 6),
         "weighted_spend_charged_usd": round(float(credit_rows[0]["spend_actual_usd"] or 0), 6),
-        "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else float(GLOBAL_MONTHLY_SPEND_USD),
+        "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
+        "global_daily_budget_limit_usd": round(float(daily_budget_rows[0]["spend_limit_usd"] or 0), 6) if daily_budget_rows else _get_admin_float_setting("global_daily_spend_usd", 3.0),
+        "global_daily_budget_reserved_usd": round(float(daily_budget_rows[0]["spend_reserved_usd"] or 0), 6) if daily_budget_rows else 0.0,
+        "global_daily_budget_charged_usd": round(float(daily_budget_rows[0]["spend_actual_usd"] or 0), 6) if daily_budget_rows else 0.0,
         "global_budget_reserved_usd": round(float(month_budget_rows[0]["spend_reserved_usd"] or 0), 6) if month_budget_rows else 0.0,
         "global_budget_charged_usd": round(float(month_budget_rows[0]["spend_actual_usd"] or 0), 6) if month_budget_rows else 0.0,
         "average_cost_per_user_usd": round(
@@ -8304,7 +8561,7 @@ async def admin_users(
 
 class AdminSubActionReq(BaseModel):
     target: str = Field(min_length=1, max_length=80)
-    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits", "block_user", "unblock_user", "set_ai_limits"]
+    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits", "block_user", "unblock_user", "set_ai_limits", "disable_ai", "enable_ai"]
     days: int = Field(30, ge=1, le=3650)
     amount: int = Field(0, ge=-10000, le=10000)
     free_limit: int | None = Field(default=None, ge=0, le=10000)
@@ -8369,6 +8626,14 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
             raise HTTPException(400, "Укажите оба лимита: Free и Premium.")
         await arun("UPDATE users SET free_ai_limit_override=?, pro_ai_limit_override=? WHERE id=?", (r.free_limit, r.pro_limit, uid))
         log_detail = f"set_ai_limits free={r.free_limit} premium={r.pro_limit}"
+    elif r.action == "disable_ai":
+        await arun("UPDATE users SET ai_disabled=1 WHERE id=?", (uid,))
+        notify_msg = "ℹ️ Доступ к функциям ИИ временно отключён администрацией. Дневник и ручные записи доступны."
+        log_detail = "disable_ai"
+    elif r.action == "enable_ai":
+        await arun("UPDATE users SET ai_disabled=0 WHERE id=?", (uid,))
+        notify_msg = "✅ Доступ к функциям ИИ восстановлен."
+        log_detail = "enable_ai"
 
     global _admin_stats_cache
     _admin_stats_cache = None
@@ -8761,22 +9026,45 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "ai_activity": ai_activity,
         "ai_usage": ai_usage_rows,
         "ai_usage_total": ai_usage_total[0] if ai_usage_total else {"calls": 0, "tokens": 0, "estimated_cost_usd": 0},
+        "ai_credits": _weighted_ai_status(uid),
         "admin_actions": actions,
     }
 
 
 
 class AdminAISettingsReq(BaseModel):
+    # Legacy request-count settings remain accepted for old admin clients.
     free_monthly_limit: int = Field(5, ge=0, le=10000)
     pro_daily_limit: int = Field(40, ge=0, le=10000)
     pro_monthly_cap: int = Field(100, ge=0, le=100000)
     ai_enabled: bool = True
     vision_enabled: bool = True
     mealplan_ai_enabled: bool = True
+    ai_text_enabled: bool = True
+    ai_voice_enabled: bool = True
+    ai_photo_enabled: bool = True
+    ai_label_enabled: bool = True
+    ai_coach_enabled: bool = True
+    free_monthly_credits: int = Field(FREE_MONTHLY_CREDITS, ge=0, le=100000)
+    free_daily_operations: int = Field(FREE_DAILY_OPERATIONS, ge=0, le=10000)
+    free_monthly_photo_operations: int = Field(FREE_MONTHLY_PHOTO_OPERATIONS, ge=0, le=10000)
+    pro_period_credits: int = Field(PRO_PERIOD_CREDITS, ge=0, le=100000)
+    pro_daily_credits: int = Field(PRO_DAILY_CREDITS, ge=0, le=10000)
+    trial_period_credits: int = Field(20, ge=0, le=100000)
+    trial_daily_credits: int = Field(5, ge=0, le=10000)
+    free_period_spend_usd: float = Field(float(FREE_MONTHLY_SPEND_USD), ge=0, le=100000)
+    pro_period_spend_usd: float = Field(float(PRO_PERIOD_SPEND_USD), ge=0, le=100000)
+    trial_period_spend_usd: float = Field(0.15, ge=0, le=100000)
+    global_monthly_spend_usd: float = Field(float(GLOBAL_MONTHLY_SPEND_USD), ge=0, le=1000000)
+    global_daily_spend_usd: float = Field(3.0, ge=0, le=100000)
+    ai_user_requests_per_minute: int = Field(8, ge=0, le=10000)
+    ai_global_requests_per_minute: int = Field(120, ge=0, le=100000)
+    ai_max_concurrent: int = Field(max(1, AI_CONCURRENCY), ge=1, le=1000)
     input_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
     output_cost_usd_per_1m: float = Field(0.0, ge=0, le=1000)
-    text_model: str = Field(AI_RELAY_TEXT_MODEL, min_length=1, max_length=120)
-    vision_model: str = Field(AI_RELAY_VISION_MODEL, min_length=1, max_length=120)
+    # Model IDs are intentionally not editable here: Relay routing stays untouched.
+    text_model: str | None = None
+    vision_model: str | None = None
 
 
 @app.get("/api/admin/ai-settings")
@@ -8789,6 +9077,26 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "ai_enabled": _get_admin_bool_setting("ai_enabled", True),
         "vision_enabled": _get_admin_bool_setting("vision_enabled", True),
         "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
+        "ai_text_enabled": _get_admin_bool_setting("ai_text_enabled", True),
+        "ai_voice_enabled": _get_admin_bool_setting("ai_voice_enabled", True),
+        "ai_photo_enabled": _get_admin_bool_setting("ai_photo_enabled", True),
+        "ai_label_enabled": _get_admin_bool_setting("ai_label_enabled", True),
+        "ai_coach_enabled": _get_admin_bool_setting("ai_coach_enabled", True),
+        "free_monthly_credits": _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS),
+        "free_daily_operations": _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS),
+        "free_monthly_photo_operations": _get_admin_int_setting("free_monthly_photo_operations", FREE_MONTHLY_PHOTO_OPERATIONS),
+        "pro_period_credits": _get_admin_int_setting("pro_period_credits", PRO_PERIOD_CREDITS),
+        "pro_daily_credits": _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS),
+        "trial_period_credits": _get_admin_int_setting("trial_period_credits", 20),
+        "trial_daily_credits": _get_admin_int_setting("trial_daily_credits", 5),
+        "free_period_spend_usd": _get_admin_float_setting("free_period_spend_usd", float(FREE_MONTHLY_SPEND_USD)),
+        "pro_period_spend_usd": _get_admin_float_setting("pro_period_spend_usd", float(PRO_PERIOD_SPEND_USD)),
+        "trial_period_spend_usd": _get_admin_float_setting("trial_period_spend_usd", 0.15),
+        "global_monthly_spend_usd": _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
+        "global_daily_spend_usd": _get_admin_float_setting("global_daily_spend_usd", 3.0),
+        "ai_user_requests_per_minute": _get_admin_int_setting("ai_user_requests_per_minute", 8),
+        "ai_global_requests_per_minute": _get_admin_int_setting("ai_global_requests_per_minute", 120),
+        "ai_max_concurrent": _get_admin_int_setting("ai_max_concurrent", max(1, AI_CONCURRENCY)),
         "input_cost_usd_per_1m": _get_admin_float_setting("input_cost_usd_per_1m", 0.0),
         "output_cost_usd_per_1m": _get_admin_float_setting("output_cost_usd_per_1m", 0.0),
         "pricing_configured": (
@@ -8803,8 +9111,21 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
 @app.post("/api/admin/ai-settings")
 async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x_init_data: str = Header(default="")):
     admin = require_admin(x_init_data or init_data)
-    values = r.model_dump()
+    values = r.model_dump(exclude_unset=True)
+    # Never allow this admin form to modify provider/model routing; Relay is a separate service.
+    values.pop("text_model", None)
+    values.pop("vision_model", None)
     await asyncio.to_thread(_save_admin_runtime_settings, values, int(admin["id"]))
+    current_budget = _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD))
+    await arun(
+        "UPDATE ai_global_budget SET spend_limit_usd=?,updated_at=? WHERE month_key=?",
+        (str(current_budget), int(time.time()), _current_month_str()),
+    )
+    current_daily_budget = _get_admin_float_setting("global_daily_spend_usd", 3.0)
+    await arun(
+        "UPDATE ai_global_daily_budget SET spend_limit_usd=?,updated_at=? WHERE day_key=?",
+        (str(current_daily_budget), int(time.time()), _today_moscow_str()),
+    )
     await arun(
         "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
         (int(time.time()), int(admin["id"]), int(admin["id"]), "ai_settings_update",
