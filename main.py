@@ -796,6 +796,7 @@ def init_db():
             quota_period TEXT NOT NULL DEFAULT '',
             lease_until BIGINT NOT NULL DEFAULT 0,
             attempts INT NOT NULL DEFAULT 0,
+            payload_hash TEXT NOT NULL DEFAULT '',
             created_at BIGINT NOT NULL,
             updated_at BIGINT NOT NULL,
             PRIMARY KEY(uid, request_id)
@@ -806,7 +807,9 @@ def init_db():
     run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS quota_period TEXT NOT NULL DEFAULT ''")
     run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS lease_until BIGINT NOT NULL DEFAULT 0")
     run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0")
+    run("ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS payload_hash TEXT NOT NULL DEFAULT ''")
     run("CREATE INDEX IF NOT EXISTS ix_ai_requests_updated ON ai_requests(updated_at)")
+    run("CREATE INDEX IF NOT EXISTS ix_ai_requests_payload_hash ON ai_requests(uid,payload_hash,created_at DESC) WHERE payload_hash <> ''")
     run(
         """
         CREATE TABLE IF NOT EXISTS telegram_updates(
@@ -2442,47 +2445,38 @@ async def _call_gemini_raw_impl(
                 log.warning("Direct ProxyAPI fallback failed (%s): %s", p_model, _err(exc))
         raise HTTPException(502, "ИИ через ProxyAPI временно недоступен. Попробуйте ещё раз через минуту.")
 
-    # Hedge the two fastest text routes. Groq GPT-OSS 20B is very fast and low-cost;
-    # Gemini Flash-Lite remains the independent fallback. Only valid JSON can win.
-    race_calls = []
-    models = _model_candidates() if AI_KEY else []
+    # Use a sequential text route instead of hedging providers in parallel.
+    # Cancelling a losing HTTP task does not guarantee the upstream provider
+    # stopped processing or billing the request, so a race can double provider cost.
     if not has_image and GROQ_API_KEY and GROQ_MODELS:
         groq_model = GROQ_MODELS[0]
         groq_cd = f"free:Groq:{groq_model}"
         if not _is_provider_on_cooldown(groq_cd):
-            async def _groq_call():
-                try:
-                    async with _ai_sem:
-                        return await asyncio.wait_for(
-                            _call_openai_compatible(
-                                GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
-                                system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
-                            ),
-                            timeout=35.0 if max_tokens > 1200 else 7.0,
-                        )
-                except Exception:
-                    _set_provider_cooldown(groq_cd, 60)
-                    raise
-            race_calls.append((f"Groq/{groq_model}", _groq_call()))
+            try:
+                async with _ai_sem:
+                    return await asyncio.wait_for(
+                        _call_openai_compatible(
+                            GROQ_BASE_URL, GROQ_API_KEY, groq_model, f"Groq ({groq_model})",
+                            system_prompt, parts, temp=temp, use_json_format=True, max_tokens=max_tokens,
+                        ),
+                        timeout=35.0 if max_tokens > 1200 else 7.0,
+                    )
+            except Exception as exc:
+                _set_provider_cooldown(groq_cd, 60)
+                last_err = f"Groq/{groq_model}: {_err(exc)}"
+                log.warning("Groq primary text route failed; trying Gemini fallback: %s", _err(exc))
 
     first_gemini = models[0] if models else ""
     if first_gemini and not _is_provider_on_cooldown(f"Gemini:{first_gemini}"):
-        race_calls.append((
-            f"Gemini/{first_gemini}",
-            _call_gemini_model_once(
+        try:
+            return await _call_gemini_model_once(
                 first_gemini, system_prompt, parts, schema, temp=temp,
                 timeout_sec=min(timeout_sec, 18.0 if has_image else 12.0), max_tokens=max_tokens,
-            ),
-        ))
-
-    if race_calls:
-        try:
-            winner = await _race_primary_ai(race_calls)
-            if winner:
-                return winner
+            )
         except Exception as exc:
             primary_err = primary_err or _err(exc)
-            last_err = _err(exc)
+            last_err = f"Gemini/{first_gemini}: {_err(exc)}"
+            log.warning("Gemini primary fallback failed (%s): %s", first_gemini, _err(exc))
 
     # If both fast text providers fail, use the paid Relay as a final text fallback.
     # This avoids making every ordinary food-text request wait for the slower Qwen route.
@@ -6556,9 +6550,9 @@ class AIReq(BaseModel):
 
 def _claim_ai_request_with_quota(
     uid: int, request_id: str, daily_limit: int, pro_limit: int, monthly_cap: int,
-    lease_seconds: int = 600,
+    lease_seconds: int = 600, payload_hash: str = "",
 ) -> tuple[str, dict | None, str, str]:
-    """Atomically claim an AI idempotency key and reserve quota exactly once."""
+    """Atomically claim an AI idempotency key and deduplicate identical concurrent payloads."""
     now_ts = int(time.time())
     cur_month = _current_month_str()
     today_str = _today_moscow_str()
@@ -6567,12 +6561,37 @@ def _claim_ai_request_with_quota(
         with conn.cursor() as cur:
             cur.execute(
                 _pg_sql(
-                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at,lease_until,attempts) "
-                    "VALUES(?,?,'processing',?,?,?,1) ON CONFLICT(uid,request_id) DO NOTHING"
+                    "INSERT INTO ai_requests(uid,request_id,status,created_at,updated_at,lease_until,attempts,payload_hash) "
+                    "VALUES(?,?,'processing',?,?,?,1,?) ON CONFLICT(uid,request_id) DO NOTHING"
                 ),
-                (int(uid), request_id, now_ts, now_ts, now_ts + lease_seconds),
+                (int(uid), request_id, now_ts, now_ts, now_ts + lease_seconds, str(payload_hash or "")[:128]),
             )
             created = cur.rowcount == 1
+            if created and payload_hash:
+                # Serialize identical payload claims across workers before reserving credits.
+                dedupe_lock_key = f"snapeat-ai:{int(uid)}:{str(payload_hash)[:128]}"
+                cur.execute(_pg_sql("SELECT pg_advisory_xact_lock(hashtextextended(?,0))"), (dedupe_lock_key,))
+                cur.execute(
+                    _pg_sql(
+                        "SELECT request_id,status,response_json,lease_until FROM ai_requests "
+                        "WHERE uid=? AND payload_hash=? AND created_at>=? AND request_id<>? "
+                        "ORDER BY created_at DESC LIMIT 1 FOR UPDATE"
+                    ),
+                    (int(uid), str(payload_hash)[:128], now_ts - 12, request_id),
+                )
+                duplicate = cur.fetchone()
+                if duplicate and duplicate.get("status") == "completed" and duplicate.get("response_json"):
+                    cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
+                    try:
+                        return "completed", json.loads(duplicate["response_json"]), "", ""
+                    except Exception:
+                        return "failed", None, "", ""
+                if duplicate and duplicate.get("status") == "processing":
+                    cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
+                    if int(duplicate.get("lease_until") or 0) > now_ts:
+                        return "processing", None, "", ""
+                    return "failed", None, "", ""
+
             if not created:
                 cur.execute(
                     _pg_sql(
@@ -6738,6 +6757,7 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
         _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
         _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
         _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+        payload_hash=cache_key,
     )
     log.info("AI timing stage=request_claim elapsed_ms=%s", int((time.monotonic() - claim_started) * 1000))
     if claim == "completed" and cached_response is not None:
