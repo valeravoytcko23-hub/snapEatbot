@@ -387,7 +387,8 @@ def _load_admin_runtime_settings():
     # Never let stale admin settings silently expand the 200 RUB monthly provider budget.
     loaded["input_cost_usd_per_1m"] = max(0.20, float(loaded.get("input_cost_usd_per_1m") or 0.0))
     loaded["output_cost_usd_per_1m"] = max(0.45, float(loaded.get("output_cost_usd_per_1m") or 0.0))
-    loaded["pro_period_budget_usd"] = min(0.45, float(loaded.get("pro_period_budget_usd") or 0.0))
+    loaded["free_period_budget_usd"] = min(0.0015, float(loaded.get("free_period_budget_usd") or 0.0))
+    loaded["pro_period_budget_usd"] = min(0.42, float(loaded.get("pro_period_budget_usd") or 0.0))
     loaded["global_monthly_budget_usd"] = min(2.25, float(loaded.get("global_monthly_budget_usd") or 0.0))
     loaded["global_daily_budget_usd"] = min(0.15, float(loaded.get("global_daily_budget_usd") or 0.0))
     with _ADMIN_RUNTIME_SETTINGS_LOCK:
