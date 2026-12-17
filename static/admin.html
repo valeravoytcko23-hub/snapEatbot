@@ -887,8 +887,8 @@
                 <div class="f1"><label>Кол-во кредитов</label><input id="actAmount" type="number" value="10" /></div>
               </div>
               <div class="row" style="margin-top:8px;gap:8px;">
-                <div class="f1"><label>Лимит AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : det.user.default_free_ai_limit}" /></div>
-                <div class="f1"><label>Лимит AI Premium / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : det.user.default_pro_ai_limit}" /></div>
+                <div class="f1"><label>Кредиты AI Free / месяц</label><input id="actFreeLimit" type="number" min="0" max="10000" value="${det.user.free_ai_limit_override >= 0 ? det.user.free_ai_limit_override : det.user.default_free_ai_limit}" /></div>
+                <div class="f1"><label>Кредиты AI Pro / день</label><input id="actProLimit" type="number" min="0" max="10000" value="${det.user.pro_ai_limit_override >= 0 ? det.user.pro_ai_limit_override : det.user.default_pro_ai_limit}" /></div>
               </div>
               <label style="display:flex;align-items:center;gap:6px;margin-top:8px;">
                 <input id="actNotify" type="checkbox" checked style="width:auto;margin:0;" /> Уведомить пользователя в боте
@@ -905,6 +905,12 @@
 
               <div class="item-row" style="margin-top:12px;">
                 <div class="row-tight">
+                  <span class="pill">${esc(det.ai_credits?.credit_tier || "free").toUpperCase()} · ${num(det.ai_credits?.credits_remaining)} / ${num(det.ai_credits?.credits_granted)} кредитов</span>
+                  <span class="pill">Дневной лимит: ${num(det.ai_credits?.credits_daily_limit)}</span>
+                  <span class="pill">Фото: ${num(det.ai_credits?.credits_photo_used)}</span>
+                  <span class="pill">Бюджет: ${num(det.ai_credits?.ai_budget_charged_usd).toFixed(4)} / ${num(det.ai_credits?.ai_budget_limit_usd).toFixed(2)}</span>
+                </div>
+                <div class="row-tight" style="margin-top:8px;">
                   <span class="pill">Регистрация: ${fmtTs(det.user.created_at)}</span>
                   <span class="pill accent">Использует: ${num(det.user.days_using)} дн.</span>
                   <span class="pill">Последний AI: ${fmtTs(det.last_ai_ts)}</span>
@@ -1265,6 +1271,10 @@
               </div>
               <div class="sub" style="margin-top:6px;">Суммы выше — консервативный внутренний бюджетный учёт по кредитам, а не подтверждённая сумма счёта AI-провайдера. Фактические тарифы провайдера и расходы должны сверяться отдельно.</div>
               ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз. · ${num(x.estimated_cost_usd).toFixed(4)}</b></div>`).join("")}
+              <h3 class="h3" style="margin-top:14px;">Медленные запросы за 24 часа (от 4 секунд)</h3>
+              ${(AI_USAGE.slow_calls_24h || []).map(x => `<div class="item-row sub"><div class="row"><span>${esc(x.task)} · ${esc(x.provider)}</span><b>${(num(x.duration_ms)/1000).toFixed(1)} сек.</b></div><div class="row"><span>Пользователь: ${num(x.uid)} · ${fmtTs(x.ts)}</span><button class="pill" onclick="USER_QUERY='${num(x.uid)}';USER_FILTER='all';switchTab('users')">Открыть</button></div></div>`).join("") || '<p class="sub">Запросов дольше 4 секунд нет.</p>'}
+              <h3 class="h3" style="margin-top:14px;">Топ пользователей по расходу за 30 дней</h3>
+              ${(AI_USAGE.top_ai_users_30d || []).map(x => `<div class="row sub" style="margin-top:7px;"><span>${esc(x.name || (x.username ? "@"+x.username : "ID "+x.id))} · ${num(x.calls)} выз.</span><b>${num(x.estimated_cost_usd).toFixed(4)} · ${num(x.tokens).toLocaleString("ru-RU")} ток.</b><button class="pill" onclick="USER_QUERY='${num(x.id)}';USER_FILTER='all';switchTab('users')">Открыть</button></div>`).join("") || '<p class="sub">Пока нет статистики по пользователям.</p>'}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
           </div>
 
