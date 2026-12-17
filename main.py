@@ -3423,9 +3423,6 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
     output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
     if input_rate <= 0 or output_rate <= 0:
         return {"ok": False, "reason": "provider_pricing_not_configured"}
-    rate_reason = _reserve_ai_rate_slot(int(uid))
-    if rate_reason:
-        return {"ok": False, "reason": rate_reason}
     now_ts = int(time.time())
     day_key = _today_moscow_str()
     month_key = _current_month_str()
@@ -3450,6 +3447,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 except Exception:
                     meta = {}
                 return {"ok": True, "duplicate": True, **meta}
+            rate_reason = _reserve_ai_rate_slot(int(uid))
+            if rate_reason:
+                return {"ok": False, "reason": rate_reason}
             is_pro = int(user.get("pro_until") or 0) > now_ts
             trial_started = int(user.get("pro_trial_started_at") or 0)
             is_trial = bool(
