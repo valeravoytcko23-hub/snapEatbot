@@ -3696,7 +3696,7 @@ def _weighted_billing_status(billing: dict) -> int:
         return 429
     if reason == "user_ai_disabled":
         return 403
-    if reason in ("provider_pricing_not_configured", "ai_disabled", "feature_disabled", "concurrency_limit"):
+    if reason in ("provider_pricing_not_configured", "ai_disabled", "feature_disabled", "concurrency_limit", "global_daily_spend_limit"):
         return 503
     return 402
 
@@ -3705,8 +3705,8 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
     reason = str((billing or {}).get("reason") or "")
     if reason == "provider_pricing_not_configured":
         return "AI временно недоступен: администратор ещё не настроил тарифы AI-провайдера. Попробуйте позже."
-    if reason == "global_spend_limit":
-        return "AI временно приостановлен: достигнут общий лимит расходов. Базовый дневник и ручные записи доступны."
+    if reason in ("global_spend_limit", "global_daily_spend_limit"):
+        return "AI временно приостановлен: достигнут общий дневной или месячный лимит расходов. Базовый дневник и ручные записи доступны."
     if reason == "user_spend_limit":
         return "Достигнут лимит AI-бюджета на ваш период. Базовый дневник и ручные записи остаются доступны."
     if reason in ("ai_disabled", "feature_disabled", "user_ai_disabled"):
