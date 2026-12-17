@@ -2140,7 +2140,7 @@
       const dailyPrice = (monthlyPrice / 30).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
       const priceLine = monthlyPrice.toLocaleString("ru-RU") + " ₽";
       const trialButton = ai.pro_trial_eligible
-        ? '<button class="btn accent" onclick="startProTrial()">🎁 Попробовать Pro бесплатно · 3 дня</button>'
+        ? '<button class="btn accent" onclick="startProTrial()">🎁 3 дня Pro бесплатно · без карты</button>'
         : "";
       const proFeatures = [
         ["AI-анализ еды", `${freeAiLimit} кредитов / месяц · 1 операция в день`, `${proMonthlyLimit} кредитов / 30 дней · до ${proDailyLimit} в день`],
@@ -2203,7 +2203,7 @@
     
         <div class="premium-included">
           <span class="premium-included-mark">✓</span>
-          <div><b>PRO берёт рутину на себя.</b><br>Меньше ручного поиска и подсчёта: недельное меню, умные замены и персональные инсайты собираются внутри SnapEat. Оплата на 30 дней, без автопродления.</div>
+          <div><b>PRO берёт рутину на себя.</b><br>Меньше ручного поиска и подсчёта: недельное меню, умные замены и персональные инсайты собираются внутри SnapEat. Пробный доступ без карты и автопродления. Оплата на 30 дней тоже без автопродления.</div>
         </div>
     
         <section class="premium-compare">
@@ -3123,11 +3123,11 @@
             <div class="profile-setting-card reminder-entry" style="margin-top:12px;background:var(--card2);border:1px solid var(--border);border-radius:16px;padding:11px 12px;">
               <div style="font-size:12.5px;font-weight:750;margin-bottom:7px;">🔔 Напоминание о дневнике</div>
               <div class="row" style="gap:8px;">
-                <label class="row-tight" style="margin:0;gap:7px;"><input id="reminderEnabled" type="checkbox" ${p.remind_on !== false && num(p.remind_on, 1) !== 0 ? "checked" : ""} style="width:18px;height:18px;" /> Включено</label>
+                <label class="row-tight" style="margin:0;gap:7px;"><input id="reminderEnabled" type="checkbox" ${Boolean(p.reminders_consent) && num(p.remind_on, 0) !== 0 ? "checked" : ""} style="width:18px;height:18px;" /> Включено</label>
                 <select id="reminderHour" style="max-width:120px;"><option value="18" ${num(p.remind_hour,20)===18?"selected":""}>18:00</option><option value="19" ${num(p.remind_hour,20)===19?"selected":""}>19:00</option><option value="20" ${num(p.remind_hour,20)===20?"selected":""}>20:00</option><option value="21" ${num(p.remind_hour,20)===21?"selected":""}>21:00</option><option value="22" ${num(p.remind_hour,20)===22?"selected":""}>22:00</option><option value="23" ${num(p.remind_hour,20)===23?"selected":""}>23:00</option></select>
                 <button class="btn sm" onclick="saveReminderSettings()">Сохранить</button>
               </div>
-              <p class="sub">Время по часовому поясу, указанному в Telegram.</p>
+              <p class="sub">По умолчанию выключено. Нажмите «Сохранить», чтобы явно включить напоминания. Отключить можно здесь же.</p>
             </div>
 
             <div class="profile-preferences-card"><b>Настройки интерфейса</b>
@@ -3234,17 +3234,19 @@
       COACH_DATA = null;
       const app = document.getElementById("app");
       if (app && !S) renderLoadingScreen();
+      trackAppOpenIfNeeded();
       try {
         LAST_ERROR = null;
         const tz = -new Date().getTimezoneOffset();
-        S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`);
-        trackAppOpenIfNeeded();
+        S = await api(`/api/state?day=${encodeURIComponent(SELECTED_DAY)}&today=${encodeURIComponent(localIsoDate(0))}&tz=${tz}`, { timeoutMs: 15000 });
+        trackConversion("app_load_success", "", "miniapp");
         trackOnboardingViewIfNeeded();
         render();
         renderPendingYkCheckoutNotice();
         if (TAB === "today") loadWeek();
         if (TAB === "plan") { loadMealPlans(); loadPantry(); }
       } catch (e) {
+        trackConversion("app_load_error", e && e.status ? `http_${e.status}` : "network", "miniapp");
         LAST_ERROR = e;
         if (!S) renderFallback(e);
         else toast(e.message || "Ошибка обновления");
