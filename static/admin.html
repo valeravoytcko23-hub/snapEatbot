@@ -877,6 +877,7 @@
                   <div class="sub">
                     ${det.user.is_pro ? `<span class="pill gold">👑 Premium (${det.user.pro_days_left} дн.)</span>` : (det.user.subscription_status === "expired" ? `<span class="pill danger">Подписка истекла</span>` : `<span class="pill">Free</span>`)}
                     ${det.user.is_blocked ? '<span class="pill danger">Заблокирован</span>' : '<span class="pill accent">Активен</span>'}
+                    ${det.user.ai_disabled ? '<span class="pill danger">ИИ отключён</span>' : '<span class="pill accent">ИИ доступен</span>'}
                     <span class="pill accent">+ИИ: ${det.user.extra_ai_credits}</span>
                     <span class="pill blue">Рационы: ${det.user.mealplan_credits}</span>
                     <span class="pill">Записей: ${det.entries_count}</span>
@@ -903,6 +904,7 @@
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'add_mealplan')">+Билет рациона</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'reset_limits')">Сброс квот</button>
                 <button class="btn sm secondary" onclick="runUserAction('${det.user.id}', 'set_ai_limits')">Сохранить AI-лимиты</button>
+                ${det.user.ai_disabled ? "<button class='btn sm' onclick=\"runUserAction('" + det.user.id + "', 'enable_ai')\">Включить ИИ</button>" : "<button class='btn sm danger' onclick=\"if(confirm('Отключить ИИ только этому пользователю?'))runUserAction('" + det.user.id + "', 'disable_ai')\">Отключить ИИ</button>"}
                 ${det.user.is_blocked ? "<button class='btn sm' onclick=\"runUserAction('" + det.user.id + "', 'unblock_user')\">Разблокировать</button>" : "<button class='btn sm danger' onclick=\"if(confirm('Заблокировать пользователя?'))runUserAction('" + det.user.id + "', 'block_user')\">Заблокировать</button>"}
               </div>
 
