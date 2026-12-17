@@ -7880,7 +7880,7 @@ async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_
     if not check_flood(uid, "yookassa_status"):
         raise HTTPException(429, "Слишком много проверок платежа. Подождите немного.")
     local_order = await arun(
-        "SELECT uid,status FROM payment_orders WHERE payment_id=? AND uid=? LIMIT 1",
+        "SELECT uid,status,item_id,payment_method FROM payment_orders WHERE payment_id=? AND uid=? LIMIT 1",
         (clean_id, uid),
     )
     if not local_order:
@@ -7889,7 +7889,15 @@ async def check_yookassa_payment_status(payment_id: str, init_data: str = "", x_
     metadata = verified.get("metadata") or {}
     if str(metadata.get("user_id") or "") != str(uid):
         raise HTTPException(403, "Этот платёж принадлежит другому пользователю")
-    await asyncio.to_thread(_update_yookassa_order_status, clean_id, str(verified.get("status") or "unknown"))
+    verified_status = str(verified.get("status") or "unknown").lower()
+    if verified_status in ("canceled", "failed"):
+        event_name = "payment_failed" if verified_status == "failed" else "payment_canceled"
+        await asyncio.to_thread(
+            _record_server_conversion, uid, event_name, str(local_order[0].get("item_id") or ""),
+            str(local_order[0].get("payment_method") or "yookassa"),
+            f"yookassa:{verified_status}:{clean_id}"
+        )
+    await asyncio.to_thread(_update_yookassa_order_status, clean_id, verified_status)
     valid, newly_credited = await _credit_verified_yookassa(clean_id, verified, int(user["id"]))
     already_credited = False
     if valid and not newly_credited:
