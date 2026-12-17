@@ -362,7 +362,9 @@ class P0HardeningContractTests(unittest.TestCase):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("FROM users WHERE last_seen > 0 AND COALESCE(is_blocked,0)=0", source)
         self.assertIn('reminders_enabled = int(u.get("reminders_consent") or 0) == 1', source)
-        self.assertIn('if reminders_enabled and u.get("kcal") is not None:', source)
+        self.assertIn("if reminders_enabled:", source)
+        self.assertIn("reminders_consent", source)
+        self.assertNotIn("не прервать серию", source)
 
     def test_onboarding_is_below_food_logging_and_402_paywall_is_not_duplicated(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
