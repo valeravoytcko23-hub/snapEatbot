@@ -79,7 +79,7 @@ class P0HardeningContractTests(unittest.TestCase):
         reserve_start = source.index("def _reserve_weighted_ai_credits(")
         reserve_end = source.index("def _settle_weighted_ai_credits(", reserve_start)
         reserve = source[reserve_start:reserve_end]
-        self.assertIn("SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked FROM users WHERE id=? FOR UPDATE", reserve)
+        self.assertIn("SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,extra_ai_credits,is_blocked,ai_disabled,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=? FOR UPDATE", reserve)
         self.assertIn("INSERT INTO ai_credit_ledger", reserve)
         self.assertIn("ON CONFLICT(event_id) DO NOTHING", reserve)
 
