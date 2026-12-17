@@ -6589,17 +6589,17 @@ def _claim_ai_request_with_quota(
                     (int(uid), str(payload_hash)[:128], now_ts - 12, request_id),
                 )
                 duplicate = cur.fetchone()
-                if duplicate:
+                if duplicate and duplicate.get("status") == "completed" and duplicate.get("response_json"):
                     cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
-                    if duplicate.get("status") == "completed" and duplicate.get("response_json"):
-                        try:
-                            return "completed", json.loads(duplicate["response_json"]), "", ""
-                        except Exception:
-                            return "failed", None, "", ""
-                    if duplicate.get("status") == "processing" and int(duplicate.get("lease_until") or 0) > now_ts:
-                        return "processing", None, "", ""
-                    if duplicate.get("status") == "processing":
+                    try:
+                        return "completed", json.loads(duplicate["response_json"]), "", ""
+                    except Exception:
                         return "failed", None, "", ""
+                if duplicate and duplicate.get("status") == "processing":
+                    cur.execute(_pg_sql("DELETE FROM ai_requests WHERE uid=? AND request_id=?"), (int(uid), request_id))
+                    if int(duplicate.get("lease_until") or 0) > now_ts:
+                        return "processing", None, "", ""
+                    return "failed", None, "", ""
 
             if not created:
                 cur.execute(
