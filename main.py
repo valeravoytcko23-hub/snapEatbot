@@ -6687,6 +6687,16 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     pipeline_started = time.monotonic()
     tu = auth(x_init_data or init_data)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if not _get_admin_bool_setting("ai_enabled", True):
+        raise HTTPException(503, "AI-функции временно отключены администратором.")
+    if r.image and (
+        not _get_admin_bool_setting("vision_enabled", True)
+        or not _get_admin_bool_setting("ai_photo_enabled", True)
+        or (r.label_mode and not _get_admin_bool_setting("ai_label_enabled", True))
+    ):
+        raise HTTPException(503, "Распознавание изображений временно отключено.")
+    if not r.image and not _get_admin_bool_setting("ai_text_enabled", True):
+        raise HTTPException(503, "Распознавание по тексту временно отключено.")
     log.info("AI timing stage=auth_user elapsed_ms=%s", int((time.monotonic() - pipeline_started) * 1000))
     if not check_flood(tu["id"], "ai"):
         raise HTTPException(429, "Слишком частые запросы. Подождите пару секунд.")
