@@ -317,8 +317,11 @@ _ADMIN_SETTING_DEFAULTS = {
     "free_monthly_photo_operations": FREE_MONTHLY_PHOTO_OPERATIONS,
     "pro_period_credits": PRO_PERIOD_CREDITS,
     "pro_daily_credits": PRO_DAILY_CREDITS,
+    "trial_period_credits": 20,
+    "trial_daily_credits": 5,
     "free_period_spend_usd": float(FREE_MONTHLY_SPEND_USD),
     "pro_period_spend_usd": float(PRO_PERIOD_SPEND_USD),
+    "trial_period_spend_usd": 0.15,
     "global_monthly_spend_usd": float(GLOBAL_MONTHLY_SPEND_USD),
     "ai_user_requests_per_minute": 8,
     "ai_global_requests_per_minute": 120,
@@ -366,7 +369,7 @@ def _load_admin_runtime_settings():
     }
     float_keys = {
         "input_cost_usd_per_1m", "output_cost_usd_per_1m",
-        "free_period_spend_usd", "pro_period_spend_usd", "global_monthly_spend_usd",
+        "free_period_spend_usd", "pro_period_spend_usd", "trial_period_spend_usd", "global_monthly_spend_usd",
     }
     string_keys = {"text_model", "vision_model"}
     for row in rows:
@@ -3371,7 +3374,7 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql(
-                "SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=? FOR UPDATE"
+                "SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,extra_ai_credits,is_blocked,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=? FOR UPDATE"
             ), (int(uid),))
             user = cur.fetchone()
             if not user or int(user.get("is_blocked") or 0) == 1:
@@ -3386,22 +3389,28 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                     meta = {}
                 return {"ok": True, "duplicate": True, **meta}
             is_pro = int(user.get("pro_until") or 0) > now_ts
-            tier = "pro" if is_pro else "free"
+            trial_started = int(user.get("pro_trial_started_at") or 0)
+            is_trial = bool(
+                is_pro and int(user.get("pro_trial_used") or 0) == 1 and trial_started > 0
+                and now_ts < trial_started + 3 * 86400
+                and int(user.get("pro_until") or 0) <= trial_started + 3 * 86400
+            )
+            tier = "pro" if is_pro else "free"  # ai_periods schema intentionally retains free/pro tiers
             anchor = int(user.get("pro_started_at") or 0) if is_pro else 0
             if is_pro and not anchor:
                 anchor = now_ts
                 cur.execute(_pg_sql("UPDATE users SET pro_started_at=? WHERE id=? AND COALESCE(pro_started_at,0)=0"), (anchor, int(uid)))
             start_ts, end_ts, period_key = rolling_period(now_ts, anchor if is_pro else None)
-            configured_grant = _get_admin_int_setting("pro_period_credits" if is_pro else "free_monthly_credits",
-                PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+            grant_key = "trial_period_credits" if is_trial else ("pro_period_credits" if is_pro else "free_monthly_credits")
+            grant_default = 20 if is_trial else (PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+            configured_grant = _get_admin_int_setting(grant_key, grant_default)
             user_free_override = user.get("free_ai_limit_override")
             if not is_pro and user_free_override is not None and int(user_free_override) >= 0:
                 configured_grant = int(user_free_override)
             grant = max(0, configured_grant)
-            spend_limit = Decimal(str(_get_admin_float_setting(
-                "pro_period_spend_usd" if is_pro else "free_period_spend_usd",
-                float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD),
-            )))
+            spend_key = "trial_period_spend_usd" if is_trial else ("pro_period_spend_usd" if is_pro else "free_period_spend_usd")
+            spend_default = 0.15 if is_trial else float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
+            spend_limit = Decimal(str(_get_admin_float_setting(spend_key, spend_default)))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_periods(uid,period_key,tier,starts_at,ends_at,credits_granted,spend_limit_usd,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,period_key) DO UPDATE SET "
@@ -3420,9 +3429,12 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_ops = int(period.get("daily_operations_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             photo_ops = int(period.get("photo_operations_used") or 0)
             free_daily_ops = _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
-            pro_daily_credits = _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS)
+            pro_daily_credits = _get_admin_int_setting(
+                "trial_daily_credits" if is_trial else "pro_daily_credits",
+                5 if is_trial else PRO_DAILY_CREDITS,
+            )
             user_pro_override = user.get("pro_ai_limit_override")
-            if is_pro and user_pro_override is not None and int(user_pro_override) >= 0:
+            if is_pro and not is_trial and user_pro_override is not None and int(user_pro_override) >= 0:
                 pro_daily_credits = int(user_pro_override)
             free_photo_ops = _get_admin_int_setting("free_monthly_photo_operations", FREE_MONTHLY_PHOTO_OPERATIONS)
             if not is_pro and daily_ops >= free_daily_ops:
@@ -3650,13 +3662,20 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
 
 def _weighted_ai_status(uid: int) -> dict:
     now_ts = int(time.time())
-    user = run("SELECT pro_until,pro_started_at,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=?", (int(uid),))
+    user = run("SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=?", (int(uid),))
     if not user:
         return {}
     is_pro = int(user[0].get("pro_until") or 0) > now_ts
+    trial_started = int(user[0].get("pro_trial_started_at") or 0)
+    is_trial = bool(
+        is_pro and int(user[0].get("pro_trial_used") or 0) == 1 and trial_started > 0
+        and now_ts < trial_started + 3 * 86400
+        and int(user[0].get("pro_until") or 0) <= trial_started + 3 * 86400
+    )
     start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
-    configured_grant = _get_admin_int_setting("pro_period_credits" if is_pro else "free_monthly_credits",
-        PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+    grant_key = "trial_period_credits" if is_trial else ("pro_period_credits" if is_pro else "free_monthly_credits")
+    grant_default = 20 if is_trial else (PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS)
+    configured_grant = _get_admin_int_setting(grant_key, grant_default)
     free_override = user[0].get("free_ai_limit_override")
     if not is_pro and free_override is not None and int(free_override) >= 0:
         configured_grant = int(free_override)
@@ -3664,22 +3683,24 @@ def _weighted_ai_status(uid: int) -> dict:
     rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
     if not rows:
         daily_limit = (
-            int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+            _get_admin_int_setting("trial_daily_credits", 5) if is_trial
+            else int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
             else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
             else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
         )
-        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": default_grant,
+        return {"credit_tier": "trial" if is_trial else ("pro" if is_pro else "free"), "credits_granted": default_grant,
                 "credits_used": 0, "credits_remaining": default_grant,
                 "credits_period_ends_at": end_ts, "credits_daily_limit": daily_limit}
     row = rows[0]
     used = int(row.get("credits_used") or 0)
     granted = max(used, default_grant)
     daily_limit = (
-        int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+        _get_admin_int_setting("trial_daily_credits", 5) if is_trial
+        else int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
         else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
         else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
     )
-    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": granted,
+    return {"credit_tier": "trial" if is_trial else ("pro" if is_pro else "free"), "credits_granted": granted,
             "credits_used": used, "credits_remaining": max(0, granted-used),
             "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
@@ -8924,8 +8945,11 @@ class AdminAISettingsReq(BaseModel):
     free_monthly_photo_operations: int = Field(FREE_MONTHLY_PHOTO_OPERATIONS, ge=0, le=10000)
     pro_period_credits: int = Field(PRO_PERIOD_CREDITS, ge=0, le=100000)
     pro_daily_credits: int = Field(PRO_DAILY_CREDITS, ge=0, le=10000)
+    trial_period_credits: int = Field(20, ge=0, le=100000)
+    trial_daily_credits: int = Field(5, ge=0, le=10000)
     free_period_spend_usd: float = Field(float(FREE_MONTHLY_SPEND_USD), ge=0, le=100000)
     pro_period_spend_usd: float = Field(float(PRO_PERIOD_SPEND_USD), ge=0, le=100000)
+    trial_period_spend_usd: float = Field(0.15, ge=0, le=100000)
     global_monthly_spend_usd: float = Field(float(GLOBAL_MONTHLY_SPEND_USD), ge=0, le=1000000)
     ai_user_requests_per_minute: int = Field(8, ge=0, le=10000)
     ai_global_requests_per_minute: int = Field(120, ge=0, le=100000)
@@ -8957,8 +8981,11 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "free_monthly_photo_operations": _get_admin_int_setting("free_monthly_photo_operations", FREE_MONTHLY_PHOTO_OPERATIONS),
         "pro_period_credits": _get_admin_int_setting("pro_period_credits", PRO_PERIOD_CREDITS),
         "pro_daily_credits": _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS),
+        "trial_period_credits": _get_admin_int_setting("trial_period_credits", 20),
+        "trial_daily_credits": _get_admin_int_setting("trial_daily_credits", 5),
         "free_period_spend_usd": _get_admin_float_setting("free_period_spend_usd", float(FREE_MONTHLY_SPEND_USD)),
         "pro_period_spend_usd": _get_admin_float_setting("pro_period_spend_usd", float(PRO_PERIOD_SPEND_USD)),
+        "trial_period_spend_usd": _get_admin_float_setting("trial_period_spend_usd", 0.15),
         "global_monthly_spend_usd": _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
         "ai_user_requests_per_minute": _get_admin_int_setting("ai_user_requests_per_minute", 8),
         "ai_global_requests_per_minute": _get_admin_int_setting("ai_global_requests_per_minute", 120),
