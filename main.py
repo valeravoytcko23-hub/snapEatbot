@@ -1677,8 +1677,10 @@ def compress_food_image_bytes(
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
             return base64.b64encode(buf.getvalue()).decode("ascii"), "image/jpeg"
-    except Exception:
-        return base64.b64encode(raw_bytes).decode("ascii"), "image/jpeg"
+    except Exception as exc:
+        # Never label original PNG/WEBP/GIF bytes as JPEG: that corrupts the
+        # vision payload and turns a recoverable bad image into a provider error.
+        raise ValueError("Не удалось прочитать или подготовить изображение. Выберите другое фото.") from exc
 
 
 def _num_from_val(val, default: float = 0.0) -> float:
@@ -6077,39 +6079,68 @@ async def product_search(q: str = "", init_data: str = "", x_init_data: str = He
     ]}
 
 
+def _barcode_lookup_candidates(raw_code: str, barcode_format: str = "") -> list[str]:
+    """Return canonical GTIN representations for UPC/EAN catalogue lookup."""
+    code = re.sub(r"\D", "", str(raw_code or ""))
+    candidates = [code]
+    fmt = str(barcode_format or "").strip().lower().replace("-", "_")
+    if fmt == "upc_e" and len(code) == 8 and code[0] in "01":
+        ns, x1, x2, x3, x4, x5, x6, check = code
+        if x6 in "012":
+            upc_body = ns + x1 + x2 + x6 + "0000" + x3 + x4 + x5
+        elif x6 == "3":
+            upc_body = ns + x1 + x2 + x3 + "00000" + x4 + x5
+        elif x6 == "4":
+            upc_body = ns + x1 + x2 + x3 + x4 + "00000" + x5
+        else:
+            upc_body = ns + x1 + x2 + x3 + x4 + x5 + "0000" + x6
+        total = sum(int(ch) * (3 if (len(upc_body) - idx) % 2 else 1)
+                    for idx, ch in enumerate(upc_body))
+        expected = str((10 - total % 10) % 10)
+        if expected == check:
+            candidates.insert(0, upc_body + check)
+    if len(code) == 12:
+        candidates.append("0" + code)
+    elif len(code) == 14 and code.startswith("0"):
+        candidates.append(code[1:])
+    return list(dict.fromkeys(x for x in candidates if 8 <= len(x) <= 14))
+
+
 @app.get("/api/barcode/{code}")
-async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Header(default="")):
+async def barcode_lookup(code: str, barcode_format: str = "", init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
     if not check_flood(tu["id"], "barcode"):
         raise HTTPException(429, "Слишком частые проверки штрихкода. Подождите немного.")
     code = re.sub(r"\D", "", code or "")
     if not (8 <= len(code) <= 14):
         raise HTTPException(400, "Введите корректный штрихкод (8–14 цифр)")
-    cache_key = f"barcode:{code}"
+    lookup_codes = _barcode_lookup_candidates(code, barcode_format)
+    cache_key = f"barcode:{code}:{str(barcode_format or '').lower()}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return json.loads(json.dumps(cached))
-    # Durable DB cache first; this avoids repeated external calls and works
-    # even when Open Food Facts is temporarily unavailable.
+    # Durable DB cache first; UPC-A/GTIN packaging variants may be stored
+    # under their canonical EAN representation.
     try:
-        stored = await arun(
-            "SELECT name,brand,quantity,kcal_100,p_100,f_100,c_100,source FROM food_products WHERE barcode=?",
-            (code,),
-        )
-        if stored:
-            row = stored[0]
-            cached_item = _normalize_ai_item({
-                "name": row["name"], "grams": 100, "kcal": row["kcal_100"],
-                "p": row["p_100"], "f": row["f_100"], "c": row["c_100"],
-            })
-            if cached_item:
-                cached_item["brand"] = row.get("brand") or ""
-                cached_item["quantity"] = row.get("quantity") or ""
-                cached_item["source"] = row.get("source") or "SnapEat"
-                result = {"item": cached_item, "source": cached_item["source"],
-                          "warning": "Значения сохранены в базе SnapEat. Сверьте с упаковкой."}
-                _cache_set(cache_key, result)
-                return result
+        for lookup_code in lookup_codes:
+            stored = await arun(
+                "SELECT name,brand,quantity,kcal_100,p_100,f_100,c_100,source FROM food_products WHERE barcode=?",
+                (lookup_code,),
+            )
+            if stored:
+                row = stored[0]
+                cached_item = _normalize_ai_item({
+                    "name": row["name"], "grams": 100, "kcal": row["kcal_100"],
+                    "p": row["p_100"], "f": row["f_100"], "c": row["c_100"],
+                })
+                if cached_item:
+                    cached_item["brand"] = row.get("brand") or ""
+                    cached_item["quantity"] = row.get("quantity") or ""
+                    cached_item["source"] = row.get("source") or "SnapEat"
+                    result = {"item": cached_item, "source": cached_item["source"],
+                              "warning": "Значения сохранены в базе SnapEat. Сверьте с упаковкой."}
+                    _cache_set(cache_key, result)
+                    return result
     except Exception as exc:
         log.warning("Product catalogue lookup unavailable: %s", _err(exc))
 
@@ -6135,13 +6166,22 @@ async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Head
             timeout=httpx.Timeout(5.0, connect=2.0),
             headers={"User-Agent": "SnapEat/1.1 (nutrition diary)"},
         ) as client:
-            # v2 is the primary API. Some older catalogue records are still
-            # exposed by the v0 compatibility endpoint, so retry there on a miss.
-            payload = await _off_get(client, f"https://world.openfoodfacts.org/api/v2/product/{code}.json")
-            product = (payload or {}).get("product") or {}
-            name = str(product.get("product_name") or product.get("product_name_en") or "").strip()
-            if not payload or payload.get("status") != 1 or not name:
-                payload = await _off_get(client, f"https://world.openfoodfacts.org/api/v0/product/{code}.json")
+            # Try canonical UPC/EAN forms: many UPC-A products are indexed
+            # with a leading zero as EAN-13; UPC-E camera values are expanded above.
+            payload = None
+            matched_code = code
+            for lookup_code in lookup_codes:
+                candidate = await _off_get(client, f"https://world.openfoodfacts.org/api/v2/product/{lookup_code}.json")
+                candidate_product = (candidate or {}).get("product") or {}
+                candidate_name = str(candidate_product.get("product_name") or candidate_product.get("product_name_en") or "").strip()
+                if not candidate or candidate.get("status") != 1 or not candidate_name:
+                    candidate = await _off_get(client, f"https://world.openfoodfacts.org/api/v0/product/{lookup_code}.json")
+                    candidate_product = (candidate or {}).get("product") or {}
+                    candidate_name = str(candidate_product.get("product_name") or candidate_product.get("product_name_en") or "").strip()
+                if candidate and candidate.get("status") == 1 and candidate_name:
+                    payload = candidate
+                    matched_code = lookup_code
+                    break
     except HTTPException:
         raise
     except Exception as exc:
@@ -6188,7 +6228,7 @@ async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Head
                 kcal_100=EXCLUDED.kcal_100, p_100=EXCLUDED.p_100,
                 f_100=EXCLUDED.f_100, c_100=EXCLUDED.c_100,
                 source=EXCLUDED.source, updated_at=EXCLUDED.updated_at""",
-            (code, item["name"], item.get("brand", ""), item.get("quantity", ""),
+            (matched_code, item["name"], item.get("brand", ""), item.get("quantity", ""),
              float(item.get("kcal") or 0), float(item.get("p") or 0),
              float(item.get("f") or 0), float(item.get("c") or 0),
              "Open Food Facts", int(time.time()), int(time.time())),

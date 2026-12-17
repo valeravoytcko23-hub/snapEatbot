@@ -49,7 +49,9 @@ class FoodRecognitionFlowTests(unittest.TestCase):
         end = backend.index('@app.get("/api/suggest")', start)
         handler = backend[start:end]
         self.assertIn("if response.status_code == 404:", handler)
-        self.assertIn("/api/v0/product/{code}.json", handler)
+        self.assertIn("/api/v0/product/{lookup_code}.json", handler)
+        self.assertIn("_barcode_lookup_candidates(code, barcode_format)", handler)
+        self.assertIn("for lookup_code in lookup_codes", handler)
         self.assertIn('raise HTTPException(404, "Продукт не найден в базе штрихкодов.', handler)
         self.assertIn("except HTTPException:", handler)
 
