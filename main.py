@@ -3672,17 +3672,22 @@ def _weighted_ai_status(uid: int) -> dict:
                 "credits_used": 0, "credits_remaining": default_grant,
                 "credits_period_ends_at": end_ts, "credits_daily_limit": daily_limit}
     row = rows[0]
-    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
-            "credits_used": int(row.get("credits_used") or 0),
-            "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
+    used = int(row.get("credits_used") or 0)
+    granted = max(used, default_grant)
+    daily_limit = (
+        int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
+        else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
+        else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+    )
+    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": granted,
+            "credits_used": used, "credits_remaining": max(0, granted-used),
             "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
-            "credits_daily_limit": (
-                int(user[0].get("pro_ai_limit_override")) if is_pro and user[0].get("pro_ai_limit_override") is not None and int(user[0].get("pro_ai_limit_override")) >= 0
-                else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
-                else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+            "credits_daily_limit": daily_limit,
+            "ai_budget_limit_usd": _get_admin_float_setting(
+                "pro_period_spend_usd" if is_pro else "free_period_spend_usd",
+                float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
             ),
-            "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
             "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
             "ai_budget_charged_usd": float(row.get("spend_actual_usd") or 0)}
 
