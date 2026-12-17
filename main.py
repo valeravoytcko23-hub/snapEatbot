@@ -5496,7 +5496,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
         end_d = local_dt.date()
         start_d = end_d - timedelta(days=6)
         w_rows = await arun(
-            "SELECT day, SUM(kcal) AS k, SUM(p) AS protein, COUNT(DISTINCT meal) AS meals "
+            "SELECT day, COUNT(DISTINCT meal) AS meals "
             "FROM entries WHERE uid=? AND day BETWEEN ? AND ? GROUP BY day",
             (uid, start_d.isoformat(), end_d.isoformat()),
         )
@@ -5504,24 +5504,14 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
             await arun("UPDATE users SET last_weekly_digest=? WHERE id=?", (local_day, uid))
         if w_rows:
             active_days = len(w_rows)
-            avg_kcal = round(sum(float(r.get("k") or 0) for r in w_rows) / max(1, active_days))
-            avg_protein = round(sum(float(r.get("protein") or 0) for r in w_rows) / max(1, active_days))
             meal_count = sum(int(r.get("meals") or 0) for r in w_rows)
-            current_streak = await asyncio.to_thread(calc_streak, uid, local_day)
-            w_pts = await arun("SELECT weight FROM weights WHERE uid=? ORDER BY day DESC LIMIT 2", (uid,))
-            w_delta_txt = ""
-            if len(w_pts) >= 2:
-                diff_w = round(float(w_pts[0]["weight"]) - float(w_pts[1]["weight"]), 1)
-                w_delta_txt = f" · Вес: {diff_w:+.1f} кг"
             await arun("UPDATE users SET last_weekly_digest=? WHERE id=?", (local_day, uid))
             try:
                 await bot.send_message(
                     uid,
                     f"📊 <b>Твой отчёт за 7 дней</b>\n"
-                    f"🥗 Дневник: {active_days}/7 дней · приёмов пищи: {meal_count}\n"
-                    f"🔥 Средняя калорийность: ~{avg_kcal} ккал · белок: ~{avg_protein} г/день\n"
-                    f"🏅 Текущая серия: {current_streak} дн.{w_delta_txt}\n"
-                    "Продолжай в комфортном темпе — важна регулярность, а не идеальные цифры.",
+                    f"🥗 Дневник: {active_days}/7 дней · отмечено приёмов пищи: {meal_count}\n"
+                    "Пропуски — это нормально. Возвращайся к дневнику в комфортном темпе.",
                     parse_mode="HTML",
                     reply_markup=kb,
                 )
@@ -5539,32 +5529,29 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
             try:
                 if reminder_stage == 72 * 3600:
                     message = (
-                        "💚 Давно не виделись! Вернись в SnapEat — добавь любой приём пищи, "
-                        "и я помогу снова собрать картину твоего питания. Начинать заново не нужно."
+                        "💚 Давно не открывал(а) SnapEat. Если дневник сейчас полезен, "
+                        "можно вернуться и продолжить с того места, где остановился(ась)."
                     )
                 else:
                     message = (
-                        "👋 Как прошёл день? Запиши хотя бы один приём пищи в SnapEat — "
-                        "это займёт меньше минуты и поможет не терять ритм."
+                        "👋 Если удобно, загляни в SnapEat и добавь запись. "
+                        "Если сегодня не до этого — ничего страшного."
                     )
                 await bot.send_message(uid, message, reply_markup=kb)
             except Exception:
                 pass
 
-    if reminders_enabled and u.get("kcal") is not None:
+    if reminders_enabled:
         target_hour = u.get("remind_hour") if u.get("remind_hour") is not None else 20
         if u.get("last_reminded") != local_day and local_hour == target_hour:
             _, tot = await asyncio.to_thread(day_totals, uid, local_day)
-            rem_kcal = round((u["kcal"] or 0) - tot["kcal"])
             await arun("UPDATE users SET last_reminded=? WHERE id=?", (local_day, uid))
             if tot["kcal"] == 0:
-                msg = "👋 Привет! Ты ещё не записал(а) еду за сегодня. Загляни в дневник, чтобы не прервать серию!"
-            elif rem_kcal > 150:
-                msg = f"🍽 До дневной цели осталось <b>{rem_kcal} ккал</b>. Не забудь записать ужин или перекус!"
+                msg = "👋 Если удобно, можешь отметить еду за сегодня. Пропущенные дни — это нормально."
             else:
                 return
             try:
-                await bot.send_message(uid, msg, parse_mode="HTML", reply_markup=kb)
+                await bot.send_message(uid, msg, reply_markup=kb)
             except Exception:
                 pass
 
