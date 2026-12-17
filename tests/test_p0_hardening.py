@@ -512,6 +512,38 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn('AI timing stage=total', source)
 
 
+    def test_zero_ai_spend_budgets_fail_closed(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _reserve_weighted_ai_credits(")
+        end = source.index("def _release_weighted_ai_credits(", start)
+        reserve = source[start:end]
+        self.assertIn("period_limit_raw is None", reserve)
+        self.assertIn("if period_limit <= 0:", reserve)
+        self.assertIn("global_limit_raw is None", reserve)
+        self.assertIn("if global_limit <= 0 or", reserve)
+        self.assertIn("daily_limit_raw is None", reserve)
+        self.assertIn("if daily_limit <= 0 or", reserve)
+        self.assertNotIn('global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD', reserve)
+        self.assertNotIn('daily_budget.get("spend_limit_usd") or daily_budget_limit', reserve)
+
+    def test_admin_ai_budget_save_persists_effective_clamped_values(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index('@app.post("/api/admin/ai-settings")')
+        end = source.index('@app.get("/api/admin/ai-health")', start)
+        endpoint = source[start:end]
+        self.assertIn("_save_admin_runtime_settings, values", endpoint)
+        self.assertIn('values[budget_key] = _get_admin_float_setting(budget_key, values[budget_key])', endpoint)
+        self.assertIn('str(values["global_monthly_budget_usd"])', endpoint)
+        self.assertIn('str(values["global_daily_budget_usd"])', endpoint)
+
+    def test_admin_ai_budget_form_fallbacks_match_server_caps(self):
+        source = (ROOT / "static" / "admin.html").read_text(encoding="utf-8")
+        self.assertIn('global_monthly_budget_usd, 2.25', source)
+        self.assertIn('global_daily_budget_usd, 0.15', source)
+        self.assertIn('free_period_budget_usd, 0.0015', source)
+        self.assertIn('pro_period_budget_usd, 0.42', source)
+
+
 if __name__ == "__main__":
     unittest.main()
 
