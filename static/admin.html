@@ -686,6 +686,8 @@
         global_daily_budget_usd: num(document.getElementById("aiDailyBudget")?.value, 2.78),
         ai_user_requests_per_minute: num(document.getElementById("aiRpmLimit")?.value, 6),
         ai_global_concurrency_limit: num(document.getElementById("aiConcurrency")?.value, 8),
+        ai_text_timeout_seconds: num(document.getElementById("aiTextTimeout")?.value, 30),
+        ai_vision_timeout_seconds: num(document.getElementById("aiVisionTimeout")?.value, 45),
         ai_enabled: Boolean(document.getElementById("aiEnabled")?.checked),
         vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
         mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked),
@@ -1245,6 +1247,10 @@
             <div class="row" style="gap:8px;margin-top:8px;">
               <div class="f1"><label>Запросов на пользователя / минуту</label><input id="aiRpmLimit" type="number" min="1" max="600" value="${num(cfg.ai_user_requests_per_minute, 6)}" /></div>
               <div class="f1"><label>Одновременных AI-запросов глобально</label><input id="aiConcurrency" type="number" min="1" max="100" value="${num(cfg.ai_global_concurrency_limit, 8)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Макс. ожидание текста · секунд</label><input id="aiTextTimeout" type="number" min="1" max="30" value="${num(cfg.ai_text_timeout_seconds, 30)}" /></div>
+              <div class="f1"><label>Макс. ожидание фото · секунд</label><input id="aiVisionTimeout" type="number" min="1" max="45" value="${num(cfg.ai_vision_timeout_seconds, 45)}" /></div>
             </div>
             <div class="row" style="gap:8px;margin-top:8px;">
               <div class="f1"><label>Цена входа · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m, 0)}" /></div>
