@@ -270,7 +270,7 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS", source)
         self.assertIn("pro_trial_used INT DEFAULT 0", source)
         self.assertIn('@app.post("/api/pro/trial/start")', source)
-        self.assertIn("saved_meals < 2", source)
+        self.assertIn("saved_meals < 1", source)
         self.assertIn("paid_before", source)
         self.assertIn("pro_trial_eligible", source)
         self.assertIn("startProTrial()", frontend)
@@ -361,7 +361,8 @@ class P0HardeningContractTests(unittest.TestCase):
     def test_reminders_include_unprofiled_users_but_exclude_blocked_users(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         self.assertIn("FROM users WHERE last_seen > 0 AND COALESCE(is_blocked,0)=0", source)
-        self.assertIn('if int(u.get("remind_on") or 0) == 1 and u.get("kcal") is not None:', source)
+        self.assertIn('reminders_enabled = int(u.get("reminders_consent") or 0) == 1', source)
+        self.assertIn('if reminders_enabled and u.get("kcal") is not None:', source)
 
     def test_onboarding_is_below_food_logging_and_402_paywall_is_not_duplicated(self):
         source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
