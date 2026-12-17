@@ -619,7 +619,8 @@ def _collect_init_db_statements():
         ref_by BIGINT,
         ref_count INT DEFAULT 0,
         remind_hour INT DEFAULT 20,
-        remind_on INT DEFAULT 1,
+        remind_on INT DEFAULT 0,
+        reminders_consent INT NOT NULL DEFAULT 0,
         last_reminded TEXT DEFAULT '',
         tz_offset INT DEFAULT 180,
         created_at BIGINT DEFAULT 0,
@@ -650,6 +651,8 @@ def _collect_init_db_statements():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_nudge_ts BIGINT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_subscribed INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS channel_prompt_shown INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS reminders_consent INT NOT NULL DEFAULT 0")
+    run("ALTER TABLE users ALTER COLUMN remind_on SET DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_meal_copy_day TEXT DEFAULT ''")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_used INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_started_at BIGINT DEFAULT 0")
@@ -1431,6 +1434,7 @@ def auth(init: str) -> dict:
         if now_ts - auth_date > max_auth_age or auth_date > now_ts + 60:
             raise ValueError
         user_data = json.loads(data["user"])
+        user_data["_start_param"] = str(data.get("start_param") or "")[:64]
         user_id = int(user_data.get("id") or 0)
         if user_id:
             # The AI endpoint skips this duplicate lookup only while its user row
@@ -4868,6 +4872,8 @@ async def on_stats_cmd(m: Message):
             SELECT
                 COUNT(DISTINCT uid) FILTER (WHERE event_name='bot_start') AS bot_start,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name='app_open') AS app_open,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name='app_load_success') AS app_load_success,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name='app_load_error') AS app_load_error,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('onboarding_complete','profile_completed')) AS onboarding,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_attempt','ai_started')) AS first_attempt,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_success','first_food_log')) AS first_success,
@@ -4932,6 +4938,8 @@ async def on_stats_cmd(m: Message):
         funnel_text = (
             f"🚀 /start: <b>{n('bot_start')}</b>\n"
             f"📲 Открыли Mini App: <b>{n('app_open')}</b>\n"
+            f"🟢 Загрузка успешна: <b>{n('app_load_success')}</b>\n"
+            f"⚠️ Ошибка загрузки: <b>{n('app_load_error')}</b>\n"
             f"🧩 Завершили профиль: <b>{n('onboarding')}</b>\n"
             f"🍽 Первая попытка еды: <b>{n('first_attempt')}</b>\n"
             f"✅ Первая запись: <b>{n('first_success')}</b>\n"
@@ -5455,6 +5463,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
     local_dt = now_utc + timedelta(minutes=int(u.get("tz_offset") or 180))
     local_day = local_dt.date().isoformat()
     local_hour = local_dt.hour
+    reminders_enabled = int(u.get("reminders_consent") or 0) == 1 and int(u.get("remind_on") or 0) == 1
 
     pro_until = int(u.get("pro_until") or 0)
     if pro_until > 0:
@@ -5483,7 +5492,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
                 pass
 
     last_dig = u.get("last_weekly_digest") or ""
-    if int(u.get("remind_on") or 0) == 1 and local_hour == 19 and (not last_dig or (date.fromisoformat(local_day) - date.fromisoformat(last_dig)).days >= 7):
+    if reminders_enabled and local_hour == 19 and (not last_dig or (date.fromisoformat(local_day) - date.fromisoformat(last_dig)).days >= 7):
         end_d = local_dt.date()
         start_d = end_d - timedelta(days=6)
         w_rows = await arun(
@@ -5523,7 +5532,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
     last_nudge = int(u.get("last_nudge_ts") or 0)
     inactive_for = now_s - last_seen
     # Two one-time reactivation milestones per inactivity episode: 24h and 72h.
-    if local_hour == 12 and last_seen > 0 and int(u.get("remind_on") or 0) == 1:
+    if reminders_enabled and local_hour == 12 and last_seen > 0:
         reminder_stage = 72 * 3600 if inactive_for >= 72 * 3600 else 24 * 3600
         if inactive_for >= reminder_stage and last_nudge < last_seen + reminder_stage:
             await arun("UPDATE users SET last_nudge_ts=? WHERE id=?", (now_s, uid))
@@ -5542,7 +5551,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
             except Exception:
                 pass
 
-    if int(u.get("remind_on") or 0) == 1 and u.get("kcal") is not None:
+    if reminders_enabled and u.get("kcal") is not None:
         target_hour = u.get("remind_hour") if u.get("remind_hour") is not None else 20
         if u.get("last_reminded") != local_day and local_hour == target_hour:
             _, tot = await asyncio.to_thread(day_totals, uid, local_day)
@@ -5594,7 +5603,7 @@ async def reminder_loop():
             users = await arun(
                 "SELECT id, name, kcal, pro_until, pro_exp_warn_3d, pro_exp_warn_0d, "
                 "last_weekly_digest, last_nudge_ts, last_seen, created_at, "
-                "remind_hour, remind_on, last_reminded, tz_offset "
+                "remind_hour, remind_on, reminders_consent, last_reminded, tz_offset "
                 "FROM users WHERE last_seen > 0 AND COALESCE(is_blocked,0)=0",
             )
             kb = InlineKeyboardMarkup(
@@ -5894,6 +5903,9 @@ async def ai_analytics_insights(init_data: str = "", x_init_data: str = Header(d
 @app.get("/api/state")
 async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
+    start_param = str(tu.get("_start_param") or "").strip()
+    if start_param:
+        await asyncio.to_thread(_record_startapp_attribution, int(tu["id"]), start_param)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
     if -720 <= tz <= 840 and u.get("tz_offset") != tz:
         await arun("UPDATE users SET tz_offset=? WHERE id=?", (tz, u["id"]))
@@ -5906,21 +5918,19 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     entries, total = await asyncio.to_thread(day_totals, u["id"], day)
     trial_eligible = False
     if not ai["is_pro"] and int(u.get("pro_trial_used") or 0) == 0:
-        saved_meals = await arun(
+        trial_state = await arun(
             "SELECT GREATEST("
             "(SELECT COUNT(*) FROM entry_batches WHERE uid=?),"
             "(SELECT COUNT(*) FROM (SELECT day,COALESCE(meal,'snack') AS meal "
             "FROM entries WHERE uid=? GROUP BY day,COALESCE(meal,'snack')) AS legacy_meals)"
-            ") AS n",
-            (u["id"], u["id"]),
+            ") AS saved_meals, "
+            "(SELECT COUNT(*) FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded') AS paid_pro",
+            (u["id"], u["id"], u["id"]),
         )
-        paid_pro = await arun(
-            "SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'",
-            (u["id"],),
-        )
+        trial_row = trial_state[0] if trial_state else {}
         trial_eligible = (
-            int((saved_meals[0] or {}).get("n") or 0) >= 2
-            and int((paid_pro[0] or {}).get("n") or 0) == 0
+            int(trial_row.get("saved_meals") or 0) >= 1
+            and int(trial_row.get("paid_pro") or 0) == 0
         )
     ai["pro_trial_eligible"] = trial_eligible
     ai["pro_trial_used"] = bool(int(u.get("pro_trial_used") or 0))
@@ -5949,6 +5959,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
                     "allergies",
                     "remind_hour",
                     "remind_on",
+                    "reminders_consent",
                 )
             },
         }
@@ -5958,6 +5969,9 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
             "weight": u.get("weight"),
             "target_weight": u.get("target_weight"),
             "start_weight": u.get("start_weight"),
+            "remind_hour": u.get("remind_hour"),
+            "remind_on": u.get("remind_on"),
+            "reminders_consent": u.get("reminders_consent"),
         }
     )
     w = await arun("SELECT ml, burned_kcal FROM water WHERE uid=? AND day=?", (u["id"], day))
@@ -6007,14 +6021,14 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
 
 
 class ReminderSettingsReq(BaseModel):
-    enabled: bool = True
+    enabled: bool = False
     hour: int = Field(20, ge=8, le=23)
 
 
 @app.post("/api/reminders/settings")
 async def update_reminder_settings(r: ReminderSettingsReq, init_data: str = "", x_init_data: str = Header(default="")):
     tu = auth(x_init_data or init_data)
-    await arun("UPDATE users SET remind_on=?, remind_hour=? WHERE id=?", (1 if r.enabled else 0, r.hour, tu["id"]))
+    await arun("UPDATE users SET remind_on=?, remind_hour=?, reminders_consent=1 WHERE id=?", (1 if r.enabled else 0, r.hour, tu["id"]))
     await adb_log("INFO", "reminder_settings", f"enabled={int(r.enabled)} hour={r.hour}", tu["id"])
     return {"ok": True, "enabled": r.enabled, "hour": r.hour}
 
@@ -6309,8 +6323,6 @@ class Profile(BaseModel):
     p: int | None = Field(None, ge=0, le=600)
     f: int | None = Field(None, ge=0, le=600)
     c: int | None = Field(None, ge=0, le=1500)
-    remind_on: bool = True
-    remind_hour: int = Field(20, ge=8, le=23)
 
 
 @app.post("/api/profile")
@@ -6376,7 +6388,7 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
     await arun(
         "UPDATE users SET name=?,sex=?,age=?,height=?,weight=?,start_weight=?,act=?,goal=?,"
         "workouts_per_week=?,workout_type=?,food_pref=?,allergies=?,target_weight=?,pace=?,manual=?,"
-        "kcal=?,p=?,f=?,c=?,remind_on=?,remind_hour=? WHERE id=?",
+        "kcal=?,p=?,f=?,c=? WHERE id=?",
         (
             clean_name,
             p.sex,
@@ -6397,8 +6409,6 @@ async def save_profile(p: Profile, init_data: str = "", x_init_data: str = Heade
             n["p"],
             n["f"],
             n["c"],
-            int(p.remind_on),
-            p.remind_hour,
             tu["id"],
         ),
     )
@@ -7905,7 +7915,7 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
                 (uid, uid),
             )
             saved_meals = int((cur.fetchone() or {}).get("n") or 0)
-            if saved_meals < 2:
+            if saved_meals < 1:
                 return "meals_required"
             cur.execute(
                 _pg_sql("SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'"),
@@ -7927,13 +7937,14 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
         "missing": (404, "Пользователь не найден"),
         "already_pro": (409, "SnapEat Pro уже активен"),
         "already_used": (409, "Пробный период уже использован"),
-        "meals_required": (400, "Сохраните минимум два приёма пищи, чтобы открыть пробный период"),
+        "meals_required": (400, "Сначала сохраните первый приём пищи, чтобы открыть пробный период"),
         "paid_before": (409, "Пробный период доступен только до первой покупки Pro"),
     }
     if status in errors:
         code, message = errors[status]
         raise HTTPException(code, message)
     await adb_log("INFO", "pro_trial_started", "duration_days=3", uid)
+    await asyncio.to_thread(_record_server_conversion, uid, "trial_started", "sub_30d", "trial", f"trial_started:{uid}")
     return {"ok": True, "pro_until": trial_until, "trial_days": 3}
 
 
@@ -9559,7 +9570,8 @@ class ConversionEventReq(BaseModel):
         "paywall_impression", "tariff_click", "checkout_started",
         "payment_succeeded", "payment_canceled", "trial_started",
         "bot_start", "onboarding_complete", "first_meal_attempt", "first_meal_success",
-        "ai_error", "ai_slow", "paywall_view", "payment_click", "payment_success", "payment_failed"
+        "ai_error", "ai_slow", "paywall_view", "payment_click", "payment_success", "payment_failed",
+        "app_load_success", "app_load_error"
     ]
     item_id: str = Field("", max_length=40)
     source: str = Field("", max_length=40)
@@ -9573,6 +9585,21 @@ def _record_server_conversion(uid: int, event_name: str, item_id: str, source: s
         "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING",
         (event_id, int(uid), event_name, item_id, source, "", int(time.time())),
     )
+
+
+def _record_startapp_attribution(uid: int, start_param: str) -> None:
+    value = str(start_param or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,64}", value):
+        return
+    source = "referral" if value.startswith("ref_") else value.lower()
+    now_ts = int(time.time())
+    run_rc(
+        "INSERT INTO user_attribution(uid,first_touch,last_touch,first_seen_at,last_seen_at) "
+        "VALUES(?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET "
+        "last_touch=EXCLUDED.last_touch,last_seen_at=EXCLUDED.last_seen_at",
+        (int(uid), source, source, now_ts, now_ts),
+    )
+    _record_server_conversion(int(uid), "bot_start", "", source, f"startapp:{int(uid)}")
 
 
 @app.post("/api/analytics/events")
