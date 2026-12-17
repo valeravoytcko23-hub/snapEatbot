@@ -5224,7 +5224,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
                 pass
 
     last_dig = u.get("last_weekly_digest") or ""
-    if local_hour == 19 and (not last_dig or (date.fromisoformat(local_day) - date.fromisoformat(last_dig)).days >= 7):
+    if int(u.get("remind_on") or 0) == 1 and local_hour == 19 and (not last_dig or (date.fromisoformat(local_day) - date.fromisoformat(last_dig)).days >= 7):
         end_d = local_dt.date()
         start_d = end_d - timedelta(days=6)
         w_rows = await arun(
