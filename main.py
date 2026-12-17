@@ -5917,8 +5917,11 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
             await arun("UPDATE users SET channel_subscribed=1 WHERE id=?", (u["id"],))
             u["channel_subscribed"] = 1
     day = norm_day(day)
-    ai = ai_status(u)
-    entries, total = await asyncio.to_thread(day_totals, u["id"], day)
+    ai, day_result = await asyncio.gather(
+        asyncio.to_thread(ai_status, u),
+        asyncio.to_thread(day_totals, u["id"], day),
+    )
+    entries, total = day_result
     trial_eligible = False
     if not ai["is_pro"] and int(u.get("pro_trial_used") or 0) == 0:
         trial_state = await arun(
@@ -5977,21 +5980,23 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
             "reminders_consent": u.get("reminders_consent"),
         }
     )
-    w = await arun("SELECT ml, burned_kcal FROM water WHERE uid=? AND day=?", (u["id"], day))
-    recent = await arun(
-        "SELECT name, grams, kcal, p, f, c, last_ts FROM ("
-        "SELECT DISTINCT ON (name, ROUND(COALESCE(grams, 0)::numeric)) name, grams, kcal, p, f, c, ts AS last_ts "
-        "FROM entries WHERE uid=? "
-        "ORDER BY name, ROUND(COALESCE(grams, 0)::numeric), ts DESC"
-        ") sub ORDER BY last_ts DESC LIMIT 25",
-        (u["id"],),
-    )
-    weight_log = await arun("SELECT day, weight FROM weights WHERE uid=? ORDER BY day DESC LIMIT 30", (u["id"],))
-    weight_log.reverse()
-    favs = await arun("SELECT * FROM favs WHERE uid=? ORDER BY id DESC LIMIT 40", (u["id"],))
     today_iso = norm_day(today) if today else date.today().isoformat()
-    streak = await asyncio.to_thread(calc_streak, u["id"], today_iso)
-    gamification = await asyncio.to_thread(_build_gamification, int(u["id"]), today_iso, u)
+    w, recent, weight_log, favs, streak, gamification = await asyncio.gather(
+        arun("SELECT ml, burned_kcal FROM water WHERE uid=? AND day=?", (u["id"], day)),
+        arun(
+            "SELECT name, grams, kcal, p, f, c, last_ts FROM ("
+            "SELECT DISTINCT ON (name, ROUND(COALESCE(grams, 0)::numeric)) name, grams, kcal, p, f, c, ts AS last_ts "
+            "FROM entries WHERE uid=? "
+            "ORDER BY name, ROUND(COALESCE(grams, 0)::numeric), ts DESC"
+            ") sub ORDER BY last_ts DESC LIMIT 25",
+            (u["id"],),
+        ),
+        arun("SELECT day, weight FROM weights WHERE uid=? ORDER BY day DESC LIMIT 30", (u["id"],)),
+        arun("SELECT * FROM favs WHERE uid=? ORDER BY id DESC LIMIT 40", (u["id"],)),
+        asyncio.to_thread(calc_streak, u["id"], today_iso),
+        asyncio.to_thread(_build_gamification, int(u["id"]), today_iso, u),
+    )
+    weight_log.reverse()
     ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{u['id']}" if BOT_USERNAME else ""
     return {
         "user_name": u.get("name") or tu.get("first_name") or "",
