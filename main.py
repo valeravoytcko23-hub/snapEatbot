@@ -459,6 +459,8 @@ async def _check_user_in_channel_cached(uid: int) -> bool:
 
 _pool: ConnectionPool | None = None
 _pool_lock = threading.Lock()
+# During startup, collect static schema statements and execute them in one PostgreSQL round trip.
+_schema_batch = threading.local()
 _gamification_cache: dict[tuple[int, str], tuple[float, dict]] = {}
 _gamification_cache_lock = threading.Lock()
 _GAMIFICATION_CACHE_TTL_SEC = 30
@@ -545,6 +547,14 @@ def _run_in_conn(fn):
 
 def run(sql, args=()):
     q = _pg_sql(sql)
+    # init_db() only issues static DDL/migration statements and consumes no results.
+    # Buffer them so a cold start does not pay one cross-region DB round trip per DDL.
+    batch = getattr(_schema_batch, "statements", None)
+    if batch is not None:
+        if args:
+            raise RuntimeError("Parameterized SQL is not supported inside the schema batch")
+        batch.append(q)
+        return []
 
     def _op(conn):
         with conn.cursor() as cur:
@@ -573,7 +583,7 @@ async def arun_rc(sql, args=()):
     return await asyncio.to_thread(run_rc, sql, args)
 
 
-def init_db():
+def _collect_init_db_statements():
     run(
         """CREATE TABLE IF NOT EXISTS users(
         id BIGINT PRIMARY KEY,
@@ -1125,6 +1135,36 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_entries_uid_ts_desc ON entries(uid, ts DESC)")
     run("CREATE INDEX IF NOT EXISTS ix_weights_uid_day_desc ON weights(uid, day DESC)")
 
+
+
+def init_db():
+    """Run the existing schema bootstrap as one atomic PostgreSQL script."""
+    statements = []
+    previous = getattr(_schema_batch, "statements", None)
+    _schema_batch.statements = statements
+    try:
+        _collect_init_db_statements()
+    finally:
+        if previous is None:
+            try:
+                del _schema_batch.statements
+            except AttributeError:
+                pass
+        else:
+            _schema_batch.statements = previous
+
+    if not statements:
+        return
+
+    script = ";\n".join(statement.rstrip().rstrip(";") for statement in statements) + ";"
+
+    def _op(conn):
+        with conn.cursor() as cur:
+            # No bind parameters: psycopg uses PostgreSQL's simple-query protocol,
+            # which accepts multiple statements in one network round trip.
+            cur.execute(script, prepare=False)
+
+    _run_in_conn(_op)
 
 def ensure_db_ready(retries: int = 5, delay: float = 1.0):
     last_err = None
