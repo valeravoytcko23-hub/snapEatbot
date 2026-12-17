@@ -296,6 +296,7 @@ _ai_cache_lock = threading.Lock()
 _ai_cache_counters = {"hits": 0, "misses": 0}
 _ADMIN_RUNTIME_SETTINGS = {}
 _current_ai_uid = ContextVar("snapeat_ai_uid", default=0)
+_skip_auth_block_check = ContextVar("snapeat_skip_auth_block_check", default=False)
 _current_ai_request_id = ContextVar("snapeat_ai_request_id", default="")
 _current_ai_feature = ContextVar("snapeat_ai_feature", default="unknown")
 _current_ai_tier = ContextVar("snapeat_ai_tier", default="unknown")
@@ -1371,7 +1372,7 @@ def get_user(uid, name="", ref_by=None, username="", return_ref_rewarded: bool =
     return u_res
 
 
-def auth(init: str, check_blocked: bool = True) -> dict:
+def auth(init: str) -> dict:
     try:
         if not init or not isinstance(init, str):
             raise ValueError
@@ -1389,10 +1390,10 @@ def auth(init: str, check_blocked: bool = True) -> dict:
         user_data = json.loads(data["user"])
         user_id = int(user_data.get("id") or 0)
         if user_id:
-            # Most routes retain the early block check. The AI endpoint can skip
-            # this extra round trip because get_user() immediately loads the same
-            # row and the endpoint checks is_blocked before any quota/provider work.
-            if check_blocked:
+            # The AI endpoint skips this duplicate lookup only while its user row
+            # is being loaded immediately afterwards; every other route keeps the
+            # original early block check.
+            if not _skip_auth_block_check.get():
                 blocked_rows = run("SELECT is_blocked FROM users WHERE id=? LIMIT 1", (user_id,))
                 if blocked_rows and int(blocked_rows[0].get("is_blocked") or 0) == 1:
                     raise HTTPException(403, "Доступ к SnapEat временно ограничен. Обратитесь в поддержку.")
@@ -6702,7 +6703,11 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     auth_started = time.monotonic()
     # get_user() below loads the same user row and checks the blocked flag,
     # avoiding the duplicate SELECT currently performed by auth() for this route.
-    tu = auth(x_init_data or init_data, check_blocked=False)
+    skip_block_token = _skip_auth_block_check.set(True)
+    try:
+        tu = auth(x_init_data or init_data)
+    finally:
+        _skip_auth_block_check.reset(skip_block_token)
     log.info("AI timing stage=auth_verify elapsed_ms=%s", int((time.monotonic() - auth_started) * 1000))
     user_started = time.monotonic()
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
