@@ -8995,6 +8995,7 @@ class AdminAIUserLimitsReq(BaseModel):
     monthly_credits: int = Field(-1, ge=-1, le=100000)
     daily_credits: int = Field(-1, ge=-1, le=10000)
     photo_limit: int = Field(-1, ge=-1, le=10000)
+    extra_credits_to_add: int = Field(0, ge=0, le=10000)
     disabled: bool = False
 
 
@@ -9023,11 +9024,11 @@ async def admin_update_ai_user(r: AdminAIUserLimitsReq, init_data: str = "", x_i
     uid = int(user["id"])
     await arun(
         "UPDATE users SET ai_credit_limit_override=?,ai_daily_credit_limit_override=?,"
-        "ai_photo_limit_override=?,ai_disabled=? WHERE id=?",
-        (r.monthly_credits, r.daily_credits, r.photo_limit, 1 if r.disabled else 0, uid),
+        "ai_photo_limit_override=?,ai_disabled=?,extra_ai_credits=COALESCE(extra_ai_credits,0)+? WHERE id=?",
+        (r.monthly_credits, r.daily_credits, r.photo_limit, 1 if r.disabled else 0, r.extra_credits_to_add, uid),
     )
     now_ts = int(time.time())
-    details = f"monthly={r.monthly_credits};daily={r.daily_credits};photo={r.photo_limit};disabled={int(r.disabled)}"
+    details = f"monthly={r.monthly_credits};daily={r.daily_credits};photo={r.photo_limit};disabled={int(r.disabled)};extra_credits=+{r.extra_credits_to_add}"
     await arun(
         "INSERT INTO admin_actions(ts,admin_id,target_uid,action,details) VALUES(?,?,?,?,?)",
         (now_ts, int(admin["id"]), uid, "ai_user_limits", details[:300]),
@@ -9035,6 +9036,34 @@ async def admin_update_ai_user(r: AdminAIUserLimitsReq, init_data: str = "", x_i
     await adb_log("WARNING", "admin_ai_user_limits", details, uid)
     updated = (await arun("SELECT * FROM users WHERE id=?", (uid,)))[0]
     return {"ok": True, "user": _serialize_admin_user(updated)}
+
+
+class AdminAIUserResetReq(BaseModel):
+    target: str = Field(min_length=1, max_length=80)
+
+
+@app.post("/api/admin/ai-user/reset-daily")
+async def admin_reset_ai_user_daily(r: AdminAIUserResetReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    user = await asyncio.to_thread(_find_user_by_target, r.target)
+    if not user:
+        raise HTTPException(404, "Пользователь не найден")
+    now_ts = int(time.time())
+    is_pro = int(user.get("pro_until") or 0) > now_ts
+    _, _, period_key = rolling_period(
+        now_ts, int(user.get("pro_started_at") or now_ts) if is_pro else None
+    )
+    await arun(
+        "UPDATE ai_periods SET daily_credits_used=0,daily_operations_used=0,daily_key='',updated_at=? "
+        "WHERE uid=? AND period_key=?",
+        (now_ts, int(user["id"]), period_key),
+    )
+    await arun(
+        "INSERT INTO admin_actions(ts,admin_id,target_uid,action,details) VALUES(?,?,?,?,?)",
+        (now_ts, int(admin["id"]), int(user["id"]), "ai_reset_daily", "weighted daily usage reset"),
+    )
+    await adb_log("WARNING", "admin_ai_reset_daily", "weighted daily usage reset", int(user["id"]))
+    return {"ok": True, "uid": int(user["id"])}
 
 
 @app.post("/api/admin/ai-settings")
