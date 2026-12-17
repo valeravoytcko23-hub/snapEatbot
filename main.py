@@ -4328,7 +4328,7 @@ def _record_yookassa_refund(refund_id: str, payment_id: str, amount_rub: float) 
                     (f"yk:{payment_id}",),
                 )
                 if cur.fetchone() is None:
-                    raise RuntimeError("cannot record YooKassa refund without a local payment record")
+                    raise RuntimeError("cannot record YooKassa refund without a local payment order or payment record")
             cur.execute(
                 _pg_sql(
                     "INSERT INTO payment_refunds(refund_id,payment_id,amount_rub,currency,status,created_at) "
