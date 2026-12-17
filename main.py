@@ -5262,7 +5262,7 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
     last_nudge = int(u.get("last_nudge_ts") or 0)
     inactive_for = now_s - last_seen
     # Two one-time reactivation milestones per inactivity episode: 24h and 72h.
-    if local_hour == 12 and last_seen > 0:
+    if local_hour == 12 and last_seen > 0 and int(u.get("remind_on") or 0) == 1:
         reminder_stage = 72 * 3600 if inactive_for >= 72 * 3600 else 24 * 3600
         if inactive_for >= reminder_stage and last_nudge < last_seen + reminder_stage:
             await arun("UPDATE users SET last_nudge_ts=? WHERE id=?", (now_s, uid))
