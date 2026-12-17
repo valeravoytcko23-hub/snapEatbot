@@ -288,6 +288,9 @@ _ALL_SECRETS = tuple(
 
 _ai_active_provider_calls = 0
 _ai_active_provider_condition = asyncio.Condition()
+_ai_rate_lock = threading.Lock()
+_ai_rate_hits_global: list[float] = []
+_ai_rate_hits_by_user: dict[int, list[float]] = {}
 _ai_telemetry_tasks: set[asyncio.Task] = set()
 # Reuse one keep-alive HTTP pool for Relay calls instead of opening a new TCP/TLS
 # connection for every meal analysis.
@@ -371,6 +374,32 @@ async def _ai_concurrency_slot():
         async with _ai_active_provider_condition:
             _ai_active_provider_calls = max(0, _ai_active_provider_calls - 1)
             _ai_active_provider_condition.notify_all()
+
+
+def _reserve_ai_rate_slot(uid: int) -> str:
+    """Sliding-window AI request limits shared by every billed feature in this process."""
+    now = time.monotonic()
+    user_limit = _get_admin_int_setting("ai_user_requests_per_minute", 8)
+    global_limit = _get_admin_int_setting("ai_global_requests_per_minute", 120)
+    with _ai_rate_lock:
+        global _ai_rate_hits_global
+        _ai_rate_hits_global = [ts for ts in _ai_rate_hits_global if now - ts < 60.0]
+        user_hits = [ts for ts in _ai_rate_hits_by_user.get(int(uid), []) if now - ts < 60.0]
+        if user_limit > 0 and len(user_hits) >= user_limit:
+            _ai_rate_hits_by_user[int(uid)] = user_hits
+            return "rate_limited"
+        if global_limit > 0 and len(_ai_rate_hits_global) >= global_limit:
+            _ai_rate_hits_by_user[int(uid)] = user_hits
+            return "global_rate_limited"
+        user_hits.append(now)
+        _ai_rate_hits_by_user[int(uid)] = user_hits
+        _ai_rate_hits_global.append(now)
+        # Bound stale per-user buckets so memory stays proportional to active users.
+        if len(_ai_rate_hits_by_user) > 5000:
+            stale = [key for key, hits in _ai_rate_hits_by_user.items() if not hits]
+            for key in stale[:1000]:
+                _ai_rate_hits_by_user.pop(key, None)
+    return ""
 
 
 def _get_admin_bool_setting(key: str, default: bool = True) -> bool:
@@ -3394,6 +3423,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
     output_rate = _get_admin_float_setting("output_cost_usd_per_1m", 0.0)
     if input_rate <= 0 or output_rate <= 0:
         return {"ok": False, "reason": "provider_pricing_not_configured"}
+    rate_reason = _reserve_ai_rate_slot(int(uid))
+    if rate_reason:
+        return {"ok": False, "reason": rate_reason}
     now_ts = int(time.time())
     day_key = _today_moscow_str()
     month_key = _current_month_str()
@@ -3513,29 +3545,8 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_spend = Decimal(str(daily_budget.get("spend_actual_usd") or 0)) + Decimal(str(daily_budget.get("spend_reserved_usd") or 0))
             if daily_spend + reserve_cost > Decimal(str(daily_budget.get("spend_limit_usd") or global_daily_budget)):
                 return {"ok": False, "reason": "global_daily_spend_limit", "tier": tier, "period_key": period_key}
-            # ai_requests is claimed before billing; count it for per-user/global rate
-            # limits and active concurrency. Locks above serialize per-user and monthly checks.
-            user_rpm = _get_admin_int_setting("ai_user_requests_per_minute", 8)
-            global_rpm = _get_admin_int_setting("ai_global_requests_per_minute", 120)
-            max_concurrent = max(1, _get_admin_int_setting("ai_max_concurrent", max(1, AI_CONCURRENCY)))
-            cur.execute(_pg_sql(
-                "SELECT COUNT(*) AS n FROM ai_requests WHERE uid=? AND created_at>=?"
-            ), (int(uid), now_ts - 60))
-            user_recent = int((cur.fetchone() or {}).get("n") or 0)
-            if user_rpm > 0 and user_recent > user_rpm:
-                return {"ok": False, "reason": "rate_limited", "tier": tier, "period_key": period_key}
-            cur.execute(_pg_sql(
-                "SELECT COUNT(*) AS n FROM ai_requests WHERE created_at>=?"
-            ), (now_ts - 60,))
-            global_recent = int((cur.fetchone() or {}).get("n") or 0)
-            if global_rpm > 0 and global_recent > global_rpm:
-                return {"ok": False, "reason": "global_rate_limited", "tier": tier, "period_key": period_key}
-            cur.execute(_pg_sql(
-                "SELECT COUNT(*) AS n FROM ai_requests WHERE status='processing' AND lease_until>?"
-            ), (now_ts,))
-            active_requests = int((cur.fetchone() or {}).get("n") or 0)
-            if active_requests > max_concurrent:
-                return {"ok": False, "reason": "concurrency_limit", "tier": tier, "period_key": period_key}
+            # Global provider concurrency is enforced by _ai_concurrency_slot(),
+            # shared by text, photo, voice, coach and meal-plan provider calls.
             if extra_debit:
                 cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (extra_debit, int(uid)))
             if charge_credits:
