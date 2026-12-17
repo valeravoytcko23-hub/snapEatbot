@@ -42,5 +42,23 @@ class FoodRecognitionFlowTests(unittest.TestCase):
         self.assertIn("WHERE ts >= ?::bigint * 1000 AND ts < ?::bigint * 1000", retention_handler)
 
 
+
+    def test_barcode_not_found_is_not_misreported_as_provider_outage(self):
+        backend = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+        start = backend.index('@app.get("/api/barcode/{code}")')
+        end = backend.index('@app.get("/api/suggest")', start)
+        handler = backend[start:end]
+        self.assertIn("if response.status_code == 404:", handler)
+        self.assertIn("/api/v0/product/{code}.json", handler)
+        self.assertIn('raise HTTPException(404, "Продукт не найден в базе штрихкодов.', handler)
+        self.assertIn("except HTTPException:", handler)
+
+    def test_ai_provider_fallback_has_bounded_timeouts(self):
+        backend = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+        self.assertIn("15.0 if has_image else 10.0", backend)
+        self.assertIn("18.0 if has_image else 12.0", backend)
+        self.assertIn("45.0 if has_image else 30.0", backend)
+        self.assertIn('_set_provider_cooldown("AI Relay:primary", 180)', backend)
+
 if __name__ == "__main__":
     unittest.main()

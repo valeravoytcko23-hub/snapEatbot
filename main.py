@@ -2316,14 +2316,16 @@ async def _call_gemini_raw_impl(
     if relay_targets and AI_RELAY_PRIMARY and not _is_provider_on_cooldown("AI Relay:primary"):
         try:
             relay_answer = await _call_relay_chain(
-                system_prompt, parts, temp=temp, timeout_sec=min(timeout_sec, 60.0), max_tokens=max_tokens
+                system_prompt, parts, temp=temp,
+                timeout_sec=min(float(timeout_sec), 15.0 if has_image else 10.0),
+                max_tokens=max_tokens
             )
             _ai_cooldowns.pop("AI Relay:primary", None)
             return relay_answer
         except Exception as exc:
             # A broken upstream connection should not add multiple seconds to every
             # user's request. Briefly bypass Relay and use the independent fast routes.
-            _set_provider_cooldown("AI Relay:primary", 60)
+            _set_provider_cooldown("AI Relay:primary", 180)
             primary_err = f"AI Relay: {_err(exc)}"
             last_err = primary_err
             log.warning("AI Relay failed; cooling down primary route for 60s: %s", _err(exc))
@@ -2359,7 +2361,7 @@ async def _call_gemini_raw_impl(
             f"Gemini/{first_gemini}",
             _call_gemini_model_once(
                 first_gemini, system_prompt, parts, schema, temp=temp,
-                timeout_sec=min(timeout_sec, 55.0), max_tokens=max_tokens,
+                timeout_sec=min(timeout_sec, 18.0 if has_image else 12.0), max_tokens=max_tokens,
             ),
         ))
 
@@ -2443,7 +2445,8 @@ async def _call_gemini_raw(
     if any("inline_data" in part for part in parts) and not _get_admin_bool_setting("vision_enabled", True):
         raise HTTPException(503, "Распознавание изображений временно отключено.")
     # One end-to-end budget for the complete provider chain (including fallbacks).
-    budget = min(max(float(timeout_sec), 1.0), 65.0)
+    has_image = any("inline_data" in part for part in parts)
+    budget = min(max(float(timeout_sec), 1.0), 45.0 if has_image else 30.0)
     try:
         return await asyncio.wait_for(
             _call_gemini_raw_impl(
@@ -5690,20 +5693,45 @@ async def barcode_lookup(code: str, init_data: str = "", x_init_data: str = Head
     except Exception as exc:
         log.warning("Product catalogue lookup unavailable: %s", _err(exc))
 
-    url = f"https://world.openfoodfacts.org/api/v2/product/{code}.json"
+    fields = "product_name,product_name_en,brands,quantity,nutriments,nutrition_data_per"
+    async def _off_get(client, endpoint: str):
+        try:
+            response = await client.get(endpoint, params={"fields": fields})
+        except httpx.RequestError as exc:
+            log.info("Barcode provider network error: %s", _err(exc))
+            raise HTTPException(503, "Не удалось подключиться к базе штрихкодов. Попробуйте позже.")
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            log.info("Barcode provider returned HTTP %s", response.status_code)
+            raise HTTPException(503, "База штрихкодов временно недоступна. Попробуйте позже.")
+        try:
+            return response.json()
+        except ValueError:
+            raise HTTPException(503, "База штрихкодов вернула некорректный ответ.")
+
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0), headers={"User-Agent": "SnapEat/1.0 (nutrition diary)"}) as client:
-            response = await client.get(url, params={"fields": "product_name,brands,quantity,nutriments,nutrition_data_per"})
-            response.raise_for_status()
-            payload = response.json()
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(5.0, connect=2.0),
+            headers={"User-Agent": "SnapEat/1.1 (nutrition diary)"},
+        ) as client:
+            # v2 is the primary API. Some older catalogue records are still
+            # exposed by the v0 compatibility endpoint, so retry there on a miss.
+            payload = await _off_get(client, f"https://world.openfoodfacts.org/api/v2/product/{code}.json")
+            product = (payload or {}).get("product") or {}
+            name = str(product.get("product_name") or product.get("product_name_en") or "").strip()
+            if not payload or payload.get("status") != 1 or not name:
+                payload = await _off_get(client, f"https://world.openfoodfacts.org/api/v0/product/{code}.json")
+    except HTTPException:
+        raise
     except Exception as exc:
         log.info("Barcode lookup unavailable: %s", _err(exc))
-        raise HTTPException(503, "База штрихкодов временно недоступна. Попробуйте позже или внесите продукт вручную.")
-    product = payload.get("product") or {}
+        raise HTTPException(503, "База штрихкодов временно недоступна. Попробуйте позже.")
+    product = (payload or {}).get("product") or {}
     nutr = product.get("nutriments") or {}
-    name = str(product.get("product_name") or "").strip()
-    if payload.get("status") != 1 or not name:
-        raise HTTPException(404, "Продукт не найден в базе. Можно добавить его вручную или сфотографировать этикетку.")
+    name = str(product.get("product_name") or product.get("product_name_en") or "").strip()
+    if not payload or payload.get("status") != 1 or not name:
+        raise HTTPException(404, "Продукт не найден в базе штрихкодов. Попробуйте отсканировать упаковку ещё раз или внесите продукт вручную.")
     def nutrient(*keys):
         for key in keys:
             val = nutr.get(key)
