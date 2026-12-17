@@ -6,6 +6,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class P0HardeningContractTests(unittest.TestCase):
+    def test_food_photos_use_a_vision_specific_grounded_prompt(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("PROMPT_FOOD_VISION = (", source)
+        self.assertIn("не выдумывай скрытые ингредиенты", source.lower())
+        self.assertIn("if prepared_img else PROMPT_FOOD", source)
+        self.assertIn("Если пользователь указал граммовку, она важнее визуальной оценки", source)
+
     def test_barcode_lookup_normalizes_upc_ean_variants(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("def _barcode_lookup_candidates(")
