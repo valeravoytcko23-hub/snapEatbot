@@ -303,6 +303,7 @@
     let AI_USAGE = null;
     let AI_SETTINGS = null;
     let AI_TEST_RES = null;
+    let AI_USER_DATA = null;
     let RETENTION_DATA = null;
     let RETENTION_DAYS = 30;
     let RETENTION_ERROR = "";
@@ -673,6 +674,20 @@
         free_monthly_limit: num(document.getElementById("aiFreeLimit")?.value, 5),
         pro_daily_limit: num(document.getElementById("aiProDaily")?.value, 40),
         pro_monthly_cap: num(document.getElementById("aiProMonthly")?.value, 100),
+        free_monthly_credits: num(document.getElementById("aiFreeCredits")?.value, 5),
+        free_daily_operations: num(document.getElementById("aiFreeDailyOps")?.value, 1),
+        free_photo_limit: num(document.getElementById("aiFreePhotos")?.value, 2),
+        pro_period_credits: num(document.getElementById("aiProCredits")?.value, 100),
+        pro_daily_credits: num(document.getElementById("aiProDailyCredits")?.value, 10),
+        pro_photo_limit: num(document.getElementById("aiProPhotos")?.value, 1000),
+        free_period_budget_usd: num(document.getElementById("aiFreeBudget")?.value, 0.05),
+        pro_period_budget_usd: num(document.getElementById("aiProBudget")?.value, 0.75),
+        global_monthly_budget_usd: num(document.getElementById("aiGlobalBudget")?.value, 83.33),
+        global_daily_budget_usd: num(document.getElementById("aiDailyBudget")?.value, 2.78),
+        ai_user_requests_per_minute: num(document.getElementById("aiRpmLimit")?.value, 6),
+        ai_global_concurrency_limit: num(document.getElementById("aiConcurrency")?.value, 8),
+        ai_text_timeout_seconds: num(document.getElementById("aiTextTimeout")?.value, 30),
+        ai_vision_timeout_seconds: num(document.getElementById("aiVisionTimeout")?.value, 45),
         ai_enabled: Boolean(document.getElementById("aiEnabled")?.checked),
         vision_enabled: Boolean(document.getElementById("visionEnabled")?.checked),
         mealplan_ai_enabled: Boolean(document.getElementById("mealplanAIEnabled")?.checked),
@@ -690,6 +705,54 @@
       toast("Проверяю текст и Vision...");
       AI_TEST_RES = await api("/api/admin/ai-test", { method: "POST" });
       await loadAiHealth();
+    }
+
+    async function loadAiUser() {
+      const target = (document.getElementById("aiUserTarget")?.value || "").trim();
+      if (!target) return toast("Укажите Telegram ID или @username");
+      try {
+        AI_USER_DATA = await api("/api/admin/ai-user?target=" + encodeURIComponent(target));
+        render();
+      } catch (e) {
+        AI_USER_DATA = null;
+        render();
+        toast(e.message || "Пользователь не найден");
+      }
+    }
+
+    async function saveAiUserLimits() {
+      const target = (document.getElementById("aiUserTarget")?.value || "").trim();
+      if (!target) return toast("Укажите Telegram ID или @username");
+      const payload = {
+        target,
+        monthly_credits: num(document.getElementById("aiUserMonthly")?.value, -1),
+        daily_credits: num(document.getElementById("aiUserDaily")?.value, -1),
+        photo_limit: num(document.getElementById("aiUserPhotos")?.value, -1),
+        extra_credits_to_add: num(document.getElementById("aiUserExtraCredits")?.value, 0),
+        disabled: Boolean(document.getElementById("aiUserDisabled")?.checked)
+      };
+      try {
+        await api("/api/admin/ai-user", { method: "POST", body: JSON.stringify(payload) });
+        toast("Индивидуальные AI-лимиты сохранены");
+        await loadAiUser();
+      } catch (e) {
+        toast(e.message || "Не удалось сохранить лимиты");
+      }
+    }
+
+    async function resetAiUserDaily() {
+      const target = (document.getElementById("aiUserTarget")?.value || "").trim();
+      if (!target) return toast("Укажите Telegram ID или @username");
+      if (!confirm("Сбросить дневной AI-лимит этого пользователя? Месячные кредиты и фото-лимит не изменятся.")) return;
+      try {
+        await api("/api/admin/ai-user/reset-daily", {
+          method: "POST", body: JSON.stringify({ target })
+        });
+        toast("Дневной лимит сброшен");
+        await loadAiUser();
+      } catch (e) {
+        toast(e.message || "Не удалось сбросить дневной лимит");
+      }
     }
 
     async function loadLogs() {
@@ -1180,9 +1243,30 @@
           <div class="card">
             <div class="row"><h3 class="h3" style="margin:0;">Управление AI и лимитами</h3><span class="pill gold">Глобальные настройки</span></div>
             <div class="row" style="gap:8px;margin-top:8px;">
-              <div class="f1"><label>Устаревший лимит запросов Free (не применяется к кредитам)</label><input id="aiFreeLimit" type="number" min="0" max="10000" value="${num(cfg.free_monthly_limit, 5)}" /></div>
-              <div class="f1"><label>Устаревший лимит запросов PRO (не применяется к кредитам)</label><input id="aiProDaily" type="number" min="0" max="10000" value="${num(cfg.pro_daily_limit, 40)}" /></div>
-              <div class="f1"><label>Устаревший месячный лимит запросов PRO (не применяется к кредитам)</label><input id="aiProMonthly" type="number" min="0" max="100000" value="${num(cfg.pro_monthly_cap, 100)}" /></div>
+              <div class="f1"><label>Free · кредитов в месяц</label><input id="aiFreeCredits" type="number" min="0" max="10000" value="${num(cfg.free_monthly_credits, 5)}" /></div>
+              <div class="f1"><label>Free · операций в день</label><input id="aiFreeDailyOps" type="number" min="0" max="1000" value="${num(cfg.free_daily_operations, 1)}" /></div>
+              <div class="f1"><label>Free · фото в месяц</label><input id="aiFreePhotos" type="number" min="0" max="10000" value="${num(cfg.free_photo_limit, 2)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Pro · кредитов за период</label><input id="aiProCredits" type="number" min="0" max="100000" value="${num(cfg.pro_period_credits, 100)}" /></div>
+              <div class="f1"><label>Pro · кредитов в день</label><input id="aiProDailyCredits" type="number" min="0" max="10000" value="${num(cfg.pro_daily_credits, 10)}" /></div>
+              <div class="f1"><label>Pro · фото за период</label><input id="aiProPhotos" type="number" min="0" max="10000" value="${num(cfg.pro_photo_limit, 1000)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Бюджет Free · USD / период</label><input id="aiFreeBudget" type="number" min="0" max="10000" step="0.01" value="${num(cfg.free_period_budget_usd, 0.05)}" /></div>
+              <div class="f1"><label>Бюджет Pro · USD / период</label><input id="aiProBudget" type="number" min="0" max="10000" step="0.01" value="${num(cfg.pro_period_budget_usd, 0.75)}" /></div>
+              <div class="f1"><label>Общий бюджет · USD / месяц</label><input id="aiGlobalBudget" type="number" min="0" max="1000000" step="0.01" value="${num(cfg.global_monthly_budget_usd, 83.33)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Общий бюджет · USD / день</label><input id="aiDailyBudget" type="number" min="0" max="100000" step="0.01" value="${num(cfg.global_daily_budget_usd, 2.78)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Запросов на пользователя / минуту</label><input id="aiRpmLimit" type="number" min="1" max="600" value="${num(cfg.ai_user_requests_per_minute, 6)}" /></div>
+              <div class="f1"><label>Одновременных AI-запросов глобально</label><input id="aiConcurrency" type="number" min="1" max="100" value="${num(cfg.ai_global_concurrency_limit, 8)}" /></div>
+            </div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Макс. ожидание текста · секунд</label><input id="aiTextTimeout" type="number" min="1" max="30" value="${num(cfg.ai_text_timeout_seconds, 30)}" /></div>
+              <div class="f1"><label>Макс. ожидание фото · секунд</label><input id="aiVisionTimeout" type="number" min="1" max="45" value="${num(cfg.ai_vision_timeout_seconds, 45)}" /></div>
             </div>
             <div class="row" style="gap:8px;margin-top:8px;">
               <div class="f1"><label>Цена входа · USD / 1 млн токенов</label><input id="aiInputRate" type="number" min="0" max="1000" step="0.0001" value="${num(cfg.input_cost_usd_per_1m, 0)}" /></div>
@@ -1200,6 +1284,34 @@
             </div>
             <div class="sub" style="margin-top:8px;">Изменения сохраняются в PostgreSQL и применяются без перезапуска сервиса. Индивидуальные лимиты пользователя имеют приоритет над глобальными. Стоимость считается оценочно по указанным смешанным тарифам.</div>
             <button class="btn gold" style="margin-top:10px;" onclick="saveAiSettings()">Сохранить настройки AI</button>
+          </div>
+
+          <div class="card">
+            <div class="row"><h3 class="h3" style="margin:0;">Индивидуальные лимиты пользователя</h3><span class="pill blue">По Telegram ID / @username</span></div>
+            <div class="row" style="gap:8px;margin-top:8px;">
+              <div class="f1"><label>Telegram ID или @username</label><input id="aiUserTarget" value="${esc(AI_USER_DATA?.username ? "@" + AI_USER_DATA.username : (AI_USER_DATA?.uid || ""))}" placeholder="123456789 или @username" /></div>
+              <button class="btn sm secondary" style="margin-top:22px;" onclick="loadAiUser()">Найти</button>
+            </div>
+            ${AI_USER_DATA ? `
+              <div class="item-row">
+                <b>Пользователь: ${AI_USER_DATA.username ? "@" + esc(AI_USER_DATA.username) : "без username"} · ID ${num(AI_USER_DATA.uid)}</b>
+                <div class="sub">Дополнительные кредиты: ${num(AI_USER_DATA.extra_ai_credits)} · Значение −1 означает «использовать глобальный лимит».</div>
+              </div>
+              <div class="row" style="gap:8px;">
+                <div class="f1"><label>Кредитов за период</label><input id="aiUserMonthly" type="number" min="-1" max="100000" value="${num(AI_USER_DATA.monthly_credits, -1)}" /></div>
+                <div class="f1"><label>Дневной лимит (Free: операции / Pro: кредиты)</label><input id="aiUserDaily" type="number" min="-1" max="10000" value="${num(AI_USER_DATA.daily_credits, -1)}" /></div>
+                <div class="f1"><label>Фото за период</label><input id="aiUserPhotos" type="number" min="-1" max="10000" value="${num(AI_USER_DATA.photo_limit, -1)}" /></div>
+              </div>
+              <div class="row" style="gap:8px;margin-top:8px;">
+                <div class="f1"><label>Выдать дополнительных кредитов</label><input id="aiUserExtraCredits" type="number" min="0" max="10000" value="0" /></div>
+              </div>
+              <label style="display:flex;align-items:center;gap:7px;margin-top:10px;"><input id="aiUserDisabled" type="checkbox" ${AI_USER_DATA.disabled ? "checked" : ""} style="width:auto;margin:0;" /> Полностью отключить ИИ этому пользователю</label>
+              <div class="row-tight" style="margin-top:10px;">
+                <button class="btn gold" onclick="saveAiUserLimits()">Сохранить лимиты</button>
+                <button class="btn secondary" onclick="resetAiUserDaily()">Сбросить дневной лимит</button>
+                <button class="btn secondary" onclick="document.getElementById('aiUserMonthly').value=-1;document.getElementById('aiUserDaily').value=-1;document.getElementById('aiUserPhotos').value=-1;document.getElementById('aiUserDisabled').checked=false;document.getElementById('aiUserExtraCredits').value=0;">Сбросить поля</button>
+              </div>
+            ` : `<p class="sub">Найди пользователя, чтобы изменить его персональные лимиты или отключить ему ИИ.</p>`}
           </div>
 
           <div class="card-emerald">
@@ -1226,13 +1338,36 @@
                 <span class="pill">Активных периодов: ${num(AI_USAGE.weighted_credit_periods)}</span>
               </div>
               <div class="row-tight" style="margin-top:8px;">
-                <span class="pill gold">Общий бюджет: ${num(AI_USAGE.global_budget_limit_usd).toFixed(2)}</span>
+                <span class="pill gold">Бюджет / мес.: ${num(AI_USAGE.global_budget_limit_usd).toFixed(2)}</span>
                 <span class="pill">Резерв: ${num(AI_USAGE.global_budget_reserved_usd).toFixed(4)}</span>
-                <span class="pill">Зарезервировано/учтено: ${num(AI_USAGE.global_budget_charged_usd).toFixed(4)}</span>
+                <span class="pill">Учтено: ${num(AI_USAGE.global_budget_charged_usd).toFixed(4)}</span>
+                <span class="pill gold">Бюджет / день: ${num(AI_USAGE.global_daily_budget_limit_usd).toFixed(2)}</span>
+                <span class="pill">Дневной резерв: ${num(AI_USAGE.global_daily_budget_reserved_usd).toFixed(4)}</span>
+                <span class="pill">Дневной расход: ${num(AI_USAGE.global_daily_budget_charged_usd).toFixed(4)}</span>
               </div>
               <div class="sub" style="margin-top:6px;">Суммы выше — консервативный внутренний бюджетный учёт по кредитам, а не подтверждённая сумма счёта AI-провайдера. Фактические тарифы провайдера и расходы должны сверяться отдельно.</div>
               ${(AI_USAGE.by_task || []).map(x => `<div class="row sub" style="margin-top:6px;"><span>${esc(x.provider)} / ${esc(x.task)}</span><b>${num(x.tokens).toLocaleString("ru-RU")} ток. · ${num(x.calls)} выз. · ${num(x.estimated_cost_usd).toFixed(4)}</b></div>`).join("")}
             ` : `<p class="sub">Статистика появится после первых запросов через Relay. История хранится 90 дней.</p>`}
+          </div>
+
+          <div class="card">
+            <h3 class="h3">Пользователи с наибольшим расходом · 30 дней</h3>
+            ${(AI_USAGE?.top_users || []).map(x => `
+              <div class="item-row">
+                <div class="row"><b>${x.username ? "@" + esc(x.username) : "Пользователь без username"}</b><span class="pill gold">${num(x.estimated_cost_usd).toFixed(4)} USD</span></div>
+                <div class="sub">${num(x.calls)} запросов · ${num(x.tokens).toLocaleString("ru-RU")} токенов · ${num(x.avg_ms)} мс · ошибок ${num(x.errors)}</div>
+              </div>
+            `).join("") || '<p class="sub">Данных пока недостаточно.</p>'}
+          </div>
+
+          <div class="card">
+            <h3 class="h3">Последние AI-запросы · 7 дней</h3>
+            ${(AI_USAGE?.recent_activity || []).map(x => `
+              <div class="item-row">
+                <div class="row"><b>${esc(x.task)} · ${x.username ? "@" + esc(x.username) : "Пользователь без username"}</b><span class="pill ${x.success ? "accent" : "danger"}">${x.success ? "Успешно" : "Ошибка"}</span></div>
+                <div class="sub">${esc(x.provider)} / ${esc(x.model)} · ${fmtTs(x.ts)} · ${num(x.duration_ms)} мс · ${num(x.total_tokens)} ток. · ${num(x.estimated_cost_usd).toFixed(5)} USD</div>
+              </div>
+            `).join("") || '<p class="sub">Последних запросов пока нет.</p>'}
           </div>
 
           <div class="card">

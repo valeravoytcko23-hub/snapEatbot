@@ -307,6 +307,20 @@ _ADMIN_SETTING_DEFAULTS = {
     "ai_enabled": True,
     "vision_enabled": True,
     "mealplan_ai_enabled": True,
+    "free_monthly_credits": FREE_MONTHLY_CREDITS,
+    "free_daily_operations": FREE_DAILY_OPERATIONS,
+    "free_photo_limit": FREE_MONTHLY_PHOTO_OPERATIONS,
+    "pro_period_credits": PRO_PERIOD_CREDITS,
+    "pro_daily_credits": PRO_DAILY_CREDITS,
+    "pro_photo_limit": 1000,
+    "free_period_budget_usd": float(FREE_MONTHLY_SPEND_USD),
+    "pro_period_budget_usd": float(PRO_PERIOD_SPEND_USD),
+    "global_monthly_budget_usd": float(GLOBAL_MONTHLY_SPEND_USD),
+    "global_daily_budget_usd": 2.78,
+    "ai_user_requests_per_minute": 6,
+    "ai_global_concurrency_limit": 8,
+    "ai_text_timeout_seconds": 30,
+    "ai_vision_timeout_seconds": 45,
     "input_cost_usd_per_1m": 0.0,
     "output_cost_usd_per_1m": 0.0,
     "text_model": AI_RELAY_TEXT_MODEL,
@@ -344,7 +358,11 @@ def _load_admin_runtime_settings():
     rows = run("SELECT key, value FROM admin_settings")
     loaded = dict(_ADMIN_SETTING_DEFAULTS)
     bool_keys = {"ai_enabled", "vision_enabled", "mealplan_ai_enabled"}
-    float_keys = {"input_cost_usd_per_1m", "output_cost_usd_per_1m"}
+    float_keys = {
+        "input_cost_usd_per_1m", "output_cost_usd_per_1m",
+        "free_period_budget_usd", "pro_period_budget_usd",
+        "global_monthly_budget_usd", "global_daily_budget_usd",
+    }
     string_keys = {"text_model", "vision_model"}
     for row in rows:
         key = str(row.get("key") or "")
@@ -620,6 +638,10 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_ai_limit_override INT DEFAULT -1")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_credit_limit_override INT NOT NULL DEFAULT -1")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_daily_credit_limit_override INT NOT NULL DEFAULT -1")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_photo_limit_override INT NOT NULL DEFAULT -1")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_disabled INT NOT NULL DEFAULT 0")
 
     run(
         """CREATE TABLE IF NOT EXISTS entries(
@@ -964,6 +986,11 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_ai_credit_ledger_uid_period ON ai_credit_ledger(uid,period_key,created_at DESC)")
     run("""CREATE TABLE IF NOT EXISTS ai_global_budget(
         month_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
+        spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
+        spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
+    )""")
+    run("""CREATE TABLE IF NOT EXISTS ai_daily_budget(
+        day_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
         spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
         spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
     )""")
@@ -2479,7 +2506,8 @@ async def _call_gemini_raw(
         raise HTTPException(503, "Распознавание изображений временно отключено.")
     # One end-to-end budget for the complete provider chain (including fallbacks).
     has_image = any("inline_data" in part for part in parts)
-    budget = min(max(float(timeout_sec), 1.0), 45.0 if has_image else 30.0)
+    configured_timeout = _get_admin_int_setting("ai_vision_timeout_seconds", 45) if has_image else _get_admin_int_setting("ai_text_timeout_seconds", 30)
+    budget = min(max(float(timeout_sec), 1.0), max(float(configured_timeout), 1.0), 45.0 if has_image else 30.0)
     try:
         return await asyncio.wait_for(
             _call_gemini_raw_impl(
@@ -3326,11 +3354,21 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql(
-                "SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked FROM users WHERE id=? FOR UPDATE"
+                "SELECT pro_until,pro_started_at,extra_ai_credits,is_blocked,ai_disabled,"
+            "ai_credit_limit_override,ai_daily_credit_limit_override,ai_photo_limit_override "
+            "FROM users WHERE id=? FOR UPDATE"
             ), (int(uid),))
             user = cur.fetchone()
             if not user or int(user.get("is_blocked") or 0) == 1:
                 return {"ok": False, "reason": "blocked"}
+            if int(user.get("ai_disabled") or 0) == 1:
+                return {"ok": False, "reason": "user_ai_disabled"}
+            if not _get_admin_bool_setting("ai_enabled", True):
+                return {"ok": False, "reason": "ai_disabled"}
+            if feature in ("food_photo", "food_label") and not _get_admin_bool_setting("vision_enabled", True):
+                return {"ok": False, "reason": "vision_disabled"}
+            if feature in ("daily_mealplan", "weekly_mealplan", "meal_alternative", "ingredient_alternative", "prep_plan") and not _get_admin_bool_setting("mealplan_ai_enabled", True):
+                return {"ok": False, "reason": "mealplan_ai_disabled"}
             existing = cur.execute(_pg_sql(
                 "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
             ), (event_id,)).fetchone()
@@ -3340,6 +3378,19 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 except Exception:
                     meta = {}
                 return {"ok": True, "duplicate": True, **meta}
+            rpm_limit = _get_admin_int_setting("ai_user_requests_per_minute", 6)
+            if rpm_limit > 0:
+                cur.execute(_pg_sql("SELECT COUNT(*) AS cnt FROM ai_usage WHERE uid=? AND ts>=?"),
+                            (int(uid), now_ts - 60))
+                if int((cur.fetchone() or {}).get("cnt") or 0) >= rpm_limit:
+                    return {"ok": False, "reason": "rate_limit"}
+            concurrency_limit = _get_admin_int_setting("ai_global_concurrency_limit", 8)
+            if concurrency_limit > 0:
+                cur.execute(_pg_sql(
+                    "SELECT COUNT(*) AS cnt FROM ai_requests WHERE status='processing' AND updated_at>=?"
+                ), (now_ts - 180,))
+                if int((cur.fetchone() or {}).get("cnt") or 0) > concurrency_limit:
+                    return {"ok": False, "reason": "global_concurrency_limit"}
             is_pro = int(user.get("pro_until") or 0) > now_ts
             tier = "pro" if is_pro else "free"
             anchor = int(user.get("pro_started_at") or 0) if is_pro else 0
@@ -3347,12 +3398,29 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 anchor = now_ts
                 cur.execute(_pg_sql("UPDATE users SET pro_started_at=? WHERE id=? AND COALESCE(pro_started_at,0)=0"), (anchor, int(uid)))
             start_ts, end_ts, period_key = rolling_period(now_ts, anchor if is_pro else None)
-            grant = PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS
-            spend_limit = PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD
+            configured_grant = _get_admin_int_setting("pro_period_credits", PRO_PERIOD_CREDITS) if is_pro else _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS)
+            monthly_override = int(user.get("ai_credit_limit_override") if user.get("ai_credit_limit_override") is not None else -1)
+            grant = max(0, monthly_override if monthly_override >= 0 else configured_grant)
+            spend_limit = Decimal(str(_get_admin_float_setting("pro_period_budget_usd", float(PRO_PERIOD_SPEND_USD)) if is_pro else _get_admin_float_setting("free_period_budget_usd", float(FREE_MONTHLY_SPEND_USD))))
+            daily_credit_limit = _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro else 0
+            daily_operations_limit = _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+            daily_override = int(user.get("ai_daily_credit_limit_override") if user.get("ai_daily_credit_limit_override") is not None else -1)
+            if is_pro and daily_override >= 0:
+                daily_credit_limit = daily_override
+            elif not is_pro and daily_override >= 0:
+                daily_operations_limit = daily_override
+            photo_limit = _get_admin_int_setting("pro_photo_limit", 1000) if is_pro else _get_admin_int_setting("free_photo_limit", FREE_MONTHLY_PHOTO_OPERATIONS)
+            photo_override = int(user.get("ai_photo_limit_override") if user.get("ai_photo_limit_override") is not None else -1)
+            if photo_override >= 0:
+                photo_limit = photo_override
             cur.execute(_pg_sql(
                 "INSERT INTO ai_periods(uid,period_key,tier,starts_at,ends_at,credits_granted,spend_limit_usd,created_at,updated_at) "
                 "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(uid,period_key) DO NOTHING"
             ), (int(uid), period_key, tier, start_ts, end_ts, grant, str(spend_limit), now_ts, now_ts))
+            cur.execute(_pg_sql(
+                "UPDATE ai_periods SET credits_granted=GREATEST(credits_used,?),spend_limit_usd=?,updated_at=? "
+                "WHERE uid=? AND period_key=?"
+            ), (grant, str(spend_limit), now_ts, int(uid), period_key))
             cur.execute(_pg_sql(
                 "SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,"
                 "photo_operations_used,daily_credits_used,daily_key,daily_operations_used "
@@ -3364,11 +3432,11 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_used = int(period.get("daily_credits_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             daily_ops = int(period.get("daily_operations_used") or 0) if str(period.get("daily_key") or "") == day_key else 0
             photo_ops = int(period.get("photo_operations_used") or 0)
-            if not is_pro and daily_ops >= FREE_DAILY_OPERATIONS:
+            if not is_pro and daily_ops >= daily_operations_limit:
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
-            if is_pro and daily_used + credits > PRO_DAILY_CREDITS:
+            if is_pro and daily_used + credits > daily_credit_limit:
                 return {"ok": False, "reason": "daily_limit", "tier": tier, "period_key": period_key}
-            if not is_pro and feature in ("food_photo", "food_label") and photo_ops >= FREE_MONTHLY_PHOTO_OPERATIONS:
+            if feature in ("food_photo", "food_label") and photo_ops >= photo_limit:
                 return {"ok": False, "reason": "photo_limit", "tier": tier, "period_key": period_key}
             remaining = max(0, int(period.get("credits_granted") or grant) - int(period.get("credits_used") or 0))
             source = "ticket" if not charge_credits else "period"
@@ -3388,8 +3456,8 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 return {"ok": False, "reason": "user_spend_limit", "tier": tier, "period_key": period_key}
             cur.execute(_pg_sql(
                 "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
-                "ON CONFLICT(month_key) DO NOTHING"
-            ), (month_key, str(GLOBAL_MONTHLY_SPEND_USD), now_ts))
+                "ON CONFLICT(month_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
+            ), (month_key, str(_get_admin_float_setting("global_monthly_budget_usd", float(GLOBAL_MONTHLY_SPEND_USD))), now_ts))
             cur.execute(_pg_sql(
                 "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=? FOR UPDATE"
             ), (month_key,))
@@ -3397,6 +3465,18 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
             if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or GLOBAL_MONTHLY_SPEND_USD)):
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
+            daily_budget_limit = _get_admin_float_setting("global_daily_budget_usd", 2.78)
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_daily_budget(day_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(day_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
+            ), (day_key, str(daily_budget_limit), now_ts))
+            cur.execute(_pg_sql(
+                "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_daily_budget WHERE day_key=? FOR UPDATE"
+            ), (day_key,))
+            daily_budget = cur.fetchone()
+            daily_spend = Decimal(str(daily_budget.get("spend_actual_usd") or 0)) + Decimal(str(daily_budget.get("spend_reserved_usd") or 0))
+            if daily_spend + reserve_cost > Decimal(str(daily_budget.get("spend_limit_usd") or daily_budget_limit)):
+                return {"ok": False, "reason": "global_daily_spend_limit", "tier": tier, "period_key": period_key}
             if extra_debit:
                 cur.execute(_pg_sql("UPDATE users SET extra_ai_credits=extra_ai_credits-? WHERE id=?"), (extra_debit, int(uid)))
             if charge_credits:
@@ -3414,6 +3494,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             cur.execute(_pg_sql(
                 "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserve_cost), now_ts, month_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_daily_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE day_key=?"
+            ), (str(reserve_cost), now_ts, day_key))
             metadata = {"feature": feature, "tier": tier, "credits": credits,
                         "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
                         "period_key": period_key, "month_key": month_key, "day_key": day_key,
@@ -3477,6 +3560,10 @@ def _release_weighted_ai_credits(uid: int, request_id: str) -> None:
                 cur.execute(_pg_sql(
                     "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE month_key=?"
                 ), (reserved_cost, now_ts, month_key))
+            if day_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_daily_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE day_key=?"
+                ), (reserved_cost, now_ts, day_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3528,6 +3615,11 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
                 "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
                 "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserved_cost), str(cost), now_ts, month_key))
+            day_key = str(meta.get("day_key") or _today_moscow_str())
+            cur.execute(_pg_sql(
+                "UPDATE ai_daily_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE day_key=?"
+            ), (str(reserved_cost), str(cost), now_ts, day_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,0,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3539,15 +3631,22 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
 
 
 def _weighted_billing_status(billing: dict) -> int:
-    return 503 if str((billing or {}).get("reason") or "") == "provider_pricing_not_configured" else 402
+    reason = str((billing or {}).get("reason") or "")
+    return 503 if reason in {"provider_pricing_not_configured", "ai_disabled", "vision_disabled", "mealplan_ai_disabled"} else 402
 
 
 def _weighted_billing_message(billing: dict, fallback: str) -> str:
     reason = str((billing or {}).get("reason") or "")
     if reason == "provider_pricing_not_configured":
         return "AI временно недоступен: администратор ещё не настроил тарифы AI-провайдера. Попробуйте позже."
-    if reason == "global_spend_limit":
+    if reason in ("global_spend_limit", "global_daily_spend_limit"):
         return "AI временно приостановлен: достигнут общий лимит расходов. Базовый дневник и ручные записи доступны."
+    if reason in ("user_ai_disabled", "ai_disabled", "vision_disabled", "mealplan_ai_disabled"):
+        return "Эта AI-функция временно отключена администратором."
+    if reason == "rate_limit":
+        return "Слишком много запросов за короткое время. Подождите немного и попробуйте снова."
+    if reason == "global_concurrency_limit":
+        return "Сейчас много запросов к AI. Попробуйте ещё раз через несколько секунд."
     if reason == "user_spend_limit":
         return "Достигнут лимит AI-бюджета на ваш период. Базовый дневник и ручные записи остаются доступны."
     if reason == "daily_limit":
@@ -3559,21 +3658,43 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
 
 def _weighted_ai_status(uid: int) -> dict:
     now_ts = int(time.time())
-    user = run("SELECT pro_until,pro_started_at FROM users WHERE id=?", (int(uid),))
+    user = run(
+        "SELECT pro_until,pro_started_at,ai_credit_limit_override,ai_daily_credit_limit_override,"
+        "ai_photo_limit_override,ai_disabled FROM users WHERE id=?", (int(uid),)
+    )
     if not user:
         return {}
-    is_pro = int(user[0].get("pro_until") or 0) > now_ts
-    start_ts, end_ts, key = rolling_period(now_ts, int(user[0].get("pro_started_at") or now_ts) if is_pro else None)
+    user_row = user[0]
+    is_pro = int(user_row.get("pro_until") or 0) > now_ts
+    configured_grant = _get_admin_int_setting("pro_period_credits", PRO_PERIOD_CREDITS) if is_pro else _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS)
+    monthly_override = int(user_row.get("ai_credit_limit_override") if user_row.get("ai_credit_limit_override") is not None else -1)
+    configured_grant = max(0, monthly_override if monthly_override >= 0 else configured_grant)
+    daily_override = int(user_row.get("ai_daily_credit_limit_override") if user_row.get("ai_daily_credit_limit_override") is not None else -1)
+    daily_limit = _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
+    if daily_override >= 0:
+        daily_limit = daily_override
+    photo_limit = _get_admin_int_setting("pro_photo_limit", 1000) if is_pro else _get_admin_int_setting("free_photo_limit", FREE_MONTHLY_PHOTO_OPERATIONS)
+    photo_override = int(user_row.get("ai_photo_limit_override") if user_row.get("ai_photo_limit_override") is not None else -1)
+    if photo_override >= 0:
+        photo_limit = photo_override
+    start_ts, end_ts, key = rolling_period(now_ts, int(user_row.get("pro_started_at") or now_ts) if is_pro else None)
     rows = run("SELECT credits_granted,credits_used,spend_limit_usd,spend_reserved_usd,spend_actual_usd,daily_credits_used,daily_key,daily_operations_used,photo_operations_used FROM ai_periods WHERE uid=? AND period_key=?", (int(uid), key))
     if not rows:
-        return {"credit_tier": "pro" if is_pro else "free", "credits_granted": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_used": 0, "credits_remaining": PRO_PERIOD_CREDITS if is_pro else FREE_MONTHLY_CREDITS,
-                "credits_period_ends_at": end_ts}
+        return {
+            "credit_tier": "pro" if is_pro else "free",
+            "credits_granted": configured_grant, "credits_used": 0,
+            "credits_remaining": configured_grant, "credits_period_ends_at": end_ts,
+            "credits_daily_limit": daily_limit, "credits_photo_limit": photo_limit,
+            "ai_disabled": int(user_row.get("ai_disabled") or 0) == 1,
+        }
     row = rows[0]
-    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": int(row.get("credits_granted") or 0),
+    granted = max(int(row.get("credits_used") or 0), configured_grant)
+    return {"credit_tier": "pro" if is_pro else "free", "credits_granted": granted,
             "credits_used": int(row.get("credits_used") or 0),
-            "credits_remaining": max(0, int(row.get("credits_granted") or 0)-int(row.get("credits_used") or 0)),
+            "credits_remaining": max(0, granted-int(row.get("credits_used") or 0)),
             "credits_period_ends_at": end_ts, "credits_daily_used": int(row.get("daily_credits_used") or 0),
+            "credits_daily_limit": daily_limit, "credits_photo_limit": photo_limit,
+            "ai_disabled": int(user_row.get("ai_disabled") or 0) == 1,
             "credits_photo_used": int(row.get("photo_operations_used") or 0),
             "ai_budget_limit_usd": float(row.get("spend_limit_usd") or 0),
             "ai_budget_reserved_usd": float(row.get("spend_reserved_usd") or 0),
@@ -4046,6 +4167,10 @@ def _serialize_admin_user(u: dict) -> dict:
         "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
         "default_free_ai_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
         "default_pro_ai_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
+        "ai_credit_limit_override": int(u.get("ai_credit_limit_override") if u.get("ai_credit_limit_override") is not None else -1),
+        "ai_daily_credit_limit_override": int(u.get("ai_daily_credit_limit_override") if u.get("ai_daily_credit_limit_override") is not None else -1),
+        "ai_photo_limit_override": int(u.get("ai_photo_limit_override") if u.get("ai_photo_limit_override") is not None else -1),
+        "ai_disabled": int(u.get("ai_disabled") or 0) == 1,
         "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
     }
 
@@ -8169,6 +8294,10 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
         (_current_month_str(),),
     )
+    daily_budget_rows = await arun(
+        "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_daily_budget WHERE day_key=?",
+        (_today_moscow_str(),),
+    )
     credit_rows = await arun(
         "SELECT COUNT(*) AS periods,COALESCE(SUM(credits_granted),0) AS credits_granted,"
         "COALESCE(SUM(credits_used),0) AS credits_used,COALESCE(SUM(spend_reserved_usd),0) AS spend_reserved_usd,"
@@ -8233,12 +8362,45 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else float(GLOBAL_MONTHLY_SPEND_USD),
         "global_budget_reserved_usd": round(float(month_budget_rows[0]["spend_reserved_usd"] or 0), 6) if month_budget_rows else 0.0,
         "global_budget_charged_usd": round(float(month_budget_rows[0]["spend_actual_usd"] or 0), 6) if month_budget_rows else 0.0,
+        "global_daily_budget_limit_usd": round(float(daily_budget_rows[0]["spend_limit_usd"] or 0), 6) if daily_budget_rows else _get_admin_float_setting("global_daily_budget_usd", 2.78),
+        "global_daily_budget_reserved_usd": round(float(daily_budget_rows[0]["spend_reserved_usd"] or 0), 6) if daily_budget_rows else 0.0,
+        "global_daily_budget_charged_usd": round(float(daily_budget_rows[0]["spend_actual_usd"] or 0), 6) if daily_budget_rows else 0.0,
         "average_cost_per_user_usd": round(
             float(rows[0]["estimated_cost_usd"] or 0) /
             max(1, int(rows[0]["ai_users"] or 0)), 6
         ),
         "by_task": [{"task": x["task"], "provider": x["provider"], "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0), "avg_ms": round(float(x["avg_ms"] or 0)), "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6)} for x in by_task],
     }
+    top_users = await arun(
+        "SELECT a.uid,COALESCE(u.username,'') AS username,COUNT(*) AS calls,"
+        "COALESCE(SUM(a.total_tokens),0) AS tokens,COALESCE(AVG(a.duration_ms),0) AS avg_ms,"
+        "COALESCE(SUM(a.estimated_cost_usd),0) AS estimated_cost_usd,"
+        "COUNT(*) FILTER (WHERE a.success=0) AS errors "
+        "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
+        "WHERE a.ts>=? AND a.uid>0 GROUP BY a.uid,u.username ORDER BY estimated_cost_usd DESC,calls DESC LIMIT 10",
+        (now - 30 * 86400,),
+    )
+    recent_activity = await arun(
+        "SELECT a.ts,COALESCE(u.username,'') AS username,a.task,a.provider,a.model,a.duration_ms,"
+        "a.success,a.total_tokens,a.estimated_cost_usd "
+        "FROM ai_usage a LEFT JOIN users u ON u.id=a.uid "
+        "WHERE a.ts>=? ORDER BY a.ts DESC LIMIT 20",
+        (now - 7 * 86400,),
+    )
+    result["top_users"] = [{
+        "username": x.get("username") or "",
+        "calls": int(x["calls"] or 0), "tokens": int(x["tokens"] or 0),
+        "avg_ms": round(float(x["avg_ms"] or 0)),
+        "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6),
+        "errors": int(x["errors"] or 0),
+    } for x in top_users]
+    result["recent_activity"] = [{
+        "ts": int(x["ts"] or 0), "username": x.get("username") or "",
+        "task": x["task"], "provider": x["provider"], "model": x.get("model") or "",
+        "duration_ms": int(x["duration_ms"] or 0), "success": bool(x["success"]),
+        "total_tokens": int(x["total_tokens"] or 0),
+        "estimated_cost_usd": round(float(x["estimated_cost_usd"] or 0), 6),
+    } for x in recent_activity]
     _ai_usage_admin_cache = (now, result)
     return result
 
@@ -8770,6 +8932,20 @@ class AdminAISettingsReq(BaseModel):
     free_monthly_limit: int = Field(5, ge=0, le=10000)
     pro_daily_limit: int = Field(40, ge=0, le=10000)
     pro_monthly_cap: int = Field(100, ge=0, le=100000)
+    free_monthly_credits: int = Field(FREE_MONTHLY_CREDITS, ge=0, le=10000)
+    free_daily_operations: int = Field(FREE_DAILY_OPERATIONS, ge=0, le=1000)
+    free_photo_limit: int = Field(FREE_MONTHLY_PHOTO_OPERATIONS, ge=0, le=10000)
+    pro_period_credits: int = Field(PRO_PERIOD_CREDITS, ge=0, le=100000)
+    pro_daily_credits: int = Field(PRO_DAILY_CREDITS, ge=0, le=10000)
+    pro_photo_limit: int = Field(1000, ge=0, le=10000)
+    free_period_budget_usd: float = Field(float(FREE_MONTHLY_SPEND_USD), ge=0, le=10000)
+    pro_period_budget_usd: float = Field(float(PRO_PERIOD_SPEND_USD), ge=0, le=10000)
+    global_monthly_budget_usd: float = Field(float(GLOBAL_MONTHLY_SPEND_USD), ge=0, le=1000000)
+    global_daily_budget_usd: float = Field(2.78, ge=0, le=100000)
+    ai_user_requests_per_minute: int = Field(6, ge=1, le=600)
+    ai_global_concurrency_limit: int = Field(8, ge=1, le=100)
+    ai_text_timeout_seconds: int = Field(30, ge=1, le=30)
+    ai_vision_timeout_seconds: int = Field(45, ge=1, le=45)
     ai_enabled: bool = True
     vision_enabled: bool = True
     mealplan_ai_enabled: bool = True
@@ -8786,6 +8962,20 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "free_monthly_limit": _get_admin_int_setting("free_monthly_limit", FREE_MONTHLY_LIMIT),
         "pro_daily_limit": _get_admin_int_setting("pro_daily_limit", PRO_LIMIT),
         "pro_monthly_cap": _get_admin_int_setting("pro_monthly_cap", PRO_MONTHLY_REQUEST_CAP),
+        "free_monthly_credits": _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS),
+        "free_daily_operations": _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS),
+        "free_photo_limit": _get_admin_int_setting("free_photo_limit", FREE_MONTHLY_PHOTO_OPERATIONS),
+        "pro_period_credits": _get_admin_int_setting("pro_period_credits", PRO_PERIOD_CREDITS),
+        "pro_daily_credits": _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS),
+        "pro_photo_limit": _get_admin_int_setting("pro_photo_limit", 1000),
+        "free_period_budget_usd": _get_admin_float_setting("free_period_budget_usd", float(FREE_MONTHLY_SPEND_USD)),
+        "pro_period_budget_usd": _get_admin_float_setting("pro_period_budget_usd", float(PRO_PERIOD_SPEND_USD)),
+        "global_monthly_budget_usd": _get_admin_float_setting("global_monthly_budget_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
+        "global_daily_budget_usd": _get_admin_float_setting("global_daily_budget_usd", 2.78),
+        "ai_user_requests_per_minute": _get_admin_int_setting("ai_user_requests_per_minute", 6),
+        "ai_global_concurrency_limit": _get_admin_int_setting("ai_global_concurrency_limit", 8),
+        "ai_text_timeout_seconds": _get_admin_int_setting("ai_text_timeout_seconds", 30),
+        "ai_vision_timeout_seconds": _get_admin_int_setting("ai_vision_timeout_seconds", 45),
         "ai_enabled": _get_admin_bool_setting("ai_enabled", True),
         "vision_enabled": _get_admin_bool_setting("vision_enabled", True),
         "mealplan_ai_enabled": _get_admin_bool_setting("mealplan_ai_enabled", True),
@@ -8800,11 +8990,97 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
     }
 
 
+class AdminAIUserLimitsReq(BaseModel):
+    target: str = Field(min_length=1, max_length=80)
+    monthly_credits: int = Field(-1, ge=-1, le=100000)
+    daily_credits: int = Field(-1, ge=-1, le=10000)
+    photo_limit: int = Field(-1, ge=-1, le=10000)
+    extra_credits_to_add: int = Field(0, ge=0, le=10000)
+    disabled: bool = False
+
+
+@app.get("/api/admin/ai-user")
+async def admin_get_ai_user(target: str, init_data: str = "", x_init_data: str = Header(default="")):
+    require_admin(x_init_data or init_data)
+    user = await asyncio.to_thread(_find_user_by_target, target)
+    if not user:
+        raise HTTPException(404, "Пользователь не найден")
+    return {
+        "uid": int(user["id"]), "username": user.get("username") or "",
+        "monthly_credits": int(user.get("ai_credit_limit_override") if user.get("ai_credit_limit_override") is not None else -1),
+        "daily_credits": int(user.get("ai_daily_credit_limit_override") if user.get("ai_daily_credit_limit_override") is not None else -1),
+        "photo_limit": int(user.get("ai_photo_limit_override") if user.get("ai_photo_limit_override") is not None else -1),
+        "disabled": int(user.get("ai_disabled") or 0) == 1,
+        "extra_ai_credits": int(user.get("extra_ai_credits") or 0),
+    }
+
+
+@app.post("/api/admin/ai-user")
+async def admin_update_ai_user(r: AdminAIUserLimitsReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    user = await asyncio.to_thread(_find_user_by_target, r.target)
+    if not user:
+        raise HTTPException(404, "Пользователь не найден")
+    uid = int(user["id"])
+    await arun(
+        "UPDATE users SET ai_credit_limit_override=?,ai_daily_credit_limit_override=?,"
+        "ai_photo_limit_override=?,ai_disabled=?,extra_ai_credits=COALESCE(extra_ai_credits,0)+? WHERE id=?",
+        (r.monthly_credits, r.daily_credits, r.photo_limit, 1 if r.disabled else 0, r.extra_credits_to_add, uid),
+    )
+    now_ts = int(time.time())
+    details = f"monthly={r.monthly_credits};daily={r.daily_credits};photo={r.photo_limit};disabled={int(r.disabled)};extra_credits=+{r.extra_credits_to_add}"
+    await arun(
+        "INSERT INTO admin_actions(ts,admin_id,target_uid,action,details) VALUES(?,?,?,?,?)",
+        (now_ts, int(admin["id"]), uid, "ai_user_limits", details[:300]),
+    )
+    await adb_log("WARNING", "admin_ai_user_limits", details, uid)
+    updated = (await arun("SELECT * FROM users WHERE id=?", (uid,)))[0]
+    return {"ok": True, "user": _serialize_admin_user(updated)}
+
+
+class AdminAIUserResetReq(BaseModel):
+    target: str = Field(min_length=1, max_length=80)
+
+
+@app.post("/api/admin/ai-user/reset-daily")
+async def admin_reset_ai_user_daily(r: AdminAIUserResetReq, init_data: str = "", x_init_data: str = Header(default="")):
+    admin = require_admin(x_init_data or init_data)
+    user = await asyncio.to_thread(_find_user_by_target, r.target)
+    if not user:
+        raise HTTPException(404, "Пользователь не найден")
+    now_ts = int(time.time())
+    is_pro = int(user.get("pro_until") or 0) > now_ts
+    _, _, period_key = rolling_period(
+        now_ts, int(user.get("pro_started_at") or now_ts) if is_pro else None
+    )
+    await arun(
+        "UPDATE ai_periods SET daily_credits_used=0,daily_operations_used=0,daily_key='',updated_at=? "
+        "WHERE uid=? AND period_key=?",
+        (now_ts, int(user["id"]), period_key),
+    )
+    await arun(
+        "INSERT INTO admin_actions(ts,admin_id,target_uid,action,details) VALUES(?,?,?,?,?)",
+        (now_ts, int(admin["id"]), int(user["id"]), "ai_reset_daily", "weighted daily usage reset"),
+    )
+    await adb_log("WARNING", "admin_ai_reset_daily", "weighted daily usage reset", int(user["id"]))
+    return {"ok": True, "uid": int(user["id"])}
+
+
 @app.post("/api/admin/ai-settings")
 async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x_init_data: str = Header(default="")):
     admin = require_admin(x_init_data or init_data)
     values = r.model_dump()
     await asyncio.to_thread(_save_admin_runtime_settings, values, int(admin["id"]))
+    await arun(
+        "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(month_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at",
+        (_current_month_str(), str(values["global_monthly_budget_usd"]), int(time.time())),
+    )
+    await arun(
+        "INSERT INTO ai_daily_budget(day_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(day_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at",
+        (_today_moscow_str(), str(values["global_daily_budget_usd"]), int(time.time())),
+    )
     await arun(
         "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
         (int(time.time()), int(admin["id"]), int(admin["id"]), "ai_settings_update",
