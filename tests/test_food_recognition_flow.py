@@ -23,5 +23,16 @@ class FoodRecognitionFlowTests(unittest.TestCase):
         self.assertIn("/apply", self.source)
 
 
+
+    def test_barcode_product_can_be_saved_to_diary(self):
+        backend = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+        add_req_start = backend.index("class AddReq(BaseModel):")
+        add_req_end = backend.index("\n\n", add_req_start)
+        add_req_schema = backend[add_req_start:add_req_end]
+
+        self.assertIn('AI_PREVIEW_SRC = "barcode"', self.source)
+        self.assertIn('src: AI_PREVIEW_SRC || "text"', self.source)
+        self.assertIn('"barcode"', add_req_schema)
+
 if __name__ == "__main__":
     unittest.main()

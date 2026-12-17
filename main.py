@@ -5930,7 +5930,7 @@ async def log_weight(r: WeightLogReq, init_data: str = "", x_init_data: str = He
 class AddReq(BaseModel):
     day: str
     items: list[Item] = Field(min_length=1, max_length=25)
-    src: Literal["manual", "text", "photo", "suggest", "fav", "copy", "mealplan"] = "manual"
+    src: Literal["manual", "text", "photo", "suggest", "fav", "copy", "mealplan", "barcode"] = "manual"
     meal: Literal["breakfast", "lunch", "dinner", "snack"] = "snack"
     request_id: str = Field("", max_length=64)
 
