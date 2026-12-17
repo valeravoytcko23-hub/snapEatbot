@@ -541,6 +541,20 @@ class P0HardeningContractTests(unittest.TestCase):
         self.assertIn("prompt_tokens > 0 or completion_tokens > 0", recorder)
         self.assertIn("if is_priced else 0.0", recorder)
 
+    def test_admin_ai_costs_exclude_legacy_unverified_provider_rates(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        endpoint = source[source.index('@app.get("/api/admin/ai-usage")'):source.index('@app.get("/api/admin/users")')]
+        self.assertIn("cost_source='proxyapi_qwen_configured_rates'", endpoint)
+        self.assertIn('"unpriced_calls_30d"', endpoint)
+        self.assertIn('"priced_calls_30d"', endpoint)
+        self.assertIn("CASE WHEN a.cost_source=", endpoint)
+
+    def test_admin_ui_labels_unpriced_ai_calls_instead_of_showing_zero_usd(self):
+        source = (ROOT / "static" / "admin.html").read_text(encoding="utf-8")
+        self.assertIn("AI_USAGE.unpriced_calls_30d", source)
+        self.assertIn('x.cost_source === "proxyapi_qwen_configured_rates"', source)
+        self.assertIn("стоимость не подтверждена", source)
+
     def test_zero_ai_spend_budgets_fail_closed(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index("def _reserve_weighted_ai_credits(")
