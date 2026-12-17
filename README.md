@@ -37,5 +37,5 @@ The Relay and bot can still sleep on Render Free. This configuration reduces unn
 - The approved default model is `qwen/qwen3.5-flash-02-23` for both text and images.
 - The Relay allowlist prevents admin settings from silently selecting a more expensive model.
 - Pro allowance remains 100 weighted credits per 30-day period and 10 credits per day.
-- Per-Pro spend is capped at USD 0.45 and the global monthly AI spend is capped at USD 2.25 (approximately RUB 188 at the 17 Dec 2026 CBR rate). The remaining balance is a safety reserve, not a usage guarantee.
+- Per-Pro spend is capped at USD 0.42 and the free-tier spend is capped at USD 0.0015 per user and Pro spend at USD 0.42 per user; the global monthly AI spend is capped at USD 2.25 (approximately RUB 188 at the 17 Dec 2026 CBR rate). This leaves about USD 0.15 for up to 100 free users at their per-user cap, plus a small reserve. The remaining balance is a safety reserve, not a usage guarantee.
 - Cost estimates use conservative rates of USD 0.20/M input tokens and USD 0.45/M output tokens. If ProxyAPI pricing changes, update these rates and the budget together.
