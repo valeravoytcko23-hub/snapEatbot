@@ -664,6 +664,7 @@ def init_db():
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_trial_started_at BIGINT DEFAULT 0")
     run("CREATE INDEX IF NOT EXISTS ix_users_username ON users (LOWER(username))")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INT DEFAULT 0")
+    run("ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_disabled INT DEFAULT 0")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS free_ai_limit_override INT DEFAULT -1")
     run("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_ai_limit_override INT DEFAULT -1")
 
@@ -3394,11 +3395,13 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(_pg_sql(
-                "SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,extra_ai_credits,is_blocked,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=? FOR UPDATE"
+                "SELECT pro_until,pro_started_at,pro_trial_used,pro_trial_started_at,extra_ai_credits,is_blocked,ai_disabled,free_ai_limit_override,pro_ai_limit_override FROM users WHERE id=? FOR UPDATE"
             ), (int(uid),))
             user = cur.fetchone()
             if not user or int(user.get("is_blocked") or 0) == 1:
                 return {"ok": False, "reason": "blocked"}
+            if int(user.get("ai_disabled") or 0) == 1:
+                return {"ok": False, "reason": "user_ai_disabled"}
             existing = cur.execute(_pg_sql(
                 "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
             ), (event_id,)).fetchone()
@@ -3659,6 +3662,8 @@ def _weighted_billing_status(billing: dict) -> int:
     reason = str((billing or {}).get("reason") or "")
     if reason in ("rate_limited", "global_rate_limited"):
         return 429
+    if reason == "user_ai_disabled":
+        return 403
     if reason in ("provider_pricing_not_configured", "ai_disabled", "feature_disabled", "concurrency_limit"):
         return 503
     return 402
@@ -3672,8 +3677,8 @@ def _weighted_billing_message(billing: dict, fallback: str) -> str:
         return "AI временно приостановлен: достигнут общий лимит расходов. Базовый дневник и ручные записи доступны."
     if reason == "user_spend_limit":
         return "Достигнут лимит AI-бюджета на ваш период. Базовый дневник и ручные записи остаются доступны."
-    if reason in ("ai_disabled", "feature_disabled"):
-        return "Эта функция ИИ временно отключена администратором. Базовый дневник и ручные записи доступны."
+    if reason in ("ai_disabled", "feature_disabled", "user_ai_disabled"):
+        return "Доступ к функциям ИИ временно отключён. Базовый дневник и ручные записи доступны."
     if reason in ("rate_limited", "global_rate_limited"):
         return "Слишком много запросов к ИИ за короткое время. Подождите немного и попробуйте снова."
     if reason == "concurrency_limit":
@@ -4202,6 +4207,7 @@ def _serialize_admin_user(u: dict) -> dict:
         "is_blocked": int(u.get("is_blocked") or 0) == 1,
         "free_ai_limit_override": int(u.get("free_ai_limit_override") if u.get("free_ai_limit_override") is not None else -1),
         "pro_ai_limit_override": int(u.get("pro_ai_limit_override") if u.get("pro_ai_limit_override") is not None else -1),
+        "ai_disabled": int(u.get("ai_disabled") or 0) == 1,
         "default_free_ai_limit": _get_admin_int_setting("free_monthly_credits", FREE_MONTHLY_CREDITS),
         "default_pro_ai_limit": _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS),
         "days_using": max(0, (now_ts - int(u.get("created_at") or now_ts)) // 86400) + 1 if int(u.get("created_at") or 0) > 0 else 0,
@@ -6687,6 +6693,8 @@ async def ai_analyze(r: AIReq, init_data: str = "", x_init_data: str = Header(de
     pipeline_started = time.monotonic()
     tu = auth(x_init_data or init_data)
     u = await asyncio.to_thread(get_user, tu["id"], tu.get("first_name", ""), None, tu.get("username", ""))
+    if int(u.get("ai_disabled") or 0) == 1:
+        raise HTTPException(403, "Доступ к функциям ИИ временно отключён администратором.")
     if not _get_admin_bool_setting("ai_enabled", True):
         raise HTTPException(503, "AI-функции временно отключены администратором.")
     if r.image and (
@@ -8499,7 +8507,7 @@ async def admin_users(
 
 class AdminSubActionReq(BaseModel):
     target: str = Field(min_length=1, max_length=80)
-    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits", "block_user", "unblock_user", "set_ai_limits"]
+    action: Literal["grant_pro", "revoke_pro", "add_credits", "set_credits", "add_mealplan", "reset_limits", "block_user", "unblock_user", "set_ai_limits", "disable_ai", "enable_ai"]
     days: int = Field(30, ge=1, le=3650)
     amount: int = Field(0, ge=-10000, le=10000)
     free_limit: int | None = Field(default=None, ge=0, le=10000)
@@ -8564,6 +8572,14 @@ async def admin_user_action(r: AdminSubActionReq, init_data: str = "", x_init_da
             raise HTTPException(400, "Укажите оба лимита: Free и Premium.")
         await arun("UPDATE users SET free_ai_limit_override=?, pro_ai_limit_override=? WHERE id=?", (r.free_limit, r.pro_limit, uid))
         log_detail = f"set_ai_limits free={r.free_limit} premium={r.pro_limit}"
+    elif r.action == "disable_ai":
+        await arun("UPDATE users SET ai_disabled=1 WHERE id=?", (uid,))
+        notify_msg = "ℹ️ Доступ к функциям ИИ временно отключён администрацией. Дневник и ручные записи доступны."
+        log_detail = "disable_ai"
+    elif r.action == "enable_ai":
+        await arun("UPDATE users SET ai_disabled=0 WHERE id=?", (uid,))
+        notify_msg = "✅ Доступ к функциям ИИ восстановлен."
+        log_detail = "enable_ai"
 
     global _admin_stats_cache
     _admin_stats_cache = None
