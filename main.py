@@ -2417,7 +2417,7 @@ async def _call_gemini_raw_impl(
 
     # Keep a direct ProxyAPI route only for Relay transport/upstream outages.
     # Do not silently spend on unrelated Gemini/Groq/OpenAI credentials.
-    if AI_RELAY_PRIMARY:
+    if AI_RELAY_PRIMARY and has_image:
         for _label, p_key, p_url, p_model in proxy_targets:
             cooldown_key = f"priority:ProxyAPI:{p_model}"
             if _is_provider_on_cooldown(cooldown_key):
