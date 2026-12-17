@@ -6,6 +6,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class P0HardeningContractTests(unittest.TestCase):
+    def test_schema_bootstrap_batches_static_migrations_atomically(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        collect_start = source.index("def _collect_init_db_statements():")
+        wrapper_start = source.index("def init_db():", collect_start)
+        ensure_start = source.index("def ensure_db_ready(", wrapper_start)
+        collect = source[collect_start:wrapper_start]
+        wrapper = source[wrapper_start:ensure_start]
+        self.assertGreater(collect.count("run("), 100)
+        self.assertIn("_collect_init_db_statements()", wrapper)
+        self.assertIn('";\\n".join(statement.rstrip().rstrip(";") for statement in statements)', wrapper)
+        self.assertIn("cur.execute(script, prepare=False)", wrapper)
+        self.assertIn("_run_in_conn(_op)", wrapper)
+
     def test_retention_endpoint_uses_first_app_open_and_matured_cohorts(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         start = source.index('@app.get("/api/admin/retention")')
