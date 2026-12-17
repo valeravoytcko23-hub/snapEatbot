@@ -324,6 +324,7 @@ _ADMIN_SETTING_DEFAULTS = {
     "pro_period_spend_usd": float(PRO_PERIOD_SPEND_USD),
     "trial_period_spend_usd": 0.15,
     "global_monthly_spend_usd": float(GLOBAL_MONTHLY_SPEND_USD),
+    "global_daily_spend_usd": 3.0,
     "ai_user_requests_per_minute": 8,
     "ai_global_requests_per_minute": 120,
     "ai_max_concurrent": max(1, AI_CONCURRENCY),
@@ -389,7 +390,8 @@ def _load_admin_runtime_settings():
     }
     float_keys = {
         "input_cost_usd_per_1m", "output_cost_usd_per_1m",
-        "free_period_spend_usd", "pro_period_spend_usd", "trial_period_spend_usd", "global_monthly_spend_usd",
+        "free_period_spend_usd", "pro_period_spend_usd", "trial_period_spend_usd",
+        "global_monthly_spend_usd", "global_daily_spend_usd",
     }
     string_keys = {"text_model", "vision_model"}
     for row in rows:
@@ -1011,6 +1013,11 @@ def init_db():
     run("CREATE INDEX IF NOT EXISTS ix_ai_credit_ledger_uid_period ON ai_credit_ledger(uid,period_key,created_at DESC)")
     run("""CREATE TABLE IF NOT EXISTS ai_global_budget(
         month_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
+        spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
+        spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
+    )""")
+    run("""CREATE TABLE IF NOT EXISTS ai_global_daily_budget(
+        day_key TEXT PRIMARY KEY, spend_limit_usd NUMERIC(12,6) NOT NULL,
         spend_reserved_usd NUMERIC(12,6) NOT NULL DEFAULT 0,
         spend_actual_usd NUMERIC(12,6) NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL
     )""")
@@ -3494,6 +3501,18 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             global_spend = Decimal(str(global_budget.get("spend_actual_usd") or 0)) + Decimal(str(global_budget.get("spend_reserved_usd") or 0))
             if global_spend + reserve_cost > Decimal(str(global_budget.get("spend_limit_usd") or global_monthly_budget)):
                 return {"ok": False, "reason": "global_spend_limit", "tier": tier, "period_key": period_key}
+            global_daily_budget = _get_admin_float_setting("global_daily_spend_usd", 3.0)
+            cur.execute(_pg_sql(
+                "INSERT INTO ai_global_daily_budget(day_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(day_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at"
+            ), (day_key, str(global_daily_budget), now_ts))
+            cur.execute(_pg_sql(
+                "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_daily_budget WHERE day_key=? FOR UPDATE"
+            ), (day_key,))
+            daily_budget = cur.fetchone()
+            daily_spend = Decimal(str(daily_budget.get("spend_actual_usd") or 0)) + Decimal(str(daily_budget.get("spend_reserved_usd") or 0))
+            if daily_spend + reserve_cost > Decimal(str(daily_budget.get("spend_limit_usd") or global_daily_budget)):
+                return {"ok": False, "reason": "global_daily_spend_limit", "tier": tier, "period_key": period_key}
             # ai_requests is claimed before billing; count it for per-user/global rate
             # limits and active concurrency. Locks above serialize per-user and monthly checks.
             user_rpm = _get_admin_int_setting("ai_user_requests_per_minute", 8)
@@ -3534,6 +3553,9 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             cur.execute(_pg_sql(
                 "UPDATE ai_global_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserve_cost), now_ts, month_key))
+            cur.execute(_pg_sql(
+                "UPDATE ai_global_daily_budget SET spend_reserved_usd=spend_reserved_usd+?,updated_at=? WHERE day_key=?"
+            ), (str(reserve_cost), now_ts, day_key))
             metadata = {"feature": feature, "tier": tier, "credits": credits,
                         "credits_debited": period_debit + extra_debit, "period_credits_debited": period_debit, "extra_credits_debited": extra_debit, "source": source,
                         "period_key": period_key, "month_key": month_key, "day_key": day_key,
@@ -3597,6 +3619,10 @@ def _release_weighted_ai_credits(uid: int, request_id: str) -> None:
                 cur.execute(_pg_sql(
                     "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE month_key=?"
                 ), (reserved_cost, now_ts, month_key))
+            if day_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_global_daily_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),updated_at=? WHERE day_key=?"
+                ), (reserved_cost, now_ts, day_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -3648,6 +3674,12 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
                 "UPDATE ai_global_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
                 "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE month_key=?"
             ), (str(reserved_cost), str(cost), now_ts, month_key))
+            day_key = str(meta.get("day_key") or "")
+            if day_key:
+                cur.execute(_pg_sql(
+                    "UPDATE ai_global_daily_budget SET spend_reserved_usd=GREATEST(0,spend_reserved_usd-?),"
+                    "spend_actual_usd=spend_actual_usd+?,updated_at=? WHERE day_key=?"
+                ), (str(reserved_cost), str(cost), now_ts, day_key))
             cur.execute(_pg_sql(
                 "INSERT INTO ai_credit_ledger(uid,event_id,period_key,operation,credits_delta,metadata_json,created_at) "
                 "VALUES(?,?,?,?,0,?,?) ON CONFLICT(event_id) DO NOTHING"
@@ -8359,6 +8391,10 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_budget WHERE month_key=?",
         (_current_month_str(),),
     )
+    daily_budget_rows = await arun(
+        "SELECT spend_limit_usd,spend_reserved_usd,spend_actual_usd FROM ai_global_daily_budget WHERE day_key=?",
+        (_today_moscow_str(),),
+    )
     credit_rows = await arun(
         "SELECT COUNT(*) AS periods,COALESCE(SUM(credits_granted),0) AS credits_granted,"
         "COALESCE(SUM(credits_used),0) AS credits_used,COALESCE(SUM(spend_reserved_usd),0) AS spend_reserved_usd,"
@@ -8434,6 +8470,9 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         "weighted_spend_reserved_usd": round(float(credit_rows[0]["spend_reserved_usd"] or 0), 6),
         "weighted_spend_charged_usd": round(float(credit_rows[0]["spend_actual_usd"] or 0), 6),
         "global_budget_limit_usd": round(float(month_budget_rows[0]["spend_limit_usd"] or 0), 6) if month_budget_rows else _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
+        "global_daily_budget_limit_usd": round(float(daily_budget_rows[0]["spend_limit_usd"] or 0), 6) if daily_budget_rows else _get_admin_float_setting("global_daily_spend_usd", 3.0),
+        "global_daily_budget_reserved_usd": round(float(daily_budget_rows[0]["spend_reserved_usd"] or 0), 6) if daily_budget_rows else 0.0,
+        "global_daily_budget_charged_usd": round(float(daily_budget_rows[0]["spend_actual_usd"] or 0), 6) if daily_budget_rows else 0.0,
         "global_budget_reserved_usd": round(float(month_budget_rows[0]["spend_reserved_usd"] or 0), 6) if month_budget_rows else 0.0,
         "global_budget_charged_usd": round(float(month_budget_rows[0]["spend_actual_usd"] or 0), 6) if month_budget_rows else 0.0,
         "average_cost_per_user_usd": round(
@@ -9002,6 +9041,7 @@ class AdminAISettingsReq(BaseModel):
     pro_period_spend_usd: float = Field(float(PRO_PERIOD_SPEND_USD), ge=0, le=100000)
     trial_period_spend_usd: float = Field(0.15, ge=0, le=100000)
     global_monthly_spend_usd: float = Field(float(GLOBAL_MONTHLY_SPEND_USD), ge=0, le=1000000)
+    global_daily_spend_usd: float = Field(3.0, ge=0, le=100000)
     ai_user_requests_per_minute: int = Field(8, ge=0, le=10000)
     ai_global_requests_per_minute: int = Field(120, ge=0, le=100000)
     ai_max_concurrent: int = Field(max(1, AI_CONCURRENCY), ge=1, le=1000)
@@ -9038,6 +9078,7 @@ async def admin_get_ai_settings(init_data: str = "", x_init_data: str = Header(d
         "pro_period_spend_usd": _get_admin_float_setting("pro_period_spend_usd", float(PRO_PERIOD_SPEND_USD)),
         "trial_period_spend_usd": _get_admin_float_setting("trial_period_spend_usd", 0.15),
         "global_monthly_spend_usd": _get_admin_float_setting("global_monthly_spend_usd", float(GLOBAL_MONTHLY_SPEND_USD)),
+        "global_daily_spend_usd": _get_admin_float_setting("global_daily_spend_usd", 3.0),
         "ai_user_requests_per_minute": _get_admin_int_setting("ai_user_requests_per_minute", 8),
         "ai_global_requests_per_minute": _get_admin_int_setting("ai_global_requests_per_minute", 120),
         "ai_max_concurrent": _get_admin_int_setting("ai_max_concurrent", max(1, AI_CONCURRENCY)),
@@ -9064,6 +9105,11 @@ async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x
     await arun(
         "UPDATE ai_global_budget SET spend_limit_usd=?,updated_at=? WHERE month_key=?",
         (str(current_budget), int(time.time()), _current_month_str()),
+    )
+    current_daily_budget = _get_admin_float_setting("global_daily_spend_usd", 3.0)
+    await arun(
+        "UPDATE ai_global_daily_budget SET spend_limit_usd=?,updated_at=? WHERE day_key=?",
+        (str(current_daily_budget), int(time.time()), _today_moscow_str()),
     )
     await arun(
         "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
