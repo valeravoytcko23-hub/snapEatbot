@@ -3636,7 +3636,12 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
 
 
 def _weighted_billing_status(billing: dict) -> int:
-    return 503 if str((billing or {}).get("reason") or "") == "provider_pricing_not_configured" else 402
+    reason = str((billing or {}).get("reason") or "")
+    if reason in ("rate_limited", "global_rate_limited"):
+        return 429
+    if reason in ("provider_pricing_not_configured", "ai_disabled", "feature_disabled", "concurrency_limit"):
+        return 503
+    return 402
 
 
 def _weighted_billing_message(billing: dict, fallback: str) -> str:
