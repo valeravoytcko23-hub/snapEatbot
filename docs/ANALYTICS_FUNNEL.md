@@ -8,6 +8,7 @@ Canonical event names added:
 - `first_meal_attempt` — AI, barcode, manual, or meal-plan attempt.
 - `first_meal_success` — first successfully persisted diary entry.
 - `ai_error`
+- `ai_slow` — successful AI requests taking at least 4 seconds (duration in `item_id`)
 - `paywall_view`
 - `payment_click`
 - `payment_success`
@@ -24,7 +25,7 @@ SELECT
   COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('onboarding_complete','profile_completed')) AS onboarding_complete,
   COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_attempt','ai_started')) AS first_meal_attempt,
   COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_success','first_food_log')) AS first_meal_success,
-  COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('ai_error','ai_failed')) AS ai_error,
+  COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('ai_error','ai_failed','ai_slow')) AS ai_error,
   COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('paywall_view','paywall_impression')) AS paywall_view,
   COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_click','tariff_click','checkout_started')) AS payment_click,
   COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_success','payment_succeeded')) AS payment_success,
