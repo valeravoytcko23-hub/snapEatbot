@@ -3631,7 +3631,8 @@ def _settle_weighted_ai_credits(uid: int, request_id: str) -> None:
 
 
 def _weighted_billing_status(billing: dict) -> int:
-    return 503 if str((billing or {}).get("reason") or "") == "provider_pricing_not_configured" else 402
+    reason = str((billing or {}).get("reason") or "")
+    return 503 if reason in {"provider_pricing_not_configured", "ai_disabled", "vision_disabled", "mealplan_ai_disabled"} else 402
 
 
 def _weighted_billing_message(billing: dict, fallback: str) -> str:
@@ -9039,6 +9040,16 @@ async def admin_update_ai_settings(r: AdminAISettingsReq, init_data: str = "", x
     admin = require_admin(x_init_data or init_data)
     values = r.model_dump()
     await asyncio.to_thread(_save_admin_runtime_settings, values, int(admin["id"]))
+    await arun(
+        "INSERT INTO ai_global_budget(month_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(month_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at",
+        (_current_month_str(), str(values["global_monthly_budget_usd"]), int(time.time())),
+    )
+    await arun(
+        "INSERT INTO ai_daily_budget(day_key,spend_limit_usd,updated_at) VALUES(?,?,?) "
+        "ON CONFLICT(day_key) DO UPDATE SET spend_limit_usd=EXCLUDED.spend_limit_usd,updated_at=EXCLUDED.updated_at",
+        (_today_moscow_str(), str(values["global_daily_budget_usd"]), int(time.time())),
+    )
     await arun(
         "INSERT INTO admin_actions(ts, admin_id, target_uid, action, details) VALUES(?,?,?,?,?)",
         (int(time.time()), int(admin["id"]), int(admin["id"]), "ai_settings_update",
