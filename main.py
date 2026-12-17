@@ -8895,6 +8895,7 @@ async def admin_user_detail(uid: int, init_data: str = "", x_init_data: str = He
         "ai_activity": ai_activity,
         "ai_usage": ai_usage_rows,
         "ai_usage_total": ai_usage_total[0] if ai_usage_total else {"calls": 0, "tokens": 0, "estimated_cost_usd": 0},
+        "ai_credits": _weighted_ai_status(uid),
         "admin_actions": actions,
     }
 
