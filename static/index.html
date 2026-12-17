@@ -4174,6 +4174,8 @@
             toast("Оплата зачислена! Обновляем баланс…");
             load().catch(() => {});
           } else if (["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(state)) {
+            if (state === "failed") trackConversion("payment_failed", item.item_id || "", item.payment_method || "yookassa");
+            else if (state === "canceled") trackConversion("payment_canceled", item.item_id || "", item.payment_method || "yookassa");
             clearPendingYkCheckout(lockKey, item);
           }
         } catch (_) {}
@@ -4284,7 +4286,7 @@
             api(`/api/billing/yookassa/status/${encodeURIComponent(res.payment_id)}`)
               .then(st => {
                 if (st && st.credited) { clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); toast("Оплата зачислена! Обновляем баланс…"); load().catch(() => {}); }
-                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { if (["canceled", "failed"].includes(String(st.status || "").toLowerCase())) trackConversion("payment_canceled", itemId, paymentMethod); clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); }
+                else if (st && ["canceled", "failed", "refunded", "refund_review", "partial_refund_review"].includes(String(st.status || "").toLowerCase())) { const finalStatus = String(st.status || "").toLowerCase(); if (finalStatus === "failed") trackConversion("payment_failed", itemId, paymentMethod); else if (finalStatus === "canceled") trackConversion("payment_canceled", itemId, paymentMethod); clearPendingYkCheckout(lockKey, YK_PENDING_CHECKOUTS.get(lockKey) || { item_id: itemId, payment_method: paymentMethod }); }
               })
               .catch(() => {});
           }, delay);
