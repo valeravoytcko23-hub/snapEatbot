@@ -2507,7 +2507,7 @@ async def _call_gemini_raw(
     # One end-to-end budget for the complete provider chain (including fallbacks).
     has_image = any("inline_data" in part for part in parts)
     configured_timeout = _get_admin_int_setting("ai_vision_timeout_seconds", 45) if has_image else _get_admin_int_setting("ai_text_timeout_seconds", 30)
-    budget = min(max(float(configured_timeout), 1.0), 45.0 if has_image else 30.0)
+    budget = min(max(float(timeout_sec), 1.0), max(float(configured_timeout), 1.0), 45.0 if has_image else 30.0)
     try:
         return await asyncio.wait_for(
             _call_gemini_raw_impl(
@@ -3369,6 +3369,15 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 return {"ok": False, "reason": "vision_disabled"}
             if feature in ("daily_mealplan", "weekly_mealplan", "meal_alternative", "ingredient_alternative", "prep_plan") and not _get_admin_bool_setting("mealplan_ai_enabled", True):
                 return {"ok": False, "reason": "mealplan_ai_disabled"}
+            existing = cur.execute(_pg_sql(
+                "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
+            ), (event_id,)).fetchone()
+            if existing:
+                try:
+                    meta = json.loads(existing.get("metadata_json") or "{}")
+                except Exception:
+                    meta = {}
+                return {"ok": True, "duplicate": True, **meta}
             rpm_limit = _get_admin_int_setting("ai_user_requests_per_minute", 6)
             if rpm_limit > 0:
                 cur.execute(_pg_sql("SELECT COUNT(*) AS cnt FROM ai_usage WHERE uid=? AND ts>=?"),
@@ -3382,15 +3391,6 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 ), (now_ts - 180,))
                 if int((cur.fetchone() or {}).get("cnt") or 0) > concurrency_limit:
                     return {"ok": False, "reason": "global_concurrency_limit"}
-            existing = cur.execute(_pg_sql(
-                "SELECT period_key,metadata_json FROM ai_credit_ledger WHERE event_id=?"
-            ), (event_id,)).fetchone()
-            if existing:
-                try:
-                    meta = json.loads(existing.get("metadata_json") or "{}")
-                except Exception:
-                    meta = {}
-                return {"ok": True, "duplicate": True, **meta}
             is_pro = int(user.get("pro_until") or 0) > now_ts
             tier = "pro" if is_pro else "free"
             anchor = int(user.get("pro_started_at") or 0) if is_pro else 0
