@@ -1325,6 +1325,7 @@
               </div>
               <div class="item-row"><b>${num(AI_USAGE.calls_30d)} запросов · ${num(AI_USAGE.avg_ms_30d)} мс</b><div class="sub">Количество и среднее время за 30 дней</div></div>
               <div class="sub" style="margin-top:8px;">Вход: ${num(AI_USAGE.prompt_tokens_30d).toLocaleString("ru-RU")} · Выход: ${num(AI_USAGE.completion_tokens_30d).toLocaleString("ru-RU")} · Ошибки: ${num(AI_USAGE.errors_30d)}</div>
+              <div class="sub">Тарифом подтверждены: ${num(AI_USAGE.priced_calls_30d)} · без подтверждённой цены: ${num(AI_USAGE.unpriced_calls_30d)}. Для неизвестных провайдеров расходы ограничиваются резервным бюджетом.</div>
               <div class="sub">Кэш: ${num(AI_USAGE.cache_hits_since_restart)} попаданий / ${num(AI_USAGE.cache_misses_since_restart)} промахов · эффективность ${num(AI_USAGE.cache_hit_rate_pct)}%</div>
               <div class="row-tight" style="margin-top:8px;">
                 <span class="pill gold">Сегодня: ${num(AI_USAGE.estimated_cost_today_usd).toFixed(4)}</span>
@@ -1365,7 +1366,7 @@
             ${(AI_USAGE?.recent_activity || []).map(x => `
               <div class="item-row">
                 <div class="row"><b>${esc(x.task)} · ${x.username ? "@" + esc(x.username) : "Пользователь без username"}</b><span class="pill ${x.success ? "accent" : "danger"}">${x.success ? "Успешно" : "Ошибка"}</span></div>
-                <div class="sub">${esc(x.provider)} / ${esc(x.model)} · ${fmtTs(x.ts)} · ${num(x.duration_ms)} мс · ${num(x.total_tokens)} ток. · ${num(x.estimated_cost_usd).toFixed(5)} USD</div>
+                <div class="sub">${esc(x.provider)} / ${esc(x.model)} · ${fmtTs(x.ts)} · ${num(x.duration_ms)} мс · ${num(x.total_tokens)} ток. · ${x.cost_source === "proxyapi_qwen_configured_rates" ? num(x.estimated_cost_usd).toFixed(5) + " USD" : "стоимость не подтверждена"}</div>
               </div>
             `).join("") || '<p class="sub">Последних запросов пока нет.</p>'}
           </div>
