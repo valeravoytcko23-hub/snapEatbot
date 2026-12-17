@@ -4613,6 +4613,7 @@ async def on_stats_cmd(m: Message):
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_attempt','ai_started')) AS first_attempt,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_success','first_food_log')) AS first_success,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('ai_error','ai_failed')) AS ai_errors,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name='ai_slow') AS ai_slow,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('paywall_view','paywall_impression')) AS paywall,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_click','tariff_click','checkout_started')) AS payment_click,
                 COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_success','payment_succeeded')) AS payment_success,
@@ -4676,6 +4677,7 @@ async def on_stats_cmd(m: Message):
             f"🍽 Первая попытка еды: <b>{n('first_attempt')}</b>\n"
             f"✅ Первая запись: <b>{n('first_success')}</b>\n"
             f"🤖 Ошибки ИИ: <b>{n('ai_errors')}</b>\n"
+            f"🐢 Медленные AI-ответы (>4 с): <b>{n('ai_slow')}</b>\n"
             f"👑 Открыли paywall: <b>{n('paywall')}</b>\n"
             f"💳 Нажали оплату: <b>{n('payment_click')}</b>\n"
             f"💚 Успешная оплата: <b>{n('payment_success')}</b>\n"
@@ -9035,7 +9037,7 @@ class ConversionEventReq(BaseModel):
         "paywall_impression", "tariff_click", "checkout_started",
         "payment_succeeded", "payment_canceled", "trial_started",
         "bot_start", "onboarding_complete", "first_meal_attempt", "first_meal_success",
-        "ai_error", "paywall_view", "payment_click", "payment_success", "payment_failed"
+        "ai_error", "ai_slow", "paywall_view", "payment_click", "payment_success", "payment_failed"
     ]
     item_id: str = Field("", max_length=40)
     source: str = Field("", max_length=40)
