@@ -3761,9 +3761,13 @@ def _weighted_ai_status(uid: int) -> dict:
             else _get_admin_int_setting("pro_daily_credits", PRO_DAILY_CREDITS) if is_pro
             else _get_admin_int_setting("free_daily_operations", FREE_DAILY_OPERATIONS)
         )
+        budget_key = "trial_period_spend_usd" if is_trial else ("pro_period_spend_usd" if is_pro else "free_period_spend_usd")
+        budget_default = 0.15 if is_trial else float(PRO_PERIOD_SPEND_USD if is_pro else FREE_MONTHLY_SPEND_USD)
         return {"credit_tier": "trial" if is_trial else ("pro" if is_pro else "free"), "credits_granted": default_grant,
                 "credits_used": 0, "credits_remaining": default_grant,
-                "credits_period_ends_at": end_ts, "credits_daily_limit": daily_limit}
+                "credits_period_ends_at": end_ts, "credits_daily_limit": daily_limit,
+                "ai_budget_limit_usd": _get_admin_float_setting(budget_key, budget_default),
+                "ai_budget_reserved_usd": 0.0, "ai_budget_charged_usd": 0.0}
     row = rows[0]
     used = int(row.get("credits_used") or 0)
     granted = max(used, default_grant)
