@@ -1334,7 +1334,7 @@
             <h3 class="h3">Пользователи с наибольшим расходом · 30 дней</h3>
             ${(AI_USAGE?.top_users || []).map(x => `
               <div class="item-row">
-                <div class="row"><b>${x.username ? "@" + esc(x.username) : "ID " + num(x.uid)}</b><span class="pill gold">${num(x.estimated_cost_usd).toFixed(4)} USD</span></div>
+                <div class="row"><b>${x.username ? "@" + esc(x.username) : "Пользователь без username"}</b><span class="pill gold">${num(x.estimated_cost_usd).toFixed(4)} USD</span></div>
                 <div class="sub">${num(x.calls)} запросов · ${num(x.tokens).toLocaleString("ru-RU")} токенов · ${num(x.avg_ms)} мс · ошибок ${num(x.errors)}</div>
               </div>
             `).join("") || '<p class="sub">Данных пока недостаточно.</p>'}
@@ -1344,7 +1344,7 @@
             <h3 class="h3">Последние AI-запросы · 7 дней</h3>
             ${(AI_USAGE?.recent_activity || []).map(x => `
               <div class="item-row">
-                <div class="row"><b>${esc(x.task)} · ID ${num(x.uid)}</b><span class="pill ${x.success ? "accent" : "danger"}">${x.success ? "Успешно" : "Ошибка"}</span></div>
+                <div class="row"><b>${esc(x.task)} · ${x.username ? "@" + esc(x.username) : "Пользователь без username"}</b><span class="pill ${x.success ? "accent" : "danger"}">${x.success ? "Успешно" : "Ошибка"}</span></div>
                 <div class="sub">${esc(x.provider)} / ${esc(x.model)} · ${fmtTs(x.ts)} · ${num(x.duration_ms)} мс · ${num(x.total_tokens)} ток. · ${num(x.estimated_cost_usd).toFixed(5)} USD</div>
               </div>
             `).join("") || '<p class="sub">Последних запросов пока нет.</p>'}
