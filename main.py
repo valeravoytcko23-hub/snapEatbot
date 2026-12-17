@@ -2401,9 +2401,14 @@ async def _call_gemini_raw_impl(
     elif relay_targets and AI_RELAY_PRIMARY:
         log.info("Skipping AI Relay during connection cooldown; trying direct ProxyAPI fallback")
 
-    # When Relay is the configured primary, keep every model call on ProxyAPI.
-    # A direct ProxyAPI request is the only fallback: do not silently spend on
-    # unrelated Gemini/Groq/OpenAI credentials or launch parallel duplicate calls.
+    # A malformed model response is not a Relay transport failure. Relay has
+    # already performed one bounded JSON repair attempt; repeating the exact same
+    # model directly through ProxyAPI only duplicates cost and latency.
+    if AI_RELAY_PRIMARY and "invalid json" in str(primary_err or "").lower():
+        raise HTTPException(502, "Модель вернула некорректный формат даже после повторной попытки. Кредиты за неудачный запрос возвращены.")
+
+    # Keep a direct ProxyAPI route only for Relay transport/upstream outages.
+    # Do not silently spend on unrelated Gemini/Groq/OpenAI credentials.
     if AI_RELAY_PRIMARY:
         for _label, p_key, p_url, p_model in proxy_targets:
             cooldown_key = f"priority:ProxyAPI:{p_model}"
