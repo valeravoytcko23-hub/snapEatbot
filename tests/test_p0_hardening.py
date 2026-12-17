@@ -181,7 +181,23 @@ class P0HardeningContractTests(unittest.TestCase):
         end = source.index("def finalize_yookassa_refund(", start)
         helper = source[start:end]
         self.assertIn("SELECT payment_id FROM payment_orders WHERE payment_id=? FOR UPDATE", helper)
+        self.assertIn("SELECT charge_id FROM payments WHERE charge_id=? FOR UPDATE", helper)
+        self.assertIn("Legacy YooKassa payments predate payment_orders", helper)
         self.assertIn("cannot record YooKassa refund without a local payment order", helper)
+
+        webhook_start = source.index('@app.post("/api/billing/yookassa/webhook")')
+        webhook_end = source.index('@app.get("/api/admin/stats")', webhook_start)
+        webhook = source[webhook_start:webhook_end]
+        self.assertIn("SELECT uid,item_id,amount_rub FROM payments WHERE charge_id=? AND provider='yookassa'", webhook)
+
+    def test_admin_finance_reports_refunds_separately_from_gross_revenue(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index('@app.get("/api/admin/finance")')
+        end = source.index('@app.get("/admin")', start)
+        endpoint = source[start:end]
+        self.assertIn("FROM payment_refunds", endpoint)
+        self.assertIn('"net_revenue_rub"', endpoint)
+        self.assertIn("status IN ('succeeded','refunded','refund_review')", endpoint)
 
     def test_yookassa_over_refund_requires_manual_review(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
