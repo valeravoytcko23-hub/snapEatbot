@@ -5660,8 +5660,7 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
             (u["id"],),
         )
         trial_eligible = (
-            u.get("kcal") is not None
-            and int((saved_meals[0] or {}).get("n") or 0) >= 2
+            int((saved_meals[0] or {}).get("n") or 0) >= 2
             and int((paid_pro[0] or {}).get("n") or 0) == 0
         )
     ai["pro_trial_eligible"] = trial_eligible
@@ -7546,7 +7545,7 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
     def _op(conn):
         with conn.cursor() as cur:
             cur.execute(
-                _pg_sql("SELECT pro_until,pro_trial_used,kcal FROM users WHERE id=? FOR UPDATE"),
+                _pg_sql("SELECT pro_until,pro_trial_used FROM users WHERE id=? FOR UPDATE"),
                 (uid,),
             )
             row = cur.fetchone()
@@ -7556,8 +7555,6 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
                 return "already_pro"
             if int(row.get("pro_trial_used") or 0) == 1:
                 return "already_used"
-            if row.get("kcal") is None:
-                return "profile_required"
             cur.execute(
                 _pg_sql(
                     "SELECT GREATEST("
@@ -7591,7 +7588,6 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
         "missing": (404, "Пользователь не найден"),
         "already_pro": (409, "SnapEat Pro уже активен"),
         "already_used": (409, "Пробный период уже использован"),
-        "profile_required": (400, "Сначала заполните профиль"),
         "meals_required": (400, "Сохраните минимум два приёма пищи, чтобы открыть пробный период"),
         "paid_before": (409, "Пробный период доступен только до первой покупки Pro"),
     }
