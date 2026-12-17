@@ -382,9 +382,16 @@ def _reserve_ai_rate_slot(uid: int) -> str:
     user_limit = _get_admin_int_setting("ai_user_requests_per_minute", 8)
     global_limit = _get_admin_int_setting("ai_global_requests_per_minute", 120)
     with _ai_rate_lock:
-        global _ai_rate_hits_global
+        global _ai_rate_hits_global, _ai_rate_hits_by_user
         _ai_rate_hits_global = [ts for ts in _ai_rate_hits_global if now - ts < 60.0]
-        user_hits = [ts for ts in _ai_rate_hits_by_user.get(int(uid), []) if now - ts < 60.0]
+        # Prune every user bucket, not only the current user's bucket. Otherwise
+        # old timestamps remain forever and the dictionary grows with every user.
+        _ai_rate_hits_by_user = {
+            key: fresh_hits
+            for key, hits in _ai_rate_hits_by_user.items()
+            if (fresh_hits := [ts for ts in hits if now - ts < 60.0])
+        }
+        user_hits = list(_ai_rate_hits_by_user.get(int(uid), []))
         if user_limit > 0 and len(user_hits) >= user_limit:
             _ai_rate_hits_by_user[int(uid)] = user_hits
             return "rate_limited"
@@ -3447,9 +3454,6 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
                 except Exception:
                     meta = {}
                 return {"ok": True, "duplicate": True, **meta}
-            rate_reason = _reserve_ai_rate_slot(int(uid))
-            if rate_reason:
-                return {"ok": False, "reason": rate_reason}
             is_pro = int(user.get("pro_until") or 0) > now_ts
             trial_started = int(user.get("pro_trial_started_at") or 0)
             is_trial = bool(
@@ -3545,6 +3549,11 @@ def _reserve_weighted_ai_credits(uid: int, request_id: str, feature: str, charge
             daily_spend = Decimal(str(daily_budget.get("spend_actual_usd") or 0)) + Decimal(str(daily_budget.get("spend_reserved_usd") or 0))
             if daily_spend + reserve_cost > Decimal(str(daily_budget.get("spend_limit_usd") or global_daily_budget)):
                 return {"ok": False, "reason": "global_daily_spend_limit", "tier": tier, "period_key": period_key}
+            # Apply rate limiting only after entitlement and spend checks pass.
+            # Rejected out-of-credit requests must not burn the user's request-rate allowance.
+            rate_reason = _reserve_ai_rate_slot(int(uid))
+            if rate_reason:
+                return {"ok": False, "reason": rate_reason}
             # Global provider concurrency is enforced by _ai_concurrency_slot(),
             # shared by text, photo, voice, coach and meal-plan provider calls.
             if extra_debit:
@@ -8389,7 +8398,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
         (now - 7 * 86400,)
     )
     slow_calls = await arun(
-        "SELECT ts,uid,task,provider,model,duration_ms FROM ai_usage "
+        "SELECT ts,task,provider,model,duration_ms FROM ai_usage "
         "WHERE ts>=? AND duration_ms>=4000 ORDER BY ts DESC LIMIT 15",
         (now - 86400,)
     )
@@ -8434,7 +8443,7 @@ async def admin_ai_usage(init_data: str = "", x_init_data: str = Header(default=
     )
     result = {
         "slow_calls_24h": [
-            {"ts": int(x.get("ts") or 0), "uid": int(x.get("uid") or 0),
+            {"ts": int(x.get("ts") or 0),
              "task": str(x.get("task") or ""), "provider": str(x.get("provider") or ""),
              "model": str(x.get("model") or ""), "duration_ms": int(x.get("duration_ms") or 0)}
             for x in slow_calls
