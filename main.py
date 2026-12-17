@@ -5645,7 +5645,14 @@ async def state(day: str = "", today: str = "", tz: int = 180, init_data: str = 
     entries, total = await asyncio.to_thread(day_totals, u["id"], day)
     trial_eligible = False
     if not ai["is_pro"] and int(u.get("pro_trial_used") or 0) == 0:
-        saved_meals = await arun("SELECT COUNT(*) AS n FROM entries WHERE uid=?", (u["id"],))
+        saved_meals = await arun(
+            "SELECT GREATEST("
+            "(SELECT COUNT(*) FROM entry_batches WHERE uid=?),"
+            "(SELECT COUNT(*) FROM (SELECT day,COALESCE(meal,'snack') AS meal "
+            "FROM entries WHERE uid=? GROUP BY day,COALESCE(meal,'snack')) AS legacy_meals)"
+            ") AS n",
+            (u["id"], u["id"]),
+        )
         paid_pro = await arun(
             "SELECT COUNT(*) AS n FROM payments WHERE uid=? AND item_id='sub_30d' AND status='succeeded'",
             (u["id"],),
@@ -7549,7 +7556,16 @@ async def start_pro_trial(init_data: str = "", x_init_data: str = Header(default
                 return "already_used"
             if row.get("kcal") is None:
                 return "profile_required"
-            cur.execute(_pg_sql("SELECT COUNT(*) AS n FROM entries WHERE uid=?"), (uid,))
+            cur.execute(
+                _pg_sql(
+                    "SELECT GREATEST("
+                    "(SELECT COUNT(*) FROM entry_batches WHERE uid=?),"
+                    "(SELECT COUNT(*) FROM (SELECT day,COALESCE(meal,'snack') AS meal "
+                    "FROM entries WHERE uid=? GROUP BY day,COALESCE(meal,'snack')) AS legacy_meals)"
+                    ") AS n"
+                ),
+                (uid, uid),
+            )
             saved_meals = int((cur.fetchone() or {}).get("n") or 0)
             if saved_meals < 2:
                 return "meals_required"
