@@ -4526,14 +4526,21 @@ async def on_start(m: Message):
     _, rewarded_ref_id = await asyncio.to_thread(
         get_user, m.from_user.id, m.from_user.full_name, ref_id, m.from_user.username or "", True
     )
-    if campaign_payload:
-        now_ts = int(time.time())
+    attribution_source = campaign_payload or ("referral" if ref_id else "direct")
+    now_ts = int(time.time())
+    try:
+        await asyncio.to_thread(
+            _record_server_conversion, int(m.from_user.id), "bot_start", "", attribution_source,
+            f"bot_start:{int(m.from_user.id)}:{int(m.message_id)}"
+        )
         await arun(
             "INSERT INTO user_attribution(uid,first_touch,last_touch,first_seen_at,last_seen_at) "
             "VALUES(?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET "
             "last_touch=EXCLUDED.last_touch,last_seen_at=EXCLUDED.last_seen_at",
-            (int(m.from_user.id), campaign_payload, campaign_payload, now_ts, now_ts),
+            (int(m.from_user.id), attribution_source, attribution_source, now_ts, now_ts),
         )
+    except Exception as analytics_exc:
+        log.warning("Start attribution write failed: %s", _err(analytics_exc))
     if rewarded_ref_id:
         ref_u_rows = await arun("SELECT extra_ai_credits FROM users WHERE id=?", (rewarded_ref_id,))
         ref_bal = int((ref_u_rows[0] or {}).get("extra_ai_credits") or 5) if ref_u_rows else 5
@@ -4585,6 +4592,115 @@ async def on_admin_cmd(m: Message):
         inline_keyboard=[[InlineKeyboardButton(text="🛡️ Открыть админ-панель", web_app=WebAppInfo(url=f"{BASE_URL}/admin"))]]
     )
     await m.answer("Панель управления SnapEat:", reply_markup=kb)
+
+
+@dp.message(Command("stats"))
+async def on_stats_cmd(m: Message):
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    now_ts = int(time.time())
+    since = now_ts - 30 * 86400
+    try:
+        funnel_rows = await arun(
+            """
+            SELECT
+                COUNT(DISTINCT uid) FILTER (WHERE event_name='bot_start') AS bot_start,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name='app_open') AS app_open,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('onboarding_complete','profile_completed')) AS onboarding,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_attempt','ai_started')) AS first_attempt,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('first_meal_success','first_food_log')) AS first_success,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('ai_error','ai_failed')) AS ai_errors,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('paywall_view','paywall_impression')) AS paywall,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_click','tariff_click','checkout_started')) AS payment_click,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_success','payment_succeeded')) AS payment_success,
+                COUNT(DISTINCT uid) FILTER (WHERE event_name IN ('payment_failed','payment_canceled')) AS payment_failed
+            FROM conversion_events WHERE created_at >= ?
+            """,
+            (since,),
+        )
+        ret_rows = await arun(
+            """
+            WITH first_opens AS (
+                SELECT uid, MIN(created_at)::bigint AS first_open_at
+                FROM conversion_events WHERE event_name='app_open' GROUP BY uid
+            ),
+            activity AS (
+                SELECT f.uid, f.first_open_at,
+                    MAX(CASE WHEN e.created_at >= f.first_open_at + 86400
+                              AND e.created_at < f.first_open_at + 172800 THEN 1 ELSE 0 END) AS d1,
+                    MAX(CASE WHEN e.created_at >= f.first_open_at + 259200
+                              AND e.created_at < f.first_open_at + 345600 THEN 1 ELSE 0 END) AS d3,
+                    MAX(CASE WHEN e.created_at >= f.first_open_at + 604800
+                              AND e.created_at < f.first_open_at + 691200 THEN 1 ELSE 0 END) AS d7
+                FROM first_opens f
+                LEFT JOIN conversion_events e ON e.uid=f.uid AND e.event_name='app_open'
+                GROUP BY f.uid, f.first_open_at
+            )
+            SELECT
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 86400) AS d1_eligible,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 86400 AND d1=1) AS d1_users,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 345600) AS d3_eligible,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 345600 AND d3=1) AS d3_users,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 691200) AS d7_eligible,
+                COUNT(*) FILTER (WHERE first_open_at <= ? - 691200 AND d7=1) AS d7_users
+            FROM activity
+            """,
+            (now_ts, now_ts, now_ts, now_ts, now_ts, now_ts),
+        )
+        user_rows = await arun("SELECT COUNT(*) AS n FROM users")
+        pay_rows = await arun(
+            "SELECT COUNT(DISTINCT uid) AS buyers, COUNT(*) AS payments, "
+            "COALESCE(SUM(amount_rub),0) AS revenue_rub FROM payments "
+            "WHERE status='succeeded' AND provider <> 'manual'"
+        )
+        source_rows = await arun(
+            "SELECT first_touch, COUNT(*) AS users FROM user_attribution "
+            "WHERE first_seen_at >= ? GROUP BY first_touch ORDER BY users DESC LIMIT 6",
+            (since,),
+        )
+        f = funnel_rows[0] if funnel_rows else {}
+        r = ret_rows[0] if ret_rows else {}
+        p = pay_rows[0] if pay_rows else {}
+        def n(key, row=f):
+            return int((row or {}).get(key) or 0)
+        def pct(users_key, eligible_key):
+            eligible = n(eligible_key, r)
+            return f"{(n(users_key, r) * 100.0 / eligible):.1f}%" if eligible else "—"
+        funnel_text = (
+            f"🚀 /start: <b>{n('bot_start')}</b>\n"
+            f"📲 Открыли Mini App: <b>{n('app_open')}</b>\n"
+            f"🧩 Завершили профиль: <b>{n('onboarding')}</b>\n"
+            f"🍽 Первая попытка еды: <b>{n('first_attempt')}</b>\n"
+            f"✅ Первая запись: <b>{n('first_success')}</b>\n"
+            f"🤖 Ошибки ИИ: <b>{n('ai_errors')}</b>\n"
+            f"👑 Открыли paywall: <b>{n('paywall')}</b>\n"
+            f"💳 Нажали оплату: <b>{n('payment_click')}</b>\n"
+            f"💚 Успешная оплата: <b>{n('payment_success')}</b>\n"
+            f"⚠️ Неуспешная/отменённая: <b>{n('payment_failed')}</b>"
+        )
+        retention_text = (
+            f"D1: <b>{pct('d1_users','d1_eligible')}</b> ({n('d1_users',r)}/{n('d1_eligible',r)}) · "
+            f"D3: <b>{pct('d3_users','d3_eligible')}</b> ({n('d3_users',r)}/{n('d3_eligible',r)}) · "
+            f"D7: <b>{pct('d7_users','d7_eligible')}</b> ({n('d7_users',r)}/{n('d7_eligible',r)})"
+        )
+        sources_text = "\n".join(
+            f"• <code>{html.escape(str(x.get('first_touch') or 'direct'))}</code>: {int(x.get('users') or 0)}"
+            for x in source_rows
+        ) or "Пока нет данных"
+        await m.answer(
+            f"<b>SnapEat · сводка за 30 дней</b>\n"
+            f"Пользователей в БД: <b>{n('n', user_rows[0] if user_rows else {})}</b>\n\n"
+            f"<b>Воронка</b>\n{funnel_text}\n\n"
+            f"<b>Retention</b>\n{retention_text}\n\n"
+            f"<b>Оплаты за всё время</b>\n"
+            f"Покупателей: <b>{int(p.get('buyers') or 0)}</b> · платежей: <b>{int(p.get('payments') or 0)}</b>\n"
+            f"Выручка рублёвых платежей: <b>{float(p.get('revenue_rub') or 0):.2f} ₽</b>\n\n"
+            f"<b>Источники новых пользователей</b>\n{sources_text}",
+            parse_mode="HTML",
+        )
+    except Exception as exc:
+        log.exception("Admin /stats failed: %s", _err(exc))
+        await m.answer("Не удалось собрать статистику. Проверьте логи SnapEat.")
 
 
 @dp.message(Command("request"))
@@ -4709,6 +4825,10 @@ async def on_paid(m: Message):
     await asyncio.to_thread(
         _record_server_conversion, uid, "payment_succeeded", item, "stars",
         f"stars:{sp.telegram_payment_charge_id}"
+    )
+    await asyncio.to_thread(
+        _record_server_conversion, uid, "payment_success", item, "stars",
+        f"payment_success:stars:{sp.telegram_payment_charge_id}"
     )
     u = await asyncio.to_thread(get_user, uid)
     it = CATALOG[item]
@@ -5137,16 +5257,26 @@ async def _process_user_reminders(u: dict, now_s: int, now_utc: datetime, kb: In
 
     last_seen = int(u.get("last_seen") or 0)
     last_nudge = int(u.get("last_nudge_ts") or 0)
-    if local_hour == 12 and last_seen > 0 and (now_s - last_seen) >= 2 * 86400 and (now_s - last_nudge) >= 3 * 86400:
-        await arun("UPDATE users SET last_nudge_ts=? WHERE id=?", (now_s, uid))
-        try:
-            await bot.send_message(
-                uid,
-                "📸 Сфотографируй сегодняшний обед или напиши, что съел — посчитаю КБЖУ за пару секунд!",
-                reply_markup=kb,
-            )
-        except Exception:
-            pass
+    inactive_for = now_s - last_seen
+    # Two one-time reactivation milestones per inactivity episode: 24h and 72h.
+    if local_hour == 12 and last_seen > 0:
+        reminder_stage = 72 * 3600 if inactive_for >= 72 * 3600 else 24 * 3600
+        if inactive_for >= reminder_stage and last_nudge < last_seen + reminder_stage:
+            await arun("UPDATE users SET last_nudge_ts=? WHERE id=?", (now_s, uid))
+            try:
+                if reminder_stage == 72 * 3600:
+                    message = (
+                        "💚 Давно не виделись! Вернись в SnapEat — добавь любой приём пищи, "
+                        "и я помогу снова собрать картину твоего питания. Начинать заново не нужно."
+                    )
+                else:
+                    message = (
+                        "👋 Как прошёл день? Запиши хотя бы один приём пищи в SnapEat — "
+                        "это займёт меньше минуты и поможет не терять ритм."
+                    )
+                await bot.send_message(uid, message, reply_markup=kb)
+            except Exception:
+                pass
 
     if int(u.get("remind_on") or 0) == 1 and u.get("kcal") is not None:
         target_hour = u.get("remind_hour") if u.get("remind_hour") is not None else 20
@@ -6010,6 +6140,8 @@ async def _record_food_batch_events(uid: int, request_id: str, source: str, is_f
         if is_first:
             await asyncio.to_thread(_record_server_conversion, uid, "first_food_log", "", source,
                                     f"first_food_log:{uid}")
+            await asyncio.to_thread(_record_server_conversion, uid, "first_meal_success", "", source,
+                                    f"first_meal_success:{uid}")
         if is_second:
             await asyncio.to_thread(_record_server_conversion, uid, "second_food_log", "", source,
                                     f"second_food_log:{uid}")
@@ -7611,6 +7743,10 @@ async def _credit_verified_yookassa(payment_id: str, verified: dict, expected_ui
         await asyncio.to_thread(
             _record_server_conversion, uid, "payment_succeeded", item_id, "yookassa", f"yookassa:{payment_id}"
         )
+        await asyncio.to_thread(
+            _record_server_conversion, uid, "payment_success", item_id, "yookassa",
+            f"payment_success:yookassa:{payment_id}"
+        )
         await asyncio.to_thread(_update_yookassa_order_status, payment_id, "succeeded")
         try:
             await _notify_payment_admins_and_user(uid, item_id, "ЮKassa", amount_rub=expected_amount, notify_user=True)
@@ -8870,7 +9006,9 @@ class ConversionEventReq(BaseModel):
         "ai_started", "ai_succeeded", "ai_failed", "ai_limit_reached",
         "food_log_saved", "first_food_log", "second_food_log",
         "paywall_impression", "tariff_click", "checkout_started",
-        "payment_succeeded", "payment_canceled", "trial_started"
+        "payment_succeeded", "payment_canceled", "trial_started",
+        "bot_start", "onboarding_complete", "first_meal_attempt", "first_meal_success",
+        "ai_error", "paywall_view", "payment_click", "payment_success", "payment_failed"
     ]
     item_id: str = Field("", max_length=40)
     source: str = Field("", max_length=40)
@@ -8958,6 +9096,8 @@ async def admin_retention(days: int = 30, init_data: str = "", x_init_data: str 
             SELECT c.uid,
                 MAX(CASE WHEN o.created_at >= c.joined_at + 86400
                           AND o.created_at < c.joined_at + 172800 THEN 1 ELSE 0 END) AS d1,
+                MAX(CASE WHEN o.created_at >= c.joined_at + 259200
+                          AND o.created_at < c.joined_at + 345600 THEN 1 ELSE 0 END) AS d3,
                 MAX(CASE WHEN o.created_at >= c.joined_at + 604800
                           AND o.created_at < c.joined_at + 691200 THEN 1 ELSE 0 END) AS d7,
                 COUNT(DISTINCT CASE WHEN d.diary_day >= (c.joined_at / 86400)
@@ -8971,9 +9111,11 @@ async def admin_retention(days: int = 30, init_data: str = "", x_init_data: str 
         SELECT c.cohort_date,
                COUNT(*) AS app_open_users,
                SUM(CASE WHEN c.joined_at + 172800 <= ? THEN a.d1 ELSE 0 END) AS d1_users,
+               SUM(CASE WHEN c.joined_at + 345600 <= ? THEN a.d3 ELSE 0 END) AS d3_users,
                SUM(CASE WHEN c.joined_at + 691200 <= ? THEN a.d7 ELSE 0 END) AS d7_users,
                SUM(CASE WHEN c.joined_at + 604800 <= ? AND a.diary_days_7d >= 2 THEN 1 ELSE 0 END) AS repeat_loggers,
                SUM(CASE WHEN c.joined_at + 172800 <= ? THEN 1 ELSE 0 END) AS d1_eligible,
+               SUM(CASE WHEN c.joined_at + 345600 <= ? THEN 1 ELSE 0 END) AS d3_eligible,
                SUM(CASE WHEN c.joined_at + 691200 <= ? THEN 1 ELSE 0 END) AS d7_eligible,
                SUM(CASE WHEN c.joined_at + 604800 <= ? THEN 1 ELSE 0 END) AS repeat_eligible
         FROM cohorts c
@@ -8985,12 +9127,12 @@ async def admin_retention(days: int = 30, init_data: str = "", x_init_data: str 
             cohort_since, now_ts,
             cohort_since, now_ts,
             cohort_since, now_ts,
-            now_ts, now_ts, now_ts, now_ts, now_ts, now_ts,
+            now_ts, now_ts, now_ts, now_ts, now_ts, now_ts, now_ts, now_ts,
         ),
     )
     totals = {key: sum(int(row.get(key) or 0) for row in rows) for key in (
-        "app_open_users", "d1_users", "d7_users", "repeat_loggers",
-        "d1_eligible", "d7_eligible", "repeat_eligible",
+        "app_open_users", "d1_users", "d3_users", "d7_users", "repeat_loggers",
+        "d1_eligible", "d3_eligible", "d7_eligible", "repeat_eligible",
     )}
     def rate(numerator: str, denominator: str):
         base = totals[denominator]
@@ -9001,12 +9143,14 @@ async def admin_retention(days: int = 30, init_data: str = "", x_init_data: str 
         "definition": {
             "cohort": "First recorded Mini App app_open event",
             "d1": "At least one app_open event 24–48 hours after first app_open",
+            "d3": "At least one app_open event 72–96 hours after first app_open",
             "d7": "At least one app_open event 7–8 days after first app_open",
             "repeat_logging": "Diary entries on at least 2 distinct UTC dates during the first 7 days after first app_open",
         },
         "totals": totals,
         "rates_percent": {
             "d1": rate("d1_users", "d1_eligible"),
+            "d3": rate("d3_users", "d3_eligible"),
             "d7": rate("d7_users", "d7_eligible"),
             "repeat_logging": rate("repeat_loggers", "repeat_eligible"),
         },
