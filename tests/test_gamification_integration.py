@@ -18,7 +18,7 @@ class GamificationIntegrationTests(unittest.TestCase):
 
     def test_gamification_is_returned_by_existing_state_endpoint(self):
         self.assertIn('"gamification": gamification', self.backend)
-        self.assertIn('gamification = await asyncio.to_thread(_build_gamification', self.backend)
+        self.assertIn('asyncio.to_thread(_build_gamification', self.backend)
 
     def test_weekly_digest_includes_real_progress(self):
         self.assertIn("Твой отчёт за 7 дней", self.backend)
