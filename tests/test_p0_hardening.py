@@ -6,6 +6,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class P0HardeningContractTests(unittest.TestCase):
+    def test_barcode_lookup_normalizes_upc_ean_variants(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def _barcode_lookup_candidates(")
+        end = source.index('@app.get("/api/barcode/{code}")', start)
+        helper = source[start:end]
+        self.assertIn('if fmt == "upc_e"', helper)
+        self.assertIn('candidates.append("0" + code)', helper)
+        self.assertIn('candidates.append(code[1:])', helper)
+        endpoint = source[end:source.index('@app.get("/api/suggest")', end)]
+        self.assertIn("for lookup_code in lookup_codes", endpoint)
+        self.assertIn("matched_code = lookup_code", endpoint)
+
+    def test_barcode_camera_passes_detected_format_for_upc_e(self):
+        source = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('const format = String(codes[0].format || "");', source)
+        self.assertIn("lookupBarcode(format)", source)
+        self.assertIn('"?barcode_format=" + encodeURIComponent(barcodeFormat)', source)
+
+    def test_invalid_telegram_photo_is_not_mislabeled_as_jpeg(self):
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        start = source.index("def compress_food_image_bytes(")
+        end = source.index("def _num_from_val(", start)
+        compressor = source[start:end]
+        self.assertIn("raise ValueError(", compressor)
+        self.assertNotIn('return base64.b64encode(raw_bytes).decode("ascii"), "image/jpeg"', compressor)
+
     def test_schema_bootstrap_batches_static_migrations_atomically(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8")
         collect_start = source.index("def _collect_init_db_statements():")
