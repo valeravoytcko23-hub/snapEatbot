@@ -8878,7 +8878,7 @@ async def admin_retention(days: int = 30, init_data: str = "", x_init_data: str 
         diary_days AS (
             SELECT uid, (ts / 86400000) AS diary_day
             FROM entries
-            WHERE ts >= ? * 1000 AND ts < ? * 1000
+            WHERE ts >= ?::bigint * 1000 AND ts < ?::bigint * 1000
             GROUP BY uid, (ts / 86400000)
         ),
         activity AS (

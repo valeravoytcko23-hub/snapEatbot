@@ -34,5 +34,13 @@ class FoodRecognitionFlowTests(unittest.TestCase):
         self.assertIn('src: AI_PREVIEW_SRC || "text"', self.source)
         self.assertIn('"barcode"', add_req_schema)
 
+    def test_retention_query_uses_bigint_for_millisecond_bounds(self):
+        backend = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
+        retention_start = backend.index('@app.get("/api/admin/retention")')
+        retention_end = backend.index('\n\n@app.', retention_start + 1)
+        retention_handler = backend[retention_start:retention_end]
+        self.assertIn("WHERE ts >= ?::bigint * 1000 AND ts < ?::bigint * 1000", retention_handler)
+
+
 if __name__ == "__main__":
     unittest.main()
