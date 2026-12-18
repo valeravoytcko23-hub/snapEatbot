@@ -48,8 +48,8 @@ class AIRoutingRegressionTests(unittest.TestCase):
 
     def test_single_service_blueprint_explicitly_disables_relay(self):
         render = (ROOT / "render.yaml").read_text(encoding="utf-8")
-        self.assertIn("key: AI_RELAY_PRIMARY\\n        value: \"0\"", render)
-        self.assertIn("key: PROXYAPI_PRIORITY\\n        value: \"0\"", render)
+        self.assertRegex(render, r'key: AI_RELAY_PRIMARY\s+value: "0"')
+        self.assertRegex(render, r'key: PROXYAPI_PRIORITY\s+value: "0"')
         self.assertNotIn("ai-relay-proxy-render", render)
 
 
