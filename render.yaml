@@ -17,12 +17,11 @@ services:
         sync: false
       - key: ADMIN_IDS
         sync: false
-      - key: AI_RELAY_URL
-        sync: false
-      - key: RELAY_SECRET
-        sync: false
-      - key: AI_RELAY_MODELS
-        value: ""
+      # Relay is disabled; use direct providers in main.py.
+      - key: AI_RELAY_PRIMARY
+        value: "0"
+      - key: PROXYAPI_PRIORITY
+        value: "0"
       - key: AI_RELAY_TRANSCRIBE_ENABLED
         value: "0"
       - key: AI_MODEL
@@ -42,8 +41,6 @@ services:
         sync: false
       - key: PROXYAPI_API_KEY
         sync: false
-      - key: PROXYAPI_PRIORITY
-        value: "1"
       - key: FREE_FALLBACK_API_KEY
         sync: false
       - key: AI_CONCURRENCY
