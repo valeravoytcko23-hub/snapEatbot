@@ -2199,8 +2199,8 @@ def _relay_targets() -> list[tuple[str, str, str, str]]:
 
 
 def _proxyapi_targets(has_image: bool = False) -> list[tuple[str, str, str, str]]:
-    # Keep the emergency direct route on the same approved low-cost model as Relay.
-    model = "qwen/qwen3.5-flash-02-23"
+    # Use the explicitly configured low-cost model for the request modality.
+    model = PROXYAPI_VISION_MODEL if has_image else PROXYAPI_TEXT_MODEL
     if not (PROXYAPI_API_KEY and PROXYAPI_BASE_URL and model):
         return []
     return [("ProxyAPI", PROXYAPI_API_KEY, PROXYAPI_BASE_URL, model)]
@@ -2269,11 +2269,16 @@ async def _call_free_fallback(
         cd_key = f"free:{label}:{model}"
         try:
             log.info("Trying free fallback [%s] model %s", label, model)
+            provider_name = (
+                f"ProxyAPI direct ({model})"
+                if label.lower() == "proxyapi"
+                else f"{label} ({model})"
+            )
             return await _call_openai_compatible(
                 url,
                 key,
                 model,
-                f"{label} ({model})",
+                provider_name,
                 system_prompt,
                 parts,
                 temp=temp,
@@ -2447,6 +2452,9 @@ async def _call_gemini_raw_impl(
     max_tokens: int = 900,
 ) -> str:
     has_image = any("inline_data" in part for part in parts)
+    # Keep the Gemini candidate list local to this request. Without this,
+    # the fallback path references an undefined name after the primary fails.
+    models = _model_candidates()
     proxy_targets = _proxyapi_targets(has_image) if PROXYAPI_PRIORITY else []
     relay_targets = _relay_targets()
     free_targets = _free_fallback_targets(has_image)
